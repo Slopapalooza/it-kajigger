@@ -32,7 +32,7 @@ mod firewall_profiles;
 pub(super) mod firewall_watch;
 mod report;
 mod stage3;
-pub use firewall_watch::watch_firewall;
+pub use firewall_watch::{restore_firewall, watch_firewall, Looked, Way};
 #[allow(unused_imports)]
 pub use stage3::{blocks_agent, generate_password, restart_due, rule_name, verify_self_signed};
 

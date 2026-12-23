@@ -555,8 +555,9 @@ impl Configs {
         ));
     }
 
-    /// One look at whether outbound block rules cut the agent off ([`engine::watch_firewall`]).
-    async fn watch_firewall(self: &Arc<Self>, core: &Arc<Core>) {
+    /// One look at whether outbound block rules cut the agent off ([`engine::watch_firewall`]). The `first` one after a
+    /// start only turns rules on again that a test left off.
+    async fn watch_firewall(self: &Arc<Self>, core: &Arc<Core>, first: bool) {
         let Ok(permit) = core.safe.authorize("check the firewall rules of configurations") else { return };
         let _one = self.run_lock.lock().await;
         let connected = core.is_connected();
@@ -567,15 +568,31 @@ impl Configs {
         };
         let looked = tokio::task::spawn_blocking(move || {
             let mut slot = ledger.lock().unwrap_or_else(|e| e.into_inner());
-            let Ok(ledger) = loaded(&mut slot, &path) else { return false };
+            let Ok(ledger) = loaded(&mut slot, &path) else { return engine::Looked::default() };
             let mut persist = |l: &Ledger| l.save(&path);
+            // The clock is read once: Windows may set it while a test runs.
+            let (now, started) = (time::OffsetDateTime::now_utc().unix_timestamp(), std::time::Instant::now());
+            let clock = || now + started.elapsed().as_secs() as i64;
+            if first {
+                return engine::restore_firewall(&permit, system.as_ref(), ledger, &mut persist, &clock);
+            }
+            let way = engine::Way {
+                port: secrets.core.config().server.port(),
+                agent_exe: &std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default(),
+            };
             let mut reaches = || secrets.reaches_server(FIREWALL_WATCH_REACH);
-            engine::watch_firewall(&permit, system.as_ref(), ledger, &mut persist, connected, &mut reaches)
+            engine::watch_firewall(&permit, system.as_ref(), ledger, &mut persist, &way, &clock, connected, &mut reaches)
         })
         .await;
         match looked {
-            Ok(true) => self.wake(),
-            Ok(false) => {}
+            Ok(looked) => {
+                for ev in looked.events {
+                    core.emit_event(Event::other(EventKind::Configuration, ev.severity, ev.message, ev.data));
+                }
+                if looked.pass_due {
+                    self.wake();
+                }
+            }
             Err(e) => log::error!(target: "configs", "looking after the firewall rules stopped unexpectedly: {e}"),
         }
     }
@@ -896,7 +913,7 @@ impl Secrets for Live {
 
     fn reaches_server(&self, within: Duration) -> bool {
         let Ok(handle) = tokio::runtime::Handle::try_current() else { return false };
-        let route = reach::ToServer::new(&self.core.config().server);
+        let route = reach::ToServer::new(&self.core.config().server, self.core.lockdown.is_isolated());
         handle.block_on(reach::reaches(&route, within))
     }
 }
@@ -938,12 +955,13 @@ pub async fn upkeep_task(core: Arc<Core>) {
 /// device is approved, as the rest: without a connection it never is.
 pub async fn firewall_watch_task(core: Arc<Core>) {
     let configs = core.configs.clone();
+    configs.watch_firewall(&core, true).await;
     loop {
         tokio::select! {
             _ = tokio::time::sleep(FIREWALL_WATCH_EVERY) => {}
             _ = core.stop.canceled() => return,
         }
-        configs.watch_firewall(&core).await;
+        configs.watch_firewall(&core, false).await;
     }
 }
 

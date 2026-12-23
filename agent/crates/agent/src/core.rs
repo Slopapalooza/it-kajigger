@@ -774,11 +774,8 @@ impl Core {
         if reported.is_some() {
             self.with_state(|s| s.refused_policy_reported = None);
         }
-        self.update_runtime_status(|s| {
-            if s.refused_policy.as_ref().is_some_and(|r| r.version <= version) {
-                s.refused_policy = None;
-            }
-        });
+        // Versions do not rise, so the one that applies now ends any refusal.
+        self.update_runtime_status(|s| s.refused_policy = None);
         self.write_tray_status();
         // The background tasks (Defender policy, conditions, lockdown refresh,
         // heartbeat timing) pick the new policy up from here.
@@ -2280,10 +2277,10 @@ mod tests {
         testing::cleanup(&core);
     }
 
-    /// A refused policy shows in `itkj-agent status` (through `runtime-status.json`) until a policy at least as
-    /// new is applied, and is reported to the server once.
+    /// A refused policy shows in `itkj-agent status` (through `runtime-status.json`) until a policy is applied, and is
+    /// reported to the server once.
     #[tokio::test]
-    async fn a_refused_policy_is_shown_in_the_status_until_a_newer_one_applies() {
+    async fn a_refused_policy_is_shown_in_the_status_until_one_applies() {
         let core = testing::core(false);
         let runtime = |core: &Core| -> RuntimeStatus {
             serde_json::from_str(&std::fs::read_to_string(core.paths.runtime_status_file()).expect("read"))
@@ -2327,12 +2324,7 @@ mod tests {
         core.accept_policy(9, json!({"agent": 7})).await;
 
         core.accept_policy(4, json!({})).await;
-        assert!(
-            runtime(&core).refused_policy.is_some(),
-            "an older policy does not clear it"
-        );
-        core.accept_policy(10, json!({})).await;
-        assert!(runtime(&core).refused_policy.is_none());
+        assert!(runtime(&core).refused_policy.is_none(), "the version of a good policy can be a lower number");
         testing::cleanup(&core);
     }
 

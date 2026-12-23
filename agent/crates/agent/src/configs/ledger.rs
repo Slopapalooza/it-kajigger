@@ -220,10 +220,15 @@ pub struct WifiRecord {
 pub struct FirewallWatch {
     /// Looks in a row without a connection to the server.
     pub missed: u32,
-    /// Looks before the next test, once a test found the reason elsewhere; 0 is the first interval.
+    /// Looks before the next test: twice as many after each one; 0 is the first interval.
     pub wait: u32,
-    /// Rules a test turned off and may not have turned on again.
+    /// Looks with a connection since `wait` last changed because of them: a day of them halves it.
+    pub connected: u32,
+    /// The rules `wait` holds for, as a fingerprint: others are tested after the first interval again.
+    pub rules: String,
+    /// Rules a test turned off and has not turned on again, and since when (Unix time).
     pub testing: BTreeSet<String>,
+    pub off_since: Option<i64>,
     /// Of the unverified rules, the ones a test found to cut the connection.
     pub cut_off: BTreeSet<String>,
 }

@@ -20,7 +20,8 @@ use winreg::{RegKey, RegValue};
 use serde_json::Value;
 
 use super::sys::{
-    Account, FirewallProfile, Hive, Place, PowerCaps, Profile, RegData, System, WlanError, CLASSES_SUFFIX, DEFAULT_MOUNT,
+    Account, FirewallProfile, Hive, Place, PowerCaps, Profile, RegData, Switched, System, WlanError, CLASSES_SUFFIX,
+    DEFAULT_MOUNT,
 };
 use super::win2;
 use super::win3;
@@ -743,8 +744,8 @@ impl System for Windows {
         win3::firewall_apply(set, remove)
     }
 
-    fn firewall_enable(&self, rules: &[(String, bool)]) -> io::Result<()> {
-        win3::firewall_enable(rules)
+    fn firewall_switch(&self, rules: &[(String, bool)]) -> io::Result<Switched> {
+        win3::firewall_switch(rules)
     }
 
     fn firewall_profiles(&self) -> io::Result<Vec<FirewallProfile>> {

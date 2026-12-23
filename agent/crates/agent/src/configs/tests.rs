@@ -544,20 +544,27 @@ impl System for Fake {
         }
         Ok(m.rules.values().cloned().collect())
     }
-    fn firewall_enable(&self, rules: &[(String, bool)]) -> io::Result<()> {
+    fn firewall_switch(&self, rules: &[(String, bool)]) -> io::Result<super::sys::Switched> {
         self.wrote("firewall_enable");
         let mut m = self.s3.borrow_mut();
+        m.switch_calls += 1;
+        let mut done = super::sys::Switched::default();
+        if rules.iter().any(|(_, on)| *on) && m.switch_on_fails > 0 {
+            m.switch_on_fails -= 1;
+            return Err(io::Error::other("PowerShell took too long"));
+        }
         for (name, on) in rules {
             if !name.starts_with(kajigger_common::configs::FIREWALL_RULE_PREFIX) {
                 m.rdp_rules.insert(name.clone(), *on);
-                continue;
+            } else if m.firewall_fails.contains(name) {
+                done.errors.push((name.clone(), "access is denied".into()));
+            } else if let Some(r) = m.rules.get_mut(name) {
+                r["enabled"] = json!(on);
+            } else {
+                done.missing.push(name.clone());
             }
-            if m.firewall_fails.contains(name) {
-                return Err(io::Error::other("access is denied"));
-            }
-            m.rules.get_mut(name).ok_or_else(|| io::Error::other("no such rule"))?["enabled"] = json!(on);
         }
-        Ok(())
+        Ok(done)
     }
     fn firewall_profiles(&self) -> io::Result<Vec<super::sys::FirewallProfile>> {
         self.s3.borrow().network_profiles()

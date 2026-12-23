@@ -49,6 +49,9 @@ pub(super) struct Machine {
     pub printer_writes: Vec<Value>,
     /// Firewall rules that cannot be removed.
     pub firewall_fails: BTreeSet<String>,
+    /// How often rules were turned on or off, and how many of the next calls that turn some on fail.
+    pub switch_calls: usize,
+    pub switch_on_fails: usize,
     pub rename_error: Option<NetError>,
     /// The rules of the Remote Desktop group, and whether each is on.
     pub rdp_rules: BTreeMap<String, bool>,
@@ -133,6 +136,10 @@ impl Live {
             reachable: true,
             checks: RefCell::default(),
         }
+    }
+
+    pub fn set_reachable(&mut self, reachable: bool) {
+        self.reachable = reachable;
     }
 
     pub fn with(name: &str, value: &str) -> Live {

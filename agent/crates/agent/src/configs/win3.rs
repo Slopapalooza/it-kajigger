@@ -16,7 +16,7 @@ use winreg::RegKey;
 
 use kajigger_common::configs::{CertStore, NetworkProfile, SecretText};
 
-use super::sys::{DomainInfo, FirewallProfile, LocalUser, NetError};
+use super::sys::{DomainInfo, FirewallProfile, LocalUser, NetError, Switched};
 use crate::platform::win::wide;
 
 fn other(text: impl Into<String>) -> io::Error {
@@ -175,12 +175,23 @@ foreach ($r in @($set)) {
 ConvertTo-Json -InputObject $errors -Compress
 "#;
 
-const FIREWALL_ENABLE: &str = r#"
+/// Each rule by itself: one that does not exist (`ObjectNotFound`) or cannot be changed does not stop the others.
+const FIREWALL_SWITCH: &str = r#"
 $rules = ConvertFrom-Json $env:KJ_RULES
+$missing = @()
+$errors = @{}
 foreach ($r in @($rules)) {
-    if ($r.on) { Enable-NetFirewallRule -Name $r.name } else { Disable-NetFirewallRule -Name $r.name }
+    try {
+        $found = @(Get-NetFirewallRule -Name $r.name -ErrorAction SilentlyContinue -ErrorVariable fwErrors)
+        foreach ($e in @($fwErrors)) {
+            if ([string]$e.CategoryInfo.Category -ne 'ObjectNotFound') { throw $e }
+        }
+        if ($found.Count -eq 0) { $missing += [string]$r.name }
+        elseif ($r.on) { Enable-NetFirewallRule -Name $r.name }
+        else { Disable-NetFirewallRule -Name $r.name }
+    } catch { $errors[[string]$r.name] = $_.Exception.Message }
 }
-'{}'
+ConvertTo-Json -InputObject @{ missing = $missing; errors = $errors } -Compress
 "#;
 
 /// The network profiles in the local store and as in effect (the active store: Group Policy included). Read-only.
@@ -380,15 +391,18 @@ pub fn firewall_apply(set: &[Value], remove: &[String]) -> io::Result<Vec<(Strin
         ("KJ_SET", serde_json::to_string(set).unwrap_or_else(|_| "[]".into())),
         ("KJ_REMOVE", serde_json::to_string(remove).unwrap_or_else(|_| "[]".into())),
     ];
-    let errors = ps_json(FIREWALL_APPLY, &env)?.unwrap_or(Value::Null);
-    Ok(errors
-        .as_object()
+    Ok(rule_errors(&ps_json(FIREWALL_APPLY, &env)?.unwrap_or(Value::Null)))
+}
+
+/// `{ "<rule>": "<error>" }` as a script reports it.
+fn rule_errors(v: &Value) -> Vec<(String, String)> {
+    v.as_object()
         .map(|m| {
             m.iter()
                 .map(|(k, v)| (k.clone(), kajigger_common::validate::clean_text(v.as_str().unwrap_or(""), 300, false)))
                 .collect()
         })
-        .unwrap_or_default())
+        .unwrap_or_default()
 }
 
 /// The network profiles, each with its local and its effective settings (16.37).
@@ -446,12 +460,21 @@ pub fn other_firewalls() -> Vec<String> {
         .collect()
 }
 
-pub fn firewall_enable(rules: &[(String, bool)]) -> io::Result<()> {
+pub fn firewall_switch(rules: &[(String, bool)]) -> io::Result<Switched> {
+    switch_with(FIREWALL_SWITCH, rules)
+}
+
+fn switch_with(script: &'static str, rules: &[(String, bool)]) -> io::Result<Switched> {
     if rules.is_empty() {
-        return Ok(());
+        return Ok(Switched::default());
     }
     let list: Vec<Value> = rules.iter().map(|(n, on)| serde_json::json!({ "name": n, "on": on })).collect();
-    ps_json(FIREWALL_ENABLE, &[("KJ_RULES", Value::Array(list).to_string())]).map(|_| ())
+    let done = ps_json(script, &[("KJ_RULES", Value::Array(list).to_string())])?.unwrap_or(Value::Null);
+    let missing = done["missing"].as_array().ok_or_else(|| other("the firewall script gave no answer"))?;
+    Ok(Switched {
+        missing: missing.iter().filter_map(Value::as_str).map(str::to_string).collect(),
+        errors: rule_errors(&done["errors"]),
+    })
 }
 
 pub fn vpn_read(name: &str) -> io::Result<Option<Value>> {
@@ -1193,7 +1216,7 @@ mod tests {
     #[test]
     fn scripts_are_ascii() {
         for s in [
-            FIREWALL_READ, FIREWALL_APPLY, FIREWALL_ENABLE, VPN_READ, VPN_WRITE, VPN_REMOVE, CLIENT_CERT, PRINTER_READ,
+            FIREWALL_READ, FIREWALL_APPLY, FIREWALL_SWITCH, VPN_READ, VPN_WRITE, VPN_REMOVE, CLIENT_CERT, PRINTER_READ,
             PRINTER_WRITE, PRINTER_REMOVE, NAME_INPUTS, FIREWALL_PROFILES_READ, FIREWALL_PROFILES_SET, OTHER_FIREWALLS,
         ] {
             assert!(s.is_ascii());
@@ -1201,6 +1224,36 @@ mod tests {
             // list, and a loop over it runs once. The list goes into a variable first.
             assert!(!s.contains("@(ConvertFrom-Json"));
         }
+    }
+
+    /// Runs the script with stand-ins for Windows' own commands: functions, which PowerShell takes first. No firewall is
+    /// read or changed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rule_that_is_gone_or_fails_does_not_stop_the_others() {
+        const STAND_INS: &str = r#"
+$script:log = @()
+function Get-NetFirewallRule { [CmdletBinding()] param([string]$Name)
+    if ($Name -eq 'gone') { Write-Error -Message 'no such rule' -Category ObjectNotFound; return }
+    if ($Name -eq 'unreadable') { Write-Error -Message 'the store is busy' -Category ResourceBusy; return }
+    [pscustomobject]@{ Name = $Name }
+}
+function Enable-NetFirewallRule { [CmdletBinding()] param([string]$Name) $script:log += "on:$Name" }
+function Disable-NetFirewallRule { [CmdletBinding()] param([string]$Name)
+    if ($Name -eq 'stuck') { throw 'access is denied' }
+    $script:log += "off:$Name"
+}
+"#;
+        // What was switched comes back as one more "missing" entry.
+        let script = FIREWALL_SWITCH.replace("missing = $missing;", "missing = $missing + ($script:log -join ' ');");
+        assert_ne!(script, FIREWALL_SWITCH);
+        let script: &'static str = Box::leak(format!("{STAND_INS}{script}").into_boxed_str());
+        let rules = [("gone", false), ("a", false), ("stuck", false), ("unreadable", false), ("b", false), ("c", true)];
+        let rules: Vec<(String, bool)> = rules.map(|(n, on)| (n.to_string(), on)).to_vec();
+        let done = tokio::task::spawn_blocking(move || switch_with(script, &rules)).await.expect("ran").expect("an answer");
+        assert_eq!(done.missing, ["gone", "off:a off:b on:c"]);
+        assert!(done.failed("stuck") && done.failed("unreadable"), "{done:?}");
+        assert_eq!(done.errors.len(), 2);
+        assert!(done.errors.iter().any(|(_, e)| e.contains("access is denied")), "{done:?}");
     }
 
     #[test]

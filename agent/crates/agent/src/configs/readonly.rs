@@ -9,7 +9,7 @@ use serde_json::Value;
 use kajigger_common::configs::{CertStore, NetworkProfile, SecretText};
 
 use super::sys::{
-    Account, DomainInfo, FirewallProfile, Hive, LocalUser, NetError, Place, PowerCaps, Profile, RegData, System,
+    Account, DomainInfo, FirewallProfile, Hive, LocalUser, NetError, Place, PowerCaps, Profile, RegData, Switched, System,
     WlanError,
 };
 
@@ -101,6 +101,9 @@ impl System for ReadOnly<'_> {
         refused()
     }
     fn firewall_apply(&self, _: &[Value], _: &[String]) -> io::Result<Vec<(String, String)>> {
+        refused()
+    }
+    fn firewall_switch(&self, _: &[(String, bool)]) -> io::Result<Switched> {
         refused()
     }
     fn firewall_enable(&self, _: &[(String, bool)]) -> io::Result<()> {

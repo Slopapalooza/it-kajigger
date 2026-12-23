@@ -398,9 +398,20 @@ pub trait System {
     fn firewall_apply(&self, _set: &[Value], _remove: &[String]) -> io::Result<Vec<(String, String)>> {
         Err(unsupported())
     }
-    /// Enables or disables rules by unique name.
-    fn firewall_enable(&self, _rules: &[(String, bool)]) -> io::Result<()> {
+    /// Enables or disables rules by unique name. One that does not exist or cannot be changed does not stop the others.
+    fn firewall_switch(&self, _rules: &[(String, bool)]) -> io::Result<Switched> {
         Err(unsupported())
+    }
+    /// The same, where each rule must exist and change.
+    fn firewall_enable(&self, rules: &[(String, bool)]) -> io::Result<()> {
+        let done = self.firewall_switch(rules)?;
+        if let Some((_, e)) = done.errors.first() {
+            return Err(io::Error::other(e.clone()));
+        }
+        match done.missing.first() {
+            Some(name) => Err(io::Error::new(io::ErrorKind::NotFound, format!("there is no firewall rule {name}"))),
+            None => Ok(()),
+        }
     }
     /// The firewall's network profiles (16.37).
     fn firewall_profiles(&self) -> io::Result<Vec<FirewallProfile>> {
@@ -515,6 +526,21 @@ pub fn fw_fields(r: &kajigger_common::configs::FirewallRule) -> Value {
         "profiles": profiles.join(","),
         "enabled": r.enabled,
     })
+}
+
+/// What [`System::firewall_switch`] could not do.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Switched {
+    /// Names without a rule.
+    pub missing: Vec<String>,
+    /// (name, error).
+    pub errors: Vec<(String, String)>,
+}
+
+impl Switched {
+    pub fn failed(&self, name: &str) -> bool {
+        self.errors.iter().any(|(n, _)| n == name)
+    }
 }
 
 /// The fields of a VPN connection the agent sets and compares (16.28).

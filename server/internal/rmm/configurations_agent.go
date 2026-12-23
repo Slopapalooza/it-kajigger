@@ -1009,7 +1009,7 @@ func (m *module) noteCredentialsRefused(ctx context.Context, ep *effectivePolicy
 func (m *module) onConfigurationEvent(ctx context.Context, c *agentConn, severity, message string, data map[string]any) {
 	action, _ := data["action"].(string)
 	switch action {
-	case "applied", "failed", "drift_corrected", "contested", "removed", "rotated", "differs":
+	case "applied", "failed", "drift_corrected", "contested", "removed", "rotated", "differs", "firewall_test":
 	default:
 		action = "event"
 	}

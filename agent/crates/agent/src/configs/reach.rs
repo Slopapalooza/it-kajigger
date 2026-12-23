@@ -36,16 +36,17 @@ pub(super) async fn reaches(route: &impl Route, within: Duration) -> bool {
 /// The real one.
 pub(super) struct ToServer {
     pub url: String,
-    /// The server is named by a host name, not by an address.
-    pub by_name: bool,
+    /// Whether each try starts with a new name lookup: not when the server is given by its address, and not while the
+    /// device is isolated, since lockdown can block name lookups.
+    pub forget: bool,
 }
 
 impl ToServer {
-    pub fn new(server: &crate::config::ServerUrl) -> ToServer {
+    pub fn new(server: &crate::config::ServerUrl, isolated: bool) -> ToServer {
         let host = server.host().trim_start_matches('[').trim_end_matches(']');
         ToServer {
             url: format!("{}/", server.as_str()),
-            by_name: host.parse::<std::net::IpAddr>().is_err(),
+            forget: !isolated && host.parse::<std::net::IpAddr>().is_err(),
         }
     }
 }
@@ -53,7 +54,7 @@ impl ToServer {
 impl Route for ToServer {
     /// With `ipconfig /flushdns`, the documented way. Everything else on the device looks its names up again too, once.
     async fn forget_names(&self) {
-        if !self.by_name {
+        if !self.forget {
             return;
         }
         let cmd = crate::proc::Command::new(crate::platform::system_program("ipconfig.exe"))
@@ -136,10 +137,16 @@ mod tests {
 
     #[test]
     fn names_are_looked_up_again_only_for_a_server_with_a_name() {
-        let by_name = |url: &str| ToServer::new(&crate::config::ServerUrl::parse(url).expect("a server URL")).by_name;
-        assert!(by_name("https://rmm.example.com"));
-        assert!(by_name("https://rmm.example.com:8443"));
-        assert!(!by_name("https://192.0.2.10"));
-        assert!(!by_name("https://[2001:db8::10]:8443"));
+        let forget = |url: &str, isolated: bool| {
+            ToServer::new(&crate::config::ServerUrl::parse(url).expect("a server URL"), isolated).forget
+        };
+        assert!(forget("https://rmm.example.com", false));
+        assert!(forget("https://rmm.example.com:8443", false));
+        assert!(!forget("https://192.0.2.10", false));
+        assert!(!forget("https://[2001:db8::10]:8443", false));
+        assert!(
+            !forget("https://rmm.example.com", true),
+            "lockdown can block the new lookup"
+        );
     }
 }

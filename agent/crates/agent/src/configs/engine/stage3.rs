@@ -161,13 +161,7 @@ pub fn blocks_agent(r: &FirewallRule, inputs: &Inputs) -> bool {
             return false;
         }
     }
-    let port_hits = |port: u16| {
-        r.remote_ports.is_empty()
-            || r.remote_ports.iter().any(|p| match p.split_once('-') {
-                Some((a, b)) => a.parse::<u16>().is_ok_and(|a| a <= port) && b.parse::<u16>().is_ok_and(|b| port <= b),
-                None => p.parse::<u16>() == Ok(port),
-            })
-    };
+    let port_hits = |port: u16| r.remote_ports.is_empty() || r.remote_ports.iter().any(|p| port_in(p, port));
     let addr_hits = |ip: std::net::IpAddr| {
         r.remote_addresses.is_empty()
             || r.remote_addresses.iter().any(|a| match a.as_str() {
@@ -190,6 +184,14 @@ pub fn blocks_agent(r: &FirewallRule, inputs: &Inputs) -> bool {
         targets.extend(&inputs.remote_udp);
     }
     targets.into_iter().any(|s| port_hits(s.port()) && addr_hits(s.ip()))
+}
+
+/// Whether a port, or a range such as `400-500`, holds `port`.
+pub(super) fn port_in(entry: &str, port: u16) -> bool {
+    match entry.split_once('-') {
+        Some((a, b)) => a.parse::<u16>().is_ok_and(|a| a <= port) && b.parse::<u16>().is_ok_and(|b| port <= b),
+        None => entry.parse::<u16>() == Ok(port),
+    }
 }
 
 fn range_holds(a: &str, ip: std::net::IpAddr) -> bool {

@@ -33,7 +33,7 @@ Response `200`:
 
 - `signing` is the publisher list of section 10, so `itkj-agent install` pins it before the agent first connects.
 - `it_folder` is the IT folder for the device's client (section 15.1), which `itkj-agent install` creates and locks
-  before the service starts.
+  before the service starts. The server leaves it out when it cannot read it; the agent then gets it with its policy.
 - The request carries exactly one of `deploy_id` and `token`:
   - `deploy_id` is the deployment ID of a client root or a folder: a GUID that every client and folder has, which never
     changes and is not a secret. A client root's ID places a new device by its class (the deepest folder whose
@@ -3919,8 +3919,9 @@ Stage 3 extends `wifi` (16.2) with two `security` values and an `eap` object; ev
 - **Checked after adding.** Outbound `block` rules are added only when the agent reaches the server first, with a
   fresh connection (a new name lookup, a new TCP and TLS handshake, and an HTTP request, not the live connection,
   which can look up for 90 seconds after packets stop), tried for up to 30 seconds. Before each try the agent makes
-  Windows forget the names it looked up (`ipconfig /flushdns`; not when the server is given by its IP address), so a
-  rule that blocks name lookups shows in the check and not hours later. While the server is not reached, the rules are
+  Windows forget the names it looked up (`ipconfig /flushdns`; not when the server is given by its IP address, and
+  not while the device is isolated, since lockdown can block name lookups), so a rule that blocks name lookups shows in
+  the check and not hours later. While the server is not reached, the rules are
   `waiting_network` (`added once the agent reaches the server`). Before adding them, the agent records them in the
   ledger as unverified. Afterwards it tries fresh connections for up to 120 seconds; the first that works clears the
   record. If none does, it deletes those rules again and reports them `failed` (`removed again: the agent could not
@@ -3930,14 +3931,27 @@ Stage 3 extends `wifi` (16.2) with two `security` values and an `eap` object; ev
   A rule that cannot be deleted again keeps its ledger record, stays unverified, and is `failed` (`..., but it could
   not be removed: <error>`); the next pass tries again.
 - **Watched afterwards.** A rule can also cut the agent off later (when a DHCP lease runs out, or on another network).
-  So while outbound `block` rules are in place, the agent looks every 5 minutes whether it is connected. After 6 looks in
-  a row without a connection (30 minutes; the count is in the ledger and survives restarts) it tries to reach the server
-  as above, for up to 60 seconds. When it cannot, it turns its outbound `block` rules off and tries again. Still not
-  reached: the rules are not the reason, they go back on, and the next test comes after twice as many looks (at most
-  288, a day). Reached: they go on again part by part with a try after each, and the rules of a part that cuts the
-  connection stay off. The next pass deletes these and reports them `failed` (`removed again: the agent could not reach
-  the server while this part's outbound block rules were on`); they are not added again until their part changes. Rules
-  of other groups are never touched. In safe mode nothing is tested.
+  So the agent looks every 5 minutes whether it is connected. After 6 looks in a row without a connection (30 minutes;
+  the count is in the ledger and survives restarts) it tries to reach the server as above, for up to 60 seconds. When
+  it cannot, it tests the outbound `block` rules that could be the reason:
+  1. It turns them off and tries again. Still not reached: they are not the reason and go back on.
+  2. Reached: they go on again part by part, with a try after each. The rules of a part that cuts the connection go
+     off once more, on, and off again. Only when the server is reached each time without them and never with them,
+     they stay off. The next pass deletes them and reports them `failed` (`removed again: the agent could not reach
+     the server while this part's outbound block rules were on`). They are not added again until their part changes.
+  - **Which rules:** `any` protocol, `icmpv6`, `tcp` with the server's port or 53, and `udp` with 53, 67, or 547 (no
+    port counts as every port), for every program, the agent's, `svchost.exe`, or `System`. Every other rule stays on,
+    and so do rules of other groups. The addresses of a rule do not count, because the server's and the name servers'
+    can change.
+  - **How often:** after a test the next one waits for twice as many looks without a connection (12, 24, up to 288, a
+    day), whatever the test found. A connection in between does not end that wait; each 288 looks with a connection
+    halve it. It starts at 6 again when these rules change.
+  - **Rules never stay off:** a rule that does not go on again is tried at every look, with or without a connection.
+    When the agent stops during a test, turning the rules on again is the first thing it does at the next start, and
+    the wait for the next test holds. A rule that does not exist or cannot be changed is left out, and the test goes
+    on with the others.
+  - **Reported** as a `configuration` event with `action: "firewall_test"` (16.35), sent once the agent is connected.
+    In safe mode nothing is tested or changed.
 - **Lockdown.** Windows applies block rules before allow rules, so while a device is isolated the lockdown's block
   rules win over any `allow` rule here; these rules stay in place during isolation, and lockdown never changes them.
   The watch above works during isolation too: turning a `block` rule off opens nothing that lockdown closes.
@@ -4229,6 +4243,21 @@ where `item_id` is the part and `configuration_id` its bundle (from the ledger o
 | `removed` | `info` | An item was undone. |
 | `differs` | `info` | A report-only item became `differs`, or other keys of it differ now (16.38). |
 | `rotated` | `info` | Stage 3: a local administrator password was rotated and confirmed (16.21); `detail` names the account and why (due, on request, changed by someone else). Never the password. |
+| `firewall_test` | `info` or `warning` | Outbound `block` rules were off for a test of the connection (16.27). Other data, below. |
+
+`firewall_test` concerns several parts, so its data differs:
+
+```json
+{ "action": "firewall_test", "result": "not_the_reason | removed | unclear | restored",
+  "started_at": "2026-12-22T15:04:05Z", "seconds": 61,
+  "parts": [ { "item_id": 71, "configuration_id": 7, "name": "...", "rules": 2, "state": "on | off | removed" } ] }
+```
+
+- `started_at` and `seconds`: since when and for how long rules were off. `rules` counts the tested rules of the part, and
+  `state` is how they are now. At most 50 parts.
+- `result`: `removed`: at least one part cut the connection. `unclear`: the connection came back during the test.
+  `restored`: rules that had stayed off, because the agent stopped or they did not go on again, are on.
+- The severity is `warning` for `removed`, `restored`, and any part that is still `off`.
 
 **Local administrator passwords** (stage 3, 16.21). Agent to server, on the live connection only, never in the
 outbox or logs:

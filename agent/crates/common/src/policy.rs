@@ -105,7 +105,11 @@ impl PolicyConfig {
         }
         let mut v = v.clone();
         drop_nulls(&mut v);
-        crash_is_an_error(|| serde_json::from_value(v))
+        crash_is_an_error(|| {
+            #[cfg(test)]
+            assert!(v.get("crash_for_test").is_none(), "a crash for a test");
+            serde_json::from_value(v)
+        })
     }
 }
 
@@ -511,6 +515,8 @@ mod tests {
         let text = "Menü";
         let crashed = crash_is_an_error(|| Ok(text[..4].to_string())).expect_err("an error, not a crash");
         assert!(crashed.to_string().contains("crashed while it read the policy"), "{crashed}");
+        let policy = PolicyConfig::from_value(&json!({ "crash_for_test": true })).expect_err("an error, not a crash");
+        assert!(policy.to_string().contains("crashed while it read the policy"), "{policy}");
     }
 
     #[test]

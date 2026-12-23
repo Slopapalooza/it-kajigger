@@ -354,6 +354,18 @@ func TestConfigurationsStage3(t *testing.T) {
 		t.Fatalf("restart activity: %q %s", restartMsg, restartData)
 	}
 
+	// ---- A test of outbound block rules (16.27) shows in the device's activity, with its data.
+	ev, _ = json.Marshal(map[string]any{"type": "event", "kind": "configuration", "severity": "warning", "message": "Rules were turned off for 61 seconds",
+		"data": map[string]any{"action": "firewall_test", "result": "removed", "started_at": "2026-12-22T15:04:05Z", "seconds": 61,
+			"parts": []any{map[string]any{"item_id": joinPart, "configuration_id": joinID, "name": "Rules", "rules": 1, "state": "removed"}}}})
+	mustDo(t, m.onEvent(ctx, connB, ev))
+	var testMsg, testData string
+	mustDo(t, a.DB.QueryRow(ctx, `select message, data::text from activities where device_id = $1 and kind = 'configuration.firewall_test'
+		order by id desc limit 1`, devB).Scan(&testMsg, &testData))
+	if testMsg != "Rules were turned off for 61 seconds" || !strings.Contains(testData, `"started_at": "2026-12-22T15:04:05Z"`) || !strings.Contains(testData, `"seconds": 61`) {
+		t.Fatalf("firewall test activity: %q %s", testMsg, testData)
+	}
+
 	// ---- Local administrator password escrow.
 	escrow := func(c *agentConn, rid, pw string, account map[string]any) map[string]any {
 		t.Helper()
