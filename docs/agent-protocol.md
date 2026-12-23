@@ -4613,8 +4613,10 @@ Server to agent:
 { "type": "admin_password_rotate", "id": "<uuid>", "item_id": 75 }
 ```
 
+- `sid` is empty for a named account that does not exist yet: the agent makes it only after the escrow. The server takes the SID
+  from the next report (`rotation.sid`, 16.34).
 - The server accepts an escrow only from an approved device, for an `admin_password` part in the device's
-  `configurations` section now, with an account SID of that device's form and a password of the part's length rules;
+  `configurations` section now, with the SID of a local account (or empty, see above) and a password of the part's length rules;
   `stored: true` only after it sealed the password with its master key, committed it, read it back, and opened it
   again. An `error` never repeats the password. Repeating an escrow with the same `rotation_id` stores nothing new.
 - `admin_password_set` is answered whatever the part's state (also after the part was removed), so a rotation in

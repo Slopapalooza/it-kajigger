@@ -161,6 +161,8 @@ impl Secrets for Live {
         self.online
     }
     fn escrow(&self, m: &AdminPasswordEscrow) -> Result<(), SecretError> {
+        // The server takes the SID of a local account, or none for a named account that does not exist yet (16.35).
+        assert!(m.account.sid.starts_with("S-1-5-21-") || (m.account.sid.is_empty() && !m.account.builtin), "{:?}", m.account);
         self.escrowed
             .borrow_mut()
             .push((m.rotation_id.clone(), m.account.name.clone(), m.password.expose().to_string()));

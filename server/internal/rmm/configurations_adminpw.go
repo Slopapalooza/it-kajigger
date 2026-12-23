@@ -137,7 +137,9 @@ func (m *module) onAdminPasswordEscrow(ctx context.Context, c *agentConn, raw []
 		return nil
 	}
 	name := cfgLine(in.Account.Name, 256)
-	if !localAccountSID.MatchString(in.Account.SID) || name == "" || !validAdminPassword(in.Password) {
+	// A named account that does not exist yet has no SID: the agent makes it once its password is stored here.
+	newAccount := in.Account.SID == "" && !in.Account.Builtin
+	if (!newAccount && !localAccountSID.MatchString(in.Account.SID)) || name == "" || !validAdminPassword(in.Password) {
 		reply(false, "the escrow is not well formed")
 		return nil
 	}
@@ -299,6 +301,22 @@ func (m *module) onAdminPasswordSet(ctx context.Context, c *agentConn, raw []byt
 		Data: map[string]any{"item_id": partID, "admin_password_id": id}})
 	ack()
 	return nil
+}
+
+// noteAccountSIDs puts the SID a report names on the newest stored password of the part. The password of a new account is
+// stored before the account exists, so only a report can name it.
+func (m *module) noteAccountSIDs(ctx context.Context, deviceID int64, ep *effectivePolicy, items []cfgReportItem) {
+	rotating := rotatingParts(ep)
+	for _, it := range items {
+		sid, _ := it.rotation["sid"].(string)
+		if rotating[it.ID] == nil || !localAccountSID.MatchString(sid) {
+			continue
+		}
+		if _, err := m.a.DB.Exec(ctx, `update admin_passwords set account_sid = $3 where account_sid = '' and id = (select id from admin_passwords
+			where device_id = $1 and part_id = $2 and state <> 'replaced' order by escrowed_at desc, id desc limit 1)`, deviceID, it.ID, sid); err != nil {
+			slog.Warn("name the account of a stored local administrator password", "device", deviceID, "err", err)
+		}
+	}
 }
 
 // passwordAgeSlack is how much older than the device's last rotation the newest stored password has to be before the

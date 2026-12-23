@@ -397,7 +397,11 @@ func TestConfigurationsStage3(t *testing.T) {
 	if f := escrow(connA, r1, p1, map[string]any{"sid": "S-1-5-21-111-222-333-500", "name": "itkj-admin", "builtin": true}); f["stored"] != false {
 		t.Fatalf("built-in for a named part: %v", f)
 	}
-	if f := escrow(connA, r1, p1, acct); f["stored"] != true || f["error"] != nil || f["rotation_id"] != r1 {
+	if f := escrow(connA, r1, p1, map[string]any{"sid": "", "name": "Administrator", "builtin": true}); f["stored"] != false {
+		t.Fatalf("built-in without a SID: %v", f)
+	}
+	// The account does not exist yet: the agent makes it with the password that is stored here first.
+	if f := escrow(connA, r1, p1, map[string]any{"sid": "", "name": "itkj-admin", "builtin": false}); f["stored"] != true || f["error"] != nil || f["rotation_id"] != r1 {
 		t.Fatalf("escrow: %v", f)
 	}
 	if f := escrow(connA, r1, p1, acct); f["stored"] != true {
@@ -425,6 +429,23 @@ func TestConfigurationsStage3(t *testing.T) {
 	settle(connA, r1, "set")
 	if got := states(); got != "1=current" {
 		t.Fatalf("after set: %s", got)
+	}
+	storedSID := func(rid string) (sid string) {
+		t.Helper()
+		mustDo(t, a.DB.QueryRow(ctx, `select account_sid from admin_passwords where device_id = $1 and rotation_id = $2::text::uuid`, devA, rid).Scan(&sid))
+		return sid
+	}
+	// The next report names the account that was made.
+	named := func(sid string) {
+		t.Helper()
+		report(connA, map[string]any{"id": adminPart, "revision": 2, "type": "admin_password", "state": "applied",
+			"rotation": map[string]any{"account": `S3-A\itkj-admin`, "sid": sid, "rotated_at": time.Now().UTC().Format(time.RFC3339), "due_at": nil}})
+	}
+	if named("S-1-5-18"); storedSID(r1) != "" {
+		t.Fatalf("not a local account: %q", storedSID(r1))
+	}
+	if named("S-1-5-21-111-222-333-1004"); storedSID(r1) != "S-1-5-21-111-222-333-1004" {
+		t.Fatalf("the new account's SID: %q", storedSID(r1))
 	}
 	escrow(connA, r2, p2, acct)
 	settle(connA, r2, "unknown")

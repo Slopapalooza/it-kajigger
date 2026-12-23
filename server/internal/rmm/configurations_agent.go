@@ -954,6 +954,7 @@ func (m *module) ingestConfigurations(ctx context.Context, c *agentConn, data js
 	for _, it := range refusals {
 		m.noteCredentialsRefused(ctx, ep, c.deviceID, it)
 	}
+	m.noteAccountSIDs(ctx, c.deviceID, ep, rotated)
 	m.requestMissingPasswords(ctx, c, ep, rotated)
 	m.evalConfigAlert(ctx, c.deviceID)
 	return nil
