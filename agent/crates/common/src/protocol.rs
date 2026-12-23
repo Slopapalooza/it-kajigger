@@ -1243,6 +1243,10 @@ pub struct StateMessage {
     pub isolation_desired: Option<bool>,
     #[serde(default)]
     pub isolation_reason: Option<String>,
+    /// The addresses the server's name stands for now, sent to an isolated agent, which may be unable to look the name
+    /// up (section 4.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_addresses: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -3201,7 +3205,17 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         }
         match parse_server(json!({"type": "state"})) {
-            ServerMessage::State(s) => assert_eq!(s.isolation_desired, None),
+            ServerMessage::State(s) => {
+                assert_eq!(s.isolation_desired, None);
+                assert_eq!(s.server_addresses, None);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse_server(json!({"type": "state", "server_addresses": ["203.0.113.10", "2001:db8::10"]})) {
+            ServerMessage::State(s) => {
+                assert_eq!(s.isolation_desired, None, "the addresses change nothing about the isolation");
+                assert_eq!(s.server_addresses.map(|a| a.len()), Some(2));
+            }
             other => panic!("unexpected {other:?}"),
         }
     }

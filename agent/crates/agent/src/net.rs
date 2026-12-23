@@ -4,6 +4,7 @@
 //! roots plus the Mozilla set) is used everywhere. Plain `http://` and
 //! `ws://` are supported for development servers.
 
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -41,8 +42,43 @@ pub fn tls_config() -> Result<Arc<rustls::ClientConfig>> {
     Ok(CONFIG.get_or_init(|| built).clone())
 }
 
+/// Answers with the addresses of a host when they are known without a lookup; empty when they are not.
+pub type KnownAddresses = Arc<dyn Fn(&str) -> Vec<IpAddr> + Send + Sync>;
+
+/// Whether the name is one of those reserved for "no such computer" (`.invalid`, RFC 6761). They are not looked up: the
+/// question would leave the device.
+pub fn never_resolves(host: &str) -> bool {
+    host.trim_end_matches('.').to_ascii_lowercase().ends_with(".invalid")
+}
+
+/// The client's name lookup: the known addresses first, the operating system's lookup for every other name.
+struct Lookup(KnownAddresses);
+
+impl reqwest::dns::Resolve for Lookup {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let known = (self.0)(name.as_str());
+        Box::pin(async move {
+            let found: Vec<SocketAddr> = if known.is_empty() {
+                if never_resolves(name.as_str()) {
+                    return Err("the name is reserved for no computer".into());
+                }
+                tokio::net::lookup_host((name.as_str(), 0)).await?.collect()
+            } else {
+                known.into_iter().map(|ip| SocketAddr::new(ip, 0)).collect()
+            };
+            Ok(Box::new(found.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
 /// An HTTP client for the agent endpoints.
 pub fn http_client() -> Result<reqwest::Client> {
+    http_client_knowing(Arc::new(|_| Vec::new()))
+}
+
+/// As [`http_client`], reaching a host at its `known` addresses without looking its name up. Only the lookup is
+/// replaced: the TLS certificate must still be valid for the name.
+pub fn http_client_knowing(known: KnownAddresses) -> Result<reqwest::Client> {
     let tls = (*tls_config()?).clone();
     reqwest::Client::builder()
         .use_preconfigured_tls(tls)
@@ -51,6 +87,7 @@ pub fn http_client() -> Result<reqwest::Client> {
         .timeout(Duration::from_secs(120))
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
+        .dns_resolver(Arc::new(Lookup(known)))
         .build()
         .context("could not build the HTTP client")
 }
@@ -77,5 +114,15 @@ mod tests {
         let b = tls_config().expect("tls again");
         assert!(Arc::ptr_eq(&a, &b));
         assert!(http_client().is_ok());
+    }
+
+    #[test]
+    fn names_reserved_for_no_computer_are_not_looked_up() {
+        for name in ["rmm.invalid", "RMM.Invalid."] {
+            assert!(never_resolves(name), "{name}");
+        }
+        for name in ["rmm.example.com", "invalid", "rmm.invalid.example.com", "notinvalid", "203.0.113.10"] {
+            assert!(!never_resolves(name), "{name}");
+        }
     }
 }

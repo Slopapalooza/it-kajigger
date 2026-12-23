@@ -27,6 +27,9 @@ type agentConn struct {
 	done         chan struct{}
 	closeOnce    sync.Once
 	connected    time.Time
+	// addressesTold is the unix time the server last looked its own addresses up for this agent, which was isolated
+	// then (isolated_address.go).
+	addressesTold atomic.Int64
 	// iconsWanted holds the software icon hashes this connection was asked for and has not sent yet.
 	iconMu      sync.Mutex
 	iconsWanted map[string]bool

@@ -303,6 +303,7 @@ pub async fn run(options: RunOptions, stop: CancelFlag) -> Result<ExitAction> {
         supervise("condition monitor", &core, crate::tasks::condition_monitor),
         supervise("lockdown refresh", &core, crate::tasks::lockdown_refresh),
         supervise("Defender policy", &core, crate::tasks::antivirus_policy),
+        supervise("antivirus question", &core, crate::tasks::antivirus_again),
         supervise("remote access", &core, crate::remote::upkeep_task),
         supervise("remote access messages", &core, crate::remote::message_task),
         supervise("JIT admin module", &core, crate::jit::upkeep_task),

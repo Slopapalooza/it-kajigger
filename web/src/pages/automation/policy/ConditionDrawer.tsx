@@ -90,7 +90,7 @@ export const CONDITION_TYPES: Record<ConditionType, TypeInfo> = {
     fields: [{ key: "threshold_days", label: "Running for more than", kind: "number", suffix: "days", min: 1, max: 3650 }],
   },
   av_health: {
-    label: "Antivirus health", description: "Defender is disabled, real-time protection is off, or definitions are old, while no other antivirus is active.", icon: ShieldAlert, defaultName: "Antivirus needs attention", defaultSeverity: "major",
+    label: "Antivirus health", description: "Defender is disabled or does not answer, real-time protection is off, or definitions are old, while no other antivirus is active; or the device is online but no longer reports its antivirus. Agents up to 0.1.43 do not report while Defender is off: for them this counts only when Defender was the antivirus and no other is known.", icon: ShieldAlert, defaultName: "Antivirus needs attention", defaultSeverity: "major",
     defaults: { max_signature_age_days: 7 },
     fields: [{ key: "max_signature_age_days", label: "Definitions older than", kind: "number", suffix: "days", min: 1, max: 365 }],
   },
@@ -171,7 +171,7 @@ export function conditionSummary(c: Condition): string {
     case "offline": return `Not connected for ${count(p.duration_minutes, "minute")}`;
     case "reboot_pending": return `Restart pending for ${hoursText(p.duration_hours)}`;
     case "uptime": return `Running for more than ${count(p.threshold_days, "day")} without a restart`;
-    case "av_health": return `Defender disabled, real-time protection off, or definitions older than ${count(p.max_signature_age_days, "day")}`;
+    case "av_health": return `Defender disabled, real-time protection off, definitions older than ${count(p.max_signature_age_days, "day")}, or no antivirus report`;
     case "patch_failed": return failedLevelText(p.min_severity);
     case "service": return `Service ${p.name || "?"} not running for ${count(p.duration_minutes, "minute")}`;
     case "process": return `Process ${p.name || "?"} ${p.state === "running" ? "running" : "not running"} for ${count(p.duration_minutes, "minute")}`;

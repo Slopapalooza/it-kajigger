@@ -66,7 +66,8 @@ export default function LockdownSection() {
           emptyText="Nothing else is allowed. Only the IT-Kajigger server is reachable."
           validate={validateAllowEntry}
         />
-        <BoolSetting path="allow_dns" fallback label="Allow DNS" help="Keeps name lookups working, which the device needs to reach this server or anything in the list by name." />
+        <BoolSetting path="allow_dns" fallback label="Allow DNS"
+          help="Keeps name lookups working for everything on the device. Without it, the agent still reaches this server at the addresses it knows. Agents up to 0.1.43 cannot: update them first, or list your DNS servers above, or a locked-down device does not come back once its connection ends. Before this server moves to a new private address, or changes its address while a locked-down device is offline, release the device or list your DNS servers above." />
         <BoolSetting path="allow_dhcp" fallback label="Allow DHCP" help="Lets the device renew its IP address, so it stays on the network during a long lockdown." />
         <TextSetting
           path="message"

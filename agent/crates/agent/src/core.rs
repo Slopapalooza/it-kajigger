@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 use tokio::sync::{mpsc, Notify};
 
 use crate::config::{AgentConfig, AgentState, PolicyState};
+use crate::defender::silence::{self, Answer, Silence};
 use crate::inventory::{self, metrics::MetricsCollector};
 use crate::jobs::output::JobSink;
 use crate::lockdown::{self, IsolateError};
@@ -118,6 +119,9 @@ pub struct Core {
     pub ghost: crate::ghost::Ghost,
     /// The SNMP trap relay (section 12).
     pub relay: crate::snmp_relay::Relay,
+    /// Where the antivirus report comes from, and what happens to it while Defender does not answer.
+    antivirus: Box<dyn silence::Source>,
+    silence: Mutex<Silence>,
     /// BitLocker: jobs waiting for the server to store a recovery key, and the progress refresh.
     pub bitlocker: crate::bitlocker::State,
     /// Desktop previews (section 13).
@@ -155,6 +159,8 @@ pub struct Machine {
     pub signing: signing::Backends,
     /// Where the SNMP relay listens, and its firewall rule.
     pub relay: crate::snmp_relay::Backend,
+    /// The antivirus report, and the clock for asking again.
+    pub antivirus: Box<dyn silence::Source>,
 }
 
 impl Machine {
@@ -165,6 +171,7 @@ impl Machine {
             jit: crate::jit::system_host(),
             signing: signing::system_backends(),
             relay: crate::snmp_relay::Backend::system(),
+            antivirus: Box::new(silence::Machine),
         }
     }
 }
@@ -254,7 +261,12 @@ impl Core {
     ) -> Result<Arc<Core>> {
         let (volatile_tx, volatile_rx) = mpsc::channel(256);
         let policy = PolicyState::load(&paths);
-        let state = AgentState::load(&paths.state_file());
+        let mut state = AgentState::load(&paths.state_file());
+        let silence = Silence::started(
+            machine.antivirus.now(),
+            machine.antivirus.uptime(),
+            &mut state.av_ask_again_at,
+        );
         let outbox = Outbox::open(&paths.outbox_dir());
         let ghost = crate::ghost::Ghost::new(&paths.data_dir);
         let relay = crate::snmp_relay::Relay::new(paths.snmp_relay_file(), machine.relay);
@@ -266,8 +278,20 @@ impl Core {
             policy_version: policy.version,
             ..RuntimeStatus::default()
         };
-        let http = crate::net::http_client()?;
         let config = Arc::new(Mutex::new(config));
+        let lockdown = Arc::new(lockdown);
+        // An isolated machine may have no DNS; the lockdown knows where the server is.
+        let http = crate::net::http_client_knowing({
+            let (config, lockdown) = (config.clone(), lockdown.clone());
+            Arc::new(move |host: &str| {
+                let server = config.lock().unwrap_or_else(|e| e.into_inner()).server.clone();
+                if server.host().eq_ignore_ascii_case(host) {
+                    lockdown.server_addresses()
+                } else {
+                    Vec::new()
+                }
+            })
+        })?;
         // The module's package is downloaded from whatever server the agent is enrolled with at that time.
         let server = {
             let config = config.clone();
@@ -323,7 +347,7 @@ impl Core {
             volatile_rx: tokio::sync::Mutex::new(volatile_rx),
             connected: AtomicBool::new(false),
             approved: AtomicBool::new(false),
-            lockdown: Arc::new(lockdown),
+            lockdown,
             remote: Remote::new(remote_manager),
             jit: crate::jit::Jit::new(jit_manager),
             link_changed: Notify::new(),
@@ -338,6 +362,8 @@ impl Core {
             jobs: crate::jobs::Registry::default(),
             ghost,
             relay,
+            antivirus: machine.antivirus,
+            silence: Mutex::new(silence),
             bitlocker: crate::bitlocker::State::default(),
             previews: crate::desktop_preview::Previews::system(),
             library,
@@ -663,6 +689,8 @@ impl Core {
             } else if section == Section::Configurations {
                 // So do configurations (section 16.34).
                 self.configs.report()
+            } else if section == Section::Antivirus {
+                self.antivirus_report().await?
             } else {
                 let options = inventory::Options {
                     escrow_recovery_keys: self.policy().config.agent.escrow_recovery_keys,
@@ -679,6 +707,47 @@ impl Core {
         }));
         log::info!(target: "inventory", "{} inventory sent", section.as_str());
         Ok(data)
+    }
+
+    /// The antivirus report, or an error when it is held back because Defender may only be busy (section 4.4).
+    async fn antivirus_report(&self) -> Result<Value> {
+        match self.antivirus.ask().await {
+            Ok(Answer::Report(report)) => {
+                self.with_silence(|silence, _, again| silence.answered(again));
+                Ok(report)
+            }
+            Ok(Answer::Silent { report, reason }) => {
+                match self.with_silence(|silence, now, again| silence.silent(now, again)) {
+                    None => Ok(report),
+                    Some(at) => anyhow::bail!(
+                        "Microsoft Defender did not answer ({reason}); it may be starting or updating itself, so the last report \
+                         stays, and the agent asks again at {}",
+                        kajigger_common::timefmt::unix_to_rfc3339(at).unwrap_or_default()
+                    ),
+                }
+            }
+            Err(e) => {
+                self.with_silence(|silence, now, again| silence.failed(now, again));
+                Err(e)
+            }
+        }
+    }
+
+    /// Whether an antivirus report was held back and it is time to ask again.
+    pub fn antivirus_due(&self) -> bool {
+        self.with_silence(|silence, now, again| silence.due(now, again))
+    }
+
+    /// Runs `step` with the time and the stored time of the next question, and stores that when it changed.
+    fn with_silence<T>(&self, step: impl FnOnce(&mut Silence, i64, &mut Option<i64>) -> T) -> T {
+        let mut silence = self.silence.lock().unwrap_or_else(|e| e.into_inner());
+        let before = self.state.lock().unwrap_or_else(|e| e.into_inner()).av_ask_again_at;
+        let mut again = before;
+        let result = step(&mut silence, self.antivirus.now(), &mut again);
+        if again != before {
+            self.with_state(|s| s.av_ask_again_at = again);
+        }
+        result
     }
 
     /// Sends the given sections, logging (not propagating) failures.
@@ -868,6 +937,39 @@ impl Core {
             }
             let reason = reason.unwrap_or_else(|| "Released by the server".to_string());
             self.set_isolation(false, IsolationSource::Server, &reason).await;
+        }
+    }
+
+    /// Looks the host names of a lockdown up again and updates its rules when their addresses changed. False when the
+    /// agent may not change the firewall.
+    pub async fn refresh_lockdown(&self) -> bool {
+        let Ok(permit) = self.safe.authorize("lockdown refresh") else {
+            return false;
+        };
+        let manager = self.lockdown.clone();
+        let request = self.lockdown_request(&manager.state().reason);
+        match tokio::task::spawn_blocking(move || manager.refresh(&permit, &request)).await {
+            Ok(Ok(true)) => log::info!(target: "lockdown", "allow rules updated after resolving host names again"),
+            Ok(Ok(false)) => {}
+            Ok(Err(e)) => log::error!(target: "lockdown", "could not refresh the allow rules: {e}"),
+            Err(e) => log::error!(target: "lockdown", "the refresh task failed: {e}"),
+        }
+        true
+    }
+
+    /// The server welcomed this device on a connection to `address`.
+    pub fn on_server_answered(self: &Arc<Self>, address: std::net::IpAddr) {
+        if self.lockdown.server_answered_at(address) {
+            let core = self.clone();
+            tokio::spawn(async move { core.refresh_lockdown().await });
+        }
+    }
+
+    /// Takes the server's current addresses from a `state` message, for reaching it again without DNS.
+    pub async fn on_server_addresses(&self, told: &[String]) {
+        if self.lockdown.learn_server_addresses(told) {
+            log::info!(target: "lockdown", "the server's addresses changed; bringing the allow rules up to date");
+            self.refresh_lockdown().await;
         }
     }
 
@@ -1848,6 +1950,27 @@ pub mod testing {
         signing_backends: signing::Backends,
         prepare: impl FnOnce(&Paths),
     ) -> Arc<Core> {
+        core_on(safe, module, signing_backends, silence::fake::FakeSource::default(), prepare)
+    }
+
+    /// As [`core`], with the given antivirus and clock.
+    pub fn core_with_antivirus(source: silence::fake::FakeSource, prepare: impl FnOnce(&Paths)) -> Arc<Core> {
+        core_on(
+            true,
+            remote::fake::FakeModule::absent(),
+            signing::fake::backends(),
+            source,
+            prepare,
+        )
+    }
+
+    fn core_on(
+        safe: bool,
+        module: remote::fake::FakeModule,
+        signing_backends: signing::Backends,
+        antivirus: silence::fake::FakeSource,
+        prepare: impl FnOnce(&Paths),
+    ) -> Arc<Core> {
         let paths =
             Paths::new(std::env::temp_dir().join(format!("kajigger-core-test-{}", uuid::Uuid::new_v4().as_simple())));
         Core::prepare_directories(&paths).expect("dirs");
@@ -1871,6 +1994,7 @@ pub mod testing {
                 jit: Box::new(crate::jit::fake::FakeHost::absent()),
                 signing: signing_backends,
                 relay: crate::snmp_relay::fake::backend().0,
+                antivirus: Box::new(antivirus),
             },
             CancelFlag::new(),
         )
