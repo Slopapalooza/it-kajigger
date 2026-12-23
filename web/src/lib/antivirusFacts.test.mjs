@@ -1,7 +1,7 @@
 // Tests for antivirusFacts.ts (the state column of the Antivirus page). Run from web/: node --test src/lib/*.test.mjs
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { defenderSilent, overdueText, protectionState } from "./antivirusFacts.ts";
+import { defenderSilent, lockdownHint, overdueText, protectionState } from "./antivirusFacts.ts";
 
 const row = (extra = {}) => ({ status: { realtime_enabled: true }, other_products: [], active_threats: 0, av_report_overdue: false, ...extra });
 
@@ -28,6 +28,13 @@ test("an agent that cannot tell is a reason to update it, not a missing report",
   assert.equal(overdueText("agent_outdated", ""), "Antivirus not known: update the agent to see this");
   assert.equal(overdueText("overdue", "Dec 1"), "No antivirus report since Dec 1");
   assert.equal(overdueText("waiting", ""), "No current antivirus report");
+});
+
+test("a device locked down without DNS is to be released before the server moves", () => {
+  assert.match(lockdownHint(true, false), /blocks DNS: release the device before/);
+  assert.equal(lockdownHint(true, true), null);
+  assert.equal(lockdownHint(true, undefined), null);
+  assert.equal(lockdownHint(false, false), null);
 });
 
 test("a Defender that does not answer is a problem unless another product is on", () => {

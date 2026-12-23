@@ -35,6 +35,13 @@ export function protectionState(r: ReportRow, hasProblems: boolean): "protected"
 }
 
 /**
+ * What to know before the server moves, on the card of a device that is to be locked down: without DNS it follows only
+ * some changes of the server's address. Null when the policy allows DNS, or is not loaded yet.
+ */
+export const lockdownHint = (lockedDown: boolean, allowDns: boolean | undefined): string | null =>
+  lockedDown && allowDns === false ? "Its policy blocks DNS: release the device before this server's address changes." : null;
+
+/**
  * Why an overdue report leaves the state open: what to say about it, given when it arrived ("" when there is none, or one
  * from before the server noted the time).
  */

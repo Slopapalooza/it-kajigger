@@ -495,18 +495,25 @@ impl Manager {
     }
 
     /// Notes where the server is: the other end of a connection on which it proved to be the server, with its
-    /// certificate (over https) and its welcome. True when that is news to an isolated machine; a [`Manager::refresh`]
-    /// then closes the address used before, unless something else still allows it.
+    /// certificate (over https) and its welcome. When the server named that address itself, its list takes the place of
+    /// what a lookup found earlier: those addresses may belong to somebody else by now. A lookup that works puts back
+    /// what it finds. True when any of this is news to an isolated machine; a [`Manager::refresh`] then closes the
+    /// addresses that nothing allows any more.
     pub fn server_answered_at(&self, address: IpAddr) -> bool {
         *self.server_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(address);
         let used = address.to_string();
         let state = self.state();
-        if !state.isolated || state.used_address == used || !is_other_computer(&address) {
+        let given_up = state.told_addresses.contains(&used)
+            && state.server_addresses.iter().any(|a| !state.told_addresses.contains(a));
+        if !state.isolated || !is_other_computer(&address) || (state.used_address == used && !given_up) {
             return false;
         }
         let kept = self.update_state(|s| {
             if s.isolated {
                 s.used_address = used;
+                if given_up {
+                    s.server_addresses = s.told_addresses.clone();
+                }
             }
         });
         if let Err(e) = &kept {
@@ -1058,7 +1065,10 @@ impl Manager {
         if !state.isolated || state.since != before.since {
             return Ok(false);
         }
-        if state.told_addresses != before.told_addresses || state.used_address != before.used_address {
+        if state.told_addresses != before.told_addresses
+            || state.used_address != before.used_address
+            || state.server_addresses != before.server_addresses
+        {
             // The server's addresses arrived in the meantime; the refresh that follows them has them in its rules.
             return Ok(false);
         }
@@ -1934,7 +1944,8 @@ mod tests {
         assert!(open(&f, "203.0.113.10") && open(&f, "203.0.113.77"));
         assert!(manager.server_answered_at(ip("203.0.113.77")), "the server moved there");
         assert!(!manager.server_answered_at(ip("203.0.113.77")), "known already");
-        let _ = manager.refresh(&permit(), &request()).expect("refresh");
+        assert_eq!(manager.refresh(&permit(), &request()), Ok(true));
+        assert!(open(&f, "203.0.113.77") && !open(&f, "203.0.113.10"), "the first address is given up");
 
         // The name now stands for an address where the server is not.
         assert!(manager.learn_server_addresses(&told("203.0.113.99")));
@@ -1961,10 +1972,67 @@ mod tests {
         let manager = restarted(&f, &["203.0.113.55"]);
         assert_eq!(manager.refresh(&permit(), &request()), Ok(true));
         assert!(open(&f, "203.0.113.55") && open(&f, "203.0.113.100"));
-        assert!(!open(&f, "203.0.113.10"), "neither used nor found any more");
         assert!(manager.server_answered_at(ip("203.0.113.55")));
         assert_eq!(manager.refresh(&permit(), &request()), Ok(true));
         assert!(open(&f, "203.0.113.55") && !open(&f, "203.0.113.100"));
+    }
+
+    /// The addresses found before the isolation close once the server has welcomed the device at one it named, without any
+    /// lookup, and stay closed after a restart. One that the server still names stays open.
+    #[test]
+    fn addresses_found_earlier_close_when_the_server_answers_where_it_said() {
+        let f = fixture(true);
+        let list = |a: &[&str]| a.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        let first = restarted(&f, &["203.0.113.10", "203.0.113.11", "203.0.113.77"]);
+        first.server_answered_at(ip("203.0.113.10"));
+        first.isolate(&permit(), &request(), false).expect("isolate");
+
+        let manager = restarted(&f, &[]);
+        assert!(manager.learn_server_addresses(&list(&["203.0.113.11", "203.0.113.77"])));
+        manager.refresh(&permit(), &request()).expect("refresh");
+        assert!(!manager.server_answered_at(ip("203.0.113.10")), "nothing new: the server is where it was");
+        assert!(open(&f, "203.0.113.10") && open(&f, "203.0.113.11") && open(&f, "203.0.113.77"));
+
+        assert!(manager.server_answered_at(ip("203.0.113.77")));
+        assert_eq!(manager.refresh(&permit(), &request()), Ok(true));
+        assert!(!open(&f, "203.0.113.10"), "the address the server gave up is still open");
+        assert!(open(&f, "203.0.113.11") && open(&f, "203.0.113.77"));
+        let manager = restarted(&f, &[]);
+        assert_eq!(manager.startup(&permit(), &request()), StartupOutcome::Reapplied);
+        assert_eq!(manager.refresh(&permit(), &request()), Ok(false));
+        assert!(!open(&f, "203.0.113.10"));
+
+        // The server gives up .11 while the device stays at .77: the next welcome there settles it.
+        assert!(manager.learn_server_addresses(&list(&["203.0.113.77"])));
+        manager.refresh(&permit(), &request()).expect("refresh");
+        assert!(open(&f, "203.0.113.11"), "no welcome since");
+        assert!(manager.server_answered_at(ip("203.0.113.77")));
+        assert_eq!(manager.refresh(&permit(), &request()), Ok(true));
+        assert!(open(&f, "203.0.113.77") && !open(&f, "203.0.113.11"));
+        assert!(!manager.server_answered_at(ip("203.0.113.77")), "settled");
+
+        // A lookup that works decides again.
+        let manager = restarted(&f, &["203.0.113.10", "203.0.113.77"]);
+        assert_eq!(manager.refresh(&permit(), &request()), Ok(true));
+        assert!(open(&f, "203.0.113.10") && open(&f, "203.0.113.77"));
+    }
+
+    /// The server names its public address to a device that uses the private one: the private one stays.
+    #[test]
+    fn a_private_address_in_use_outlives_the_servers_list() {
+        let f = fixture(true);
+        let first = restarted(&f, &["192.168.7.20"]);
+        first.server_answered_at(ip("192.168.7.20"));
+        first.isolate(&permit(), &request(), false).expect("isolate");
+        for _ in 0..2 {
+            let manager = restarted(&f, &[]);
+            assert_eq!(manager.startup(&permit(), &request()), StartupOutcome::Reapplied);
+            manager.learn_server_addresses(&["203.0.113.77".to_string()]);
+            assert!(!manager.server_answered_at(ip("192.168.7.20")));
+            manager.refresh(&permit(), &request()).expect("refresh");
+            assert!(open(&f, "192.168.7.20") && open(&f, "203.0.113.77"));
+            assert_eq!(manager.server_addresses().first(), Some(&ip("192.168.7.20")));
+        }
     }
 
     /// A lookup that finds the address in use beside the known ones changes no rule, but it counts when DNS is gone later.

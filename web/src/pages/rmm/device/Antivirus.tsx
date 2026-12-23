@@ -11,7 +11,7 @@ import {
   avFeatureLabel, DEFENDER_SILENT, defenderCanTurnOn, defenderInactive, knownProductNote, lockSource, overdueReport, showDefender, NETWORK_INSPECTION_GUIDANCE,
   protectionStates, TAMPER_GUIDANCE, type AvFeature, type ProtectionState,
 } from "@/lib/antivirus";
-import { defenderSilent } from "@/lib/antivirusFacts";
+import { defenderSilent, lockdownHint } from "@/lib/antivirusFacts";
 import { api, errorMessage } from "@/lib/api";
 import { fmtDateTime } from "@/lib/format";
 import { useCan, useScope } from "@/lib/scope";
@@ -25,9 +25,11 @@ import { devicePolicyKey, policySection, sectionPolicy, useDevicePolicy, type De
 function LockdownCard() {
   const { device, engageLockdown, releaseLockdown } = useDevice();
   const canIsolate = useCan("devices.isolate");
+  const policy = useDevicePolicy(device.id);
   const desired = device.isolation_desired;
   const actual = device.isolation_actual;
   const state = desired && actual ? "Locked down" : desired ? "Lockdown pending" : actual ? "Releasing" : "Not locked down";
+  const hint = lockdownHint(desired, policy.data?.config?.lockdown?.allow_dns);
   return (
     <Card title="Lockdown">
       <div className="flex items-start gap-3">
@@ -42,6 +44,7 @@ function LockdownCard() {
             {!desired && actual && "Waiting for the agent to lift network isolation."}
             {!desired && !actual && "Lockdown cuts the device off from everything except IT-Kajigger and its policy's allow list."}
           </p>
+          {hint && <p className="mt-1 text-[13px] text-ink-600">{hint}</p>}
         </div>
       </div>
       {(desired || actual || device.isolation_changed_at) && (

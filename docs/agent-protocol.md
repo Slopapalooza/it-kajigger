@@ -918,7 +918,9 @@ one before.
 
 The address in use stays allowed, and is tried first, whatever a lookup or the server says: the end of the connection
 on which the server last welcomed the agent, over https with a certificate valid for its name. It closes once the server
-has welcomed the agent at another address, unless a lookup or the server still names it.
+has welcomed the agent at another address, unless a lookup or the server still names it. When that other address is one
+from the message, the message's list also takes the place of what the last lookup found: the addresses from before the
+isolation close too, unless the server still names them. A lookup that works decides again.
 
 A private address (RFC 1918, 100.64.0.0/10, or fc00::/7) is another computer in every network but the server's. The agent
 takes one from the message only when its own lookup found it or it is the address in use. A device isolated in the
