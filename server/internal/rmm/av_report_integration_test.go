@@ -94,7 +94,7 @@ func (r *avReportRig) quiet(when, state, product string) {
 	r.heartbeat()
 	row := r.row()
 	known, _ := row["av_known_product"].(string)
-	if r.alert() != "" || r.health() != "healthy" || row["av_report_state"] != state || known != product || (known != "") != (row["av_known_product_at"] != nil) {
+	if r.alert() != "" || r.health() != "healthy" || row["av_report_state"] != state || known != product || (known == "" && row["av_known_product_at"] != nil) {
 		r.t.Fatalf("%s: alert %q, health %s, state %v, product %v (%v); want no alert, state %s, product %q",
 			when, r.alert(), r.health(), row["av_report_state"], row["av_known_product"], row["av_known_product_at"], state, product)
 	}
@@ -107,6 +107,13 @@ func (r *avReportRig) alerted(when, msg string) {
 	if row := r.row(); !strings.HasPrefix(r.alert(), msg) || r.health() != "unhealthy" || row["av_known_product"] != nil {
 		r.t.Fatalf("%s: alert %q, health %s, product %v; want alert %q", when, r.alert(), r.health(), row["av_known_product"], msg)
 	}
+}
+
+// beforeUpdate makes the device's report one that was stored before the server noted the time of reports, some hours after
+// the update (migration 0325).
+func (r *avReportRig) beforeUpdate() {
+	r.t.Helper()
+	r.set(`av_reported_at = null, av_report_due_at = now() - interval '1 minute'`)
 }
 
 // alert is the message of the open av_health alert ("" for none).
@@ -218,10 +225,10 @@ func TestAntivirusReportAfterReconnect(t *testing.T) {
 	if r.row()["av_report_overdue"] != true {
 		t.Fatal("the page shows the three days old report as current")
 	}
-	r.connect(61 * time.Minute)
+	r.connect(121 * time.Minute)
 	r.heartbeat()
 	if !strings.HasPrefix(r.alert(), "No antivirus report since ") {
-		t.Fatalf("an hour after it connected: alert %q", r.alert())
+		t.Fatalf("two hours after it connected: alert %q", r.alert())
 	}
 	// An open alert stays open while the device connects again.
 	r.connect(time.Minute)
@@ -258,7 +265,24 @@ func TestAntivirusDefenderDoesNotAnswer(t *testing.T) {
 	}
 }
 
-// The limit follows the policy's inventory interval, also when that changes after the report.
+// Defender may not answer yet when a device starts. The agent holds that report back and sends the next one with its second
+// inventory, an hour and a scan for updates later.
+func TestAntivirusFirstReportHeldBack(t *testing.T) {
+	r := newAvReportRig(t, "b2", fmt.Sprintf(avConditionOnly, ""))
+	r.report(avGood)
+	r.age(14 * time.Hour)
+	for _, up := range []time.Duration{time.Minute, 61 * time.Minute, 95 * time.Minute} {
+		r.connect(up)
+		r.other()
+		r.quiet(fmt.Sprintf("%v after the start", up), "waiting", "")
+	}
+	r.report(avGood)
+	r.connect(3 * time.Hour)
+	r.quiet("reported with the second inventory", "current", "")
+}
+
+// The limit follows the policy's inventory interval, also when that changes after the report. A shorter interval leaves
+// the device the time to report under it.
 func TestAntivirusReportFollowsInventoryInterval(t *testing.T) {
 	r := newAvReportRig(t, "d", fmt.Sprintf(avConditionOnly, `,"agent":{"inventory_minutes":1440}`))
 	r.report(avGood)
@@ -272,9 +296,39 @@ func TestAntivirusReportFollowsInventoryInterval(t *testing.T) {
 	}
 	mustExec(t, r.ctx, r.m.a.DB, `update policies set config = config || '{"agent":{"inventory_minutes":60}}' where id = $1`, r.policyID)
 	r.m.policies.clear()
+	r.quiet("just after the change to hourly inventory", "current", "")
+	if !near(r.dueIn(), 4*time.Hour) {
+		t.Fatalf("after the change to hourly inventory the report is due in %v", r.dueIn())
+	}
+	r.set(`av_report_due_at = av_report_due_at - interval '3 hours'`) // three hours of heartbeats
+	r.quiet("three hours after the change", "current", "")
+	if !near(r.dueIn(), time.Hour) {
+		t.Fatalf("a heartbeat moved the due time: %v", r.dueIn())
+	}
+	r.set(`av_report_due_at = av_report_due_at - interval '2 hours'`)
 	r.heartbeat()
 	if !strings.HasPrefix(r.alert(), "No antivirus report since ") {
-		t.Fatalf("with hourly inventory: alert %q", r.alert())
+		t.Fatalf("five hours after the change to hourly inventory: alert %q", r.alert())
+	}
+	if d := r.dueIn(); d > 0 {
+		t.Fatalf("an overdue report got more time: %v", d)
+	}
+
+	// What was left of the longer limit is less than the new one: nothing is added to it.
+	r.report(avGood)
+	r.set(`av_reported_at = now() - interval '49 hours', av_report_due_at = now() + interval '1 hour'`)
+	r.heartbeat()
+	if !near(r.dueIn(), time.Hour) {
+		t.Fatalf("the shorter interval moved the due time out: %v", r.dueIn())
+	}
+
+	// A longer interval moves it out.
+	r.report(avGood)
+	mustExec(t, r.ctx, r.m.a.DB, `update policies set config = config || '{"agent":{"inventory_minutes":1440}}' where id = $1`, r.policyID)
+	r.m.policies.clear()
+	r.heartbeat()
+	if !near(r.dueIn(), 50*time.Hour) {
+		t.Fatalf("with daily inventory again the report is due in %v", r.dueIn())
 	}
 }
 
@@ -287,7 +341,7 @@ func TestAntivirusNeverReported(t *testing.T) {
 	}
 	mustExec(t, r.ctx, r.m.a.DB, `update devices set av_report_due_at = now() - interval '1 minute' where id = $1`, r.id)
 	r.heartbeat()
-	if r.alert() != "The device has not reported its antivirus, so it is not known whether it is protected" {
+	if r.alert() != "There is no current antivirus report from the device, so it is not known whether it is protected" {
 		t.Fatalf("alert %q", r.alert())
 	}
 

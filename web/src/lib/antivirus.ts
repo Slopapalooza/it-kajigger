@@ -128,6 +128,9 @@ export function overdueReport(r: AvReportAge): string | null {
   return overdueText(r.av_report_state, r.av_reported_at ? fmtDateTime(r.av_reported_at) : "");
 }
 
+/** When a known product was last seen, to follow its name. */
+export const knownProductSeen = (r: AvReportAge): string => r.av_known_product_at ? `last seen ${fmtDateTime(r.av_known_product_at)}` : "from an earlier report";
+
 /** Why the server knows a product but not whether it is on. */
 export const knownProductNote = (r: AvReportAge): string => r.av_report_overdue
   ? "This version of the agent does not report while another product keeps Microsoft Defender off. Update the agent to see the product's state."

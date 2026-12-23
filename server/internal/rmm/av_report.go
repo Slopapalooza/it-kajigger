@@ -29,8 +29,10 @@ const (
 	avReportRounds = 2
 	avReportSlack  = 2 * time.Hour
 	// avFirstReport is how long a device may take to report after it connects. A device that was switched off comes back
-	// with an overdue report, which says nothing about its antivirus until this has passed.
-	avFirstReport = time.Hour
+	// with an overdue report, which says nothing about its antivirus until this has passed. When Defender does not answer
+	// yet, the agent holds the first report back; the second one starts an hour after the first and waits for the scan
+	// for updates again.
+	avFirstReport = 2 * time.Hour
 )
 
 // What an overdue antivirus report means (avOverdueSQL), as av_report_state in the API.
@@ -40,7 +42,8 @@ const (
 	// avStateOther: the agent does not report while Defender is off, and another antivirus product is known.
 	avStateOther = "other_product"
 	// avStateOldAgent: the agent does not report while Defender is off, and nothing says that Defender was on or that
-	// another product is there. Only a newer agent can tell.
+	// another product is there. Only a newer agent can tell. A report from before the server noted the time of reports
+	// (migration 0325) may be of any age, so it does not say that Defender was on.
 	avStateOldAgent = "agent_outdated"
 	// avStateWaiting is avStateOverdue on a device that is offline or has only just connected (API only).
 	avStateWaiting = "waiting"
@@ -65,18 +68,19 @@ const (
 
 	// avKnownFor is how long another product counts after it was last seen, in the software list or in a report. It is
 	// longer than the longest inventory interval (seven days), so a software list lasts until the next one. A product
-	// that was removed is gone with the next list.
+	// known from the list is gone with the next list that does not have it; one that the last report named stays for the
+	// whole time, since the names in the two can differ. A stored report without a time counts from its due time.
 	avKnownFor = `interval '8 days'`
 
 	// avOtherSQL is the antivirus product besides Defender that the device is known to have, null for none, and
-	// avOtherAtSQL when it was last seen.
+	// avOtherAtSQL when it was last seen (null when that is not known).
 	avOtherSQL = `(case when d.av_installed_at > now() - ` + avKnownFor + ` and d.av_installed is not null then d.av_installed
-		when d.av_reported_at > now() - ` + avKnownFor + ` then ` + avListedSQL + ` end)`
+		when coalesce(d.av_reported_at, d.av_report_due_at) > now() - ` + avKnownFor + ` then ` + avListedSQL + ` end)`
 	avOtherAtSQL = `(case when d.av_installed_at > now() - ` + avKnownFor + ` and d.av_installed is not null then d.av_installed_at else d.av_reported_at end)`
 
 	// avOverdueSQL is what it means that the device's report is overdue.
 	avOverdueSQL = `(case when ` + avTellsSQL + ` then '` + avStateOverdue + `' when ` + avOtherSQL + ` is not null then '` + avStateOther + `'
-		when ` + avDefenderSQL + ` then '` + avStateOverdue + `' else '` + avStateOldAgent + `' end)`
+		when d.av_reported_at is not null and ` + avDefenderSQL + ` then '` + avStateOverdue + `' else '` + avStateOldAgent + `' end)`
 
 	// avStateSQL is the state of the device's report: "current" while nothing is overdue.
 	avStateSQL = `(case when d.av_report_due_at < now() then ` + avOverdueSQL + ` else 'current' end)`
@@ -106,7 +110,7 @@ func avReportLimit(ep *effectivePolicy) time.Duration {
 
 // avReport is what the server knows about when a device reported its antivirus.
 type avReport struct {
-	At  *time.Time // the last report; nil when there was none
+	At  *time.Time // the last report; nil when there was none, or none since the server notes the time
 	Due *time.Time // when the next one is due; nil before the first heartbeat of a device without a report
 }
 
@@ -116,20 +120,29 @@ func (r avReport) overdue(now time.Time) bool { return r.Due != nil && now.After
 // problem is what av_health says about an overdue report.
 func (r avReport) problem() string {
 	if r.At == nil {
-		return "The device has not reported its antivirus, so it is not known whether it is protected"
+		return "There is no current antivirus report from the device, so it is not known whether it is protected"
 	}
 	return "No antivirus report since " + r.At.UTC().Format("2006-01-02 15:04 UTC") + ", so it is not known whether the device is protected"
 }
 
 // settleAvDue keeps the due time in step with the device's policy, whose inventory interval may have changed since the
-// report, and starts the count for a device that has not reported yet.
+// report, and starts the count for a device that has not reported yet. A shorter interval moves it closer, but leaves the
+// device the time to report under the new interval, which it has not heard of before now.
 func (m *module) settleAvDue(ctx context.Context, deviceID int64, r *avReport, ep *effectivePolicy, now time.Time) {
-	due := now.Add(avReportLimit(ep))
+	fresh := now.Add(avReportLimit(ep))
+	due := fresh
 	if r.At != nil {
 		due = r.At.Add(avReportLimit(ep))
 	}
-	if r.Due != nil && (r.At == nil || due.Sub(*r.Due).Abs() < time.Minute) {
-		return
+	if r.Due != nil {
+		if r.At == nil || due.Sub(*r.Due).Abs() < time.Minute {
+			return
+		}
+		if due.Before(*r.Due) {
+			if due = fresh; !due.Before(*r.Due) {
+				return
+			}
+		}
 	}
 	if _, err := m.a.DB.Exec(ctx, `update devices set av_report_due_at = $2 where id = $1`, deviceID, due); err != nil {
 		slog.Warn("record when the antivirus report is due", "device", deviceID, "err", err)

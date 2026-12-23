@@ -9,7 +9,7 @@ import { Badge, Button, cx, EmptyState, PageHeader, Tooltip, useFeedback } from 
 import { ScopeNote } from "@/layout/AppShell";
 import { api, type List } from "@/lib/api";
 import {
-  DEFENDER_SILENT, defenderInactive, knownProductNote, lockSource, otherProductProblems, overdueReport, protectionStates, showDefender, TAMPER_GUIDANCE,
+  DEFENDER_SILENT, defenderInactive, knownProductNote, knownProductSeen, lockSource, otherProductProblems, overdueReport, protectionStates, showDefender, TAMPER_GUIDANCE,
   type AvFeature,
 } from "@/lib/antivirus";
 import { defenderSilent, protectionState } from "@/lib/antivirusFacts";
@@ -176,7 +176,7 @@ function Protection() {
             {p.length > 0 && <div className="pl-[18px] text-[12px] font-medium text-red-700">{p.join(" · ")}</div>}
             {/* Amber only when the device should have reported: not while it is offline, nor with an agent that cannot tell. */}
             {old && <div className={cx("pl-[18px] text-[12px] font-medium", r.av_report_state === "overdue" ? "text-amber-800" : "text-ink-500")}>{old}</div>}
-            {r.av_known_product && <div className="pl-[18px] text-[12px] font-medium text-ink-500">{r.av_known_product}, last seen {fmtDateTime(r.av_known_product_at)}</div>}
+            {r.av_known_product && <div className="pl-[18px] text-[12px] font-medium text-ink-500">{r.av_known_product}, {knownProductSeen(r)}</div>}
             {(r.isolation_desired || r.isolation_actual) && <div className="mt-1 pl-[18px]"><LockdownBadge desired={r.isolation_desired} actual={r.isolation_actual} /></div>}
           </div>
         );

@@ -322,7 +322,8 @@ export default function AntivirusTab() {
               <ShieldQuestion className="mt-0.5 size-4 shrink-0" />
               <span>
                 {outdated ? <>{overdue}. This version does not report while Microsoft Defender is off or does not answer.</> : <>{overdue}, so it is not known whether this device is protected.</>}
-                {device.av_reported_at && (outdated ? ` What follows is what it reported on ${fmtDateTime(device.av_reported_at)}.` : " What follows is what it reported then.")}
+                {(st || silent || others.length > 0) && (!device.av_reported_at ? " What follows is from an earlier report."
+                  : outdated ? ` What follows is what it reported on ${fmtDateTime(device.av_reported_at)}.` : " What follows is what it reported then.")}
                 {!outdated && (!device.online ? " The device reports again when it is back online."
                   : device.av_report_state === "waiting" ? " The device has just connected: its next report is on the way."
                     : " The device is online: look at the agent's log to see why it does not report.")}
@@ -331,7 +332,7 @@ export default function AntivirusTab() {
           )}
           {known ? (
             <EmptyState icon={ShieldCheck} title={known}>
-              Last seen {fmtDateTime(device.av_known_product_at)}. {knownProductNote(device)}
+              {device.av_known_product_at ? `Last seen ${fmtDateTime(device.av_known_product_at)}.` : "Known from an earlier report."} {knownProductNote(device)}
             </EmptyState>
           ) : deciding ? <Loading /> : silent ? (
             <EmptyState icon={ShieldAlert} title={DEFENDER_SILENT}>

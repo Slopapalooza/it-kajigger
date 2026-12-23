@@ -34,8 +34,11 @@ export function protectionState(r: ReportRow, hasProblems: boolean): "protected"
   return hasProblems ? "problem" : "protected";
 }
 
-/** Why an overdue report leaves the state open: what to say about it, given when it arrived ("" for never). */
+/**
+ * Why an overdue report leaves the state open: what to say about it, given when it arrived ("" when there is none, or one
+ * from before the server noted the time).
+ */
 export function overdueText(state: ReportState | undefined, reportedAt: string): string {
   if (state === "agent_outdated") return "Antivirus not known: update the agent to see this";
-  return reportedAt ? `No antivirus report since ${reportedAt}` : "No antivirus report yet";
+  return reportedAt ? `No antivirus report since ${reportedAt}` : "No current antivirus report";
 }

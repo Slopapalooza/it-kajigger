@@ -27,7 +27,7 @@ test("an agent that cannot tell is a reason to update it, not a missing report",
   assert.equal(overdueText("agent_outdated", "Dec 1"), "Antivirus not known: update the agent to see this");
   assert.equal(overdueText("agent_outdated", ""), "Antivirus not known: update the agent to see this");
   assert.equal(overdueText("overdue", "Dec 1"), "No antivirus report since Dec 1");
-  assert.equal(overdueText("waiting", ""), "No antivirus report yet");
+  assert.equal(overdueText("waiting", ""), "No current antivirus report");
 });
 
 test("a Defender that does not answer is a problem unless another product is on", () => {

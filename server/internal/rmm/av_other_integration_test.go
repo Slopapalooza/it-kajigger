@@ -5,6 +5,7 @@ package rmm
 import (
 	"context"
 	"fmt"
+	"os"
 	"testing"
 	"time"
 )
@@ -33,6 +34,69 @@ func TestOldAgentOtherProductInLastReport(t *testing.T) {
 	r.quiet("ten hours after the report", "other_product", avProduct)
 	r.age(8 * 24 * time.Hour)
 	r.quiet("more than eight days after the report", "agent_outdated", "")
+}
+
+// A client's devices were enrolled with Defender on, and got another product later: their agents have been silent since,
+// and nothing names the product as an antivirus. The stored reports may be of any age, so the server update raises no
+// alert. A device that has reported since then and falls silent is alerted about.
+func TestOldAgentsReportsFromBeforeTheUpdate(t *testing.T) {
+	var fleet []*avReportRig
+	for i := range 4 {
+		r := newAvReportRig(t, fmt.Sprintf("v%d", i), fmt.Sprintf(avConditionOnly, ""))
+		r.set(`agent_version = '0.1.43'`)
+		r.report(avGood)
+		r.beforeUpdate()
+		r.software("Browser", avProduct)
+		fleet = append(fleet, r)
+	}
+	for _, r := range fleet {
+		r.quiet("four hours after the update", "agent_outdated", "")
+		if at := r.row()["av_reported_at"]; at != nil {
+			t.Fatalf("the stored report has a time: %v", at)
+		}
+	}
+	fleet[0].report(avGood)
+	fleet[0].age(10 * time.Hour)
+	fleet[0].alerted("reported once since the update, then silent", avNoAnswer)
+
+	// The stored report names the product: it counts, without a time.
+	fleet[1].report(avOnlyOther)
+	fleet[1].beforeUpdate()
+	fleet[1].software("Browser")
+	fleet[1].quiet("the stored report names the product", "other_product", avProduct)
+	if at := fleet[1].row()["av_known_product_at"]; at != nil {
+		t.Fatalf("the product was seen at an unknown time, not at %v", at)
+	}
+	fleet[1].set(`av_report_due_at = now() - interval '9 days'`)
+	fleet[1].quiet("nine days later", "agent_outdated", "")
+
+	// An agent that can tell and does not is alerted about.
+	fleet[2].set(`agent_version = '0.1.44'`)
+	fleet[2].alerted("the agent was updated and does not report", "There is no current antivirus report from the device")
+}
+
+// Migration 0325 gives stored reports a due time and no time of arrival, which nobody noted.
+func TestStoredReportsAfterMigration(t *testing.T) {
+	ctx, m, _ := reviewDB(t)
+	script, err := os.ReadFile("internal/db/migrations/0325_av_report_time.sql")
+	mustDo(t, err)
+	tx, err := m.a.DB.Begin(ctx)
+	mustDo(t, err)
+	defer func() { _ = tx.Rollback(ctx) }()
+	// A temporary table stands in for the real one, which has the columns already.
+	_, err = tx.Exec(ctx, `create temporary table devices(id int, av jsonb not null default '{}') on commit drop`)
+	mustDo(t, err)
+	_, err = tx.Exec(ctx, `insert into devices(id, av) values (1, '`+avGood+`'), (2, '{}')`)
+	mustDo(t, err)
+	_, err = tx.Exec(ctx, string(script))
+	mustDo(t, err)
+	var stored, never string
+	mustDo(t, tx.QueryRow(ctx, `select
+		(select concat(av_reported_at is null, ' ', av_report_due_at = now() + interval '4 hours') from devices where id = 1),
+		(select concat(av_reported_at is null, ' ', av_report_due_at is null) from devices where id = 2)`).Scan(&stored, &never))
+	if stored != "t t" || never != "t t" {
+		t.Fatalf("a stored report: %s; no report: %s", stored, never)
+	}
 }
 
 // The software list shows a product that replaced Defender after the last report, once Windows has named that product as
@@ -170,7 +234,7 @@ func TestAntivirusReportInMaintenance(t *testing.T) {
 		t.Fatalf("in maintenance mode: alert %q", r.alert())
 	}
 
-	// It was switched off during maintenance: it has the hour to report.
+	// It was switched off during maintenance: it has two hours to report.
 	r.connect(5 * time.Minute)
 	r.set(`maintenance_until = now() - interval '1 minute'`)
 	r.quiet("maintenance mode ended, just connected", "waiting", "")
@@ -179,8 +243,8 @@ func TestAntivirusReportInMaintenance(t *testing.T) {
 	r.alerted("maintenance mode ended, still no report", avNoAnswer)
 }
 
-// After the server was off for some hours, every report is overdue. No device is alerted about in the hour it has to
-// report, nor after it reported.
+// After the server was off for some hours, every report is overdue. No device is alerted about in the two hours it
+// has to report, nor after it reported.
 func TestAntivirusReportsAfterServerWasOff(t *testing.T) {
 	var fleet []*avReportRig
 	for _, name := range []string{"r", "s", "t", "u"} {
@@ -193,7 +257,7 @@ func TestAntivirusReportsAfterServerWasOff(t *testing.T) {
 		fleet = append(fleet, r)
 	}
 	fleet[0].set(`agent_version = '0.1.43'`)
-	for _, up := range []time.Duration{0, 20 * time.Minute, 59 * time.Minute} {
+	for _, up := range []time.Duration{0, 59 * time.Minute, 119 * time.Minute} {
 		for _, r := range fleet {
 			r.connect(up)
 			r.other()
@@ -204,10 +268,10 @@ func TestAntivirusReportsAfterServerWasOff(t *testing.T) {
 		r.report(avGood)
 	}
 	for _, r := range fleet {
-		r.connect(2 * time.Hour)
+		r.connect(3 * time.Hour)
 	}
 	for _, r := range fleet[1:] {
 		r.quiet("reported since the server came back", "current", "")
 	}
-	fleet[0].alerted("still no report two hours after the server came back", avNoAnswer)
+	fleet[0].alerted("still no report three hours after the server came back", avNoAnswer)
 }
