@@ -162,7 +162,10 @@ device lists the ones that wait, newest first:
 disconnected, and open remote sessions and Ghost Shell workspaces end. The device's `approval` and lockdown do not
 change. Its antivirus report is dropped: until the accepted agent sends one, `av_report_overdue` is true, and
 `av_report_state` is `waiting` at first, then `overdue` two hours after it connected, or `agent_outdated` for an agent up
-to 0.1.43, which raises no alert. `reject`
+to 0.1.43, which raises no alert. The reported states of its configurations are dropped as well (`configurations_reported_at`
+is null until the accepted agent reports; BitLocker parts stay), and its missing updates count as missing from now on. Stored
+local administrator passwords stay `current`: they are those of the computer before until the accepted one rotates its own.
+`reject`
 turns the computer away. `separate` lets it enroll as a device of its own. The first decision about a computer counts;
 any later one gets `409` with a message that names who decided and what ("Alex already rejected this computer, so your
 decision was not applied; reload the page").
@@ -295,8 +298,8 @@ only for variables the script declares `secret`. A value sent by a client that s
 format) is refused with 400 in runs, tasks, and policies, so a sealed value copied from elsewhere (a database dump, a
 backup) cannot be opened through a script.
 
-Scripts also get the device's custom field values as environment variables, and set them by printing `KJ-FIELD`
-lines (see Custom fields).
+Scripts that run as jobs also get the device's custom field values as environment variables, and set them by printing
+`KJ-FIELD` lines (see Custom fields). The check-and-fix scripts of a configuration do neither.
 
 Scheduled tasks (`/rmm/tasks`, crud): `name*, script_id*, targets: {all, client_ids[], device_ids[]}, schedule, run_as, variables: {NAME: value}, enabled`. Rows add `script_name, last_run_at`.
 
@@ -847,6 +850,10 @@ another client, whose technicians then see them and the old client's no longer d
 (`orphaned=1`). Every escrow, view, and rotation request is in the device's activity (the client's once the device
 record is gone) and the audit log (`admin_password` / `device`); passwords are never logged or returned anywhere but
 the reveal.
+
+The server asks for a rotation by itself when a device reports that it set a password the server does not hold, or holds only
+an older one: after a copied computer became a separate device, a removed device enrolled again, or the server was restored
+from a backup. It is in the activity and the audit log like a technician's request, without a user.
 
 | Method | Path | Notes |
 |---|---|---|

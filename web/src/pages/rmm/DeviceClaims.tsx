@@ -5,7 +5,7 @@ import { useState } from "react";
 import { Badge, Button, Card, cx, useFeedback } from "@/components/ui";
 import { api, errorMessage } from "@/lib/api";
 import { fmtDateTime } from "@/lib/format";
-import { CLAIM_FIELD_LABEL, CLAIM_MATCH_LABEL, claimLockdown, claimLockdownEffect, claimReason, claimRows } from "./claimFacts";
+import { CLAIM_FIELD_LABEL, CLAIM_MATCH_LABEL, claimLockdown, claimLockdownEffect, claimPassword, claimReason, claimRows } from "./claimFacts";
 import { Ago } from "./parts";
 import { deviceName, type ClaimFact, type DeviceClaim, type DeviceDetail } from "./types";
 
@@ -42,7 +42,7 @@ function Claim({ device, claim: c, canManage, onDone }: { device: DeviceDetail; 
       title: `Accept this computer as ${name}?`, confirmLabel: "Accept", danger: device.connected,
       message: `From now on this computer is ${name}: it gets the device's policy, jobs, and remote control${device.approval === "approved" ? "" : " once the device is approved"}. ${device.connected
         ? "The agent that is connected now is disconnected, open remote sessions end, and it can only return if you accept it again."
-        : "The agent this device had before can no longer connect."}${locked.accept}`,
+        : "The agent this device had before can no longer connect."}${locked.accept}${claimPassword(device.admin_password)}`,
     },
     reject: {
       title: `Reject ${c.hostname}?`, confirmLabel: "Reject", danger: true,

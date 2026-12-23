@@ -655,8 +655,10 @@ func takeClaim(ctx context.Context, tx pgx.Tx, deviceID, claimID int64) (host, a
 
 // acceptClaim makes the waiting agent the device's agent: its key replaces the device's, and the connection, remote
 // sessions, and Ghost Shell workspaces of the agent before it end. The device's approval stays as it is, and so does a
-// lockdown: the accepted agent is told at its next connection. What the agent before it reported about the antivirus says
-// nothing about this computer, so the report counts as due until the accepted agent sends one (av_report.go).
+// lockdown: the accepted agent is told at its next connection. What the agent before it reported about the antivirus and
+// about configurations says nothing about this computer: the antivirus report counts as due until the accepted agent
+// sends one (av_report.go), and a configuration's parts as not reported yet. Missing updates count from now on. The stored
+// local administrator passwords stay as they are: this may be the same Windows, and nobody else holds them.
 func (m *module) acceptClaim(ctx context.Context, dev *deviceBrief, claimID int64) (string, error) {
 	var host string
 	err := pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
@@ -669,8 +671,17 @@ func (m *module) acceptClaim(ctx context.Context, dev *deviceBrief, claimID int6
 				previous_key_hash = case when d.key_used_at is null then d.previous_key_hash else d.agent_key_hash end,
 				hostname = c.hostname, os_name = coalesce(c.os_name, d.os_name), os_version = coalesce(c.os_version, d.os_version),
 				os_build = coalesce(c.os_build, d.os_build), arch = coalesce(c.arch, d.arch), agent_version = coalesce(c.agent_version, d.agent_version),
-				av = '{}', av_reported_at = null, av_report_due_at = now(), av_installed = null, av_installed_at = null, updated_at = now()
+				av = '{}', av_reported_at = null, av_report_due_at = now(), av_installed = null, av_installed_at = null,
+				configurations_reported_at = null, updated_at = now()
 			from enrollment_claims c where c.id = $2 and c.device_id = d.id and d.id = $1`, dev.ID, claimID); err != nil {
+			return err
+		}
+		// The parts this server judges itself (BitLocker) stay: the next encryption report settles them.
+		if _, err = tx.Exec(ctx, `delete from device_configurations where device_id = $1 and not (type = any($2))`, dev.ID, cfgServerTypes()); err != nil {
+			return err
+		}
+		// Installed ones too: one that is listed as missing again keeps its date.
+		if _, err = tx.Exec(ctx, `update device_patches set missing_since = now() where device_id = $1`, dev.ID); err != nil {
 			return err
 		}
 		// It stays as the last accepted one, to tell a second technician. The ones the same computer left behind go.

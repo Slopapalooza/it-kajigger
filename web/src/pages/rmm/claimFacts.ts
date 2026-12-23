@@ -48,6 +48,12 @@ export function claimLockdownEffect(device: Locked & { name: string }, claim: Wa
   };
 }
 
+/** What accepting leaves as it is, for its confirmation: the server keeps the password, since this may be the same Windows. Empty without one. */
+export function claimPassword(stored: { has_password: boolean; managed: boolean } | null | undefined): string {
+  if (!stored?.has_password) return "";
+  return ` The stored local administrator password is that of the computer before${stored.managed ? " until this one rotates it" : ""}.`;
+}
+
 /** The rows to show: what differs first, then what is the same, then what one side does not know. */
 export function claimRows(facts: ClaimFact[] | null | undefined): ClaimFact[] {
   const rank = { different: 0, same: 1, unknown: 2 };

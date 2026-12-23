@@ -878,7 +878,7 @@ func (m *module) ingestConfigurations(ctx context.Context, c *agentConn, data js
 			}
 		}
 	}
-	var refusals []cfgReportItem
+	var refusals, rotated []cfgReportItem
 	err := pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
 		kept := []int64{}
 		for i, raw := range rep.Items {
@@ -937,6 +937,9 @@ func (m *module) ingestConfigurations(ctx context.Context, c *agentConn, data js
 			if applied && it.credentialRefused != "" {
 				refusals = append(refusals, it)
 			}
+			if applied && it.rotation != nil {
+				rotated = append(rotated, it)
+			}
 		}
 		if _, err := tx.Exec(ctx, `delete from device_configurations where device_id = $1 and not (part_id = any($2)) and not (type = any($3))`,
 			c.deviceID, kept, cfgServerTypes()); err != nil {
@@ -951,6 +954,7 @@ func (m *module) ingestConfigurations(ctx context.Context, c *agentConn, data js
 	for _, it := range refusals {
 		m.noteCredentialsRefused(ctx, ep, c.deviceID, it)
 	}
+	m.requestMissingPasswords(ctx, c, ep, rotated)
 	m.evalConfigAlert(ctx, c.deviceID)
 	return nil
 }

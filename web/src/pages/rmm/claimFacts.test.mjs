@@ -1,7 +1,7 @@
 // Tests for claimFacts.ts (computers that wait to be accepted as a device). Run from web/: node --test src/pages/rmm/*.test.mjs
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { claimLockdown, claimLockdownEffect, claimReason, claimRows } from "./claimFacts.ts";
+import { claimLockdown, claimLockdownEffect, claimPassword, claimReason, claimRows } from "./claimFacts.ts";
 
 test("a device whose own agent is connected never reads as a normal reinstall", () => {
   for (const claims of [[{ held_key_until: null }], [{ held_key_until: "2026-12-01T00:00:00Z" }], [{ held_key_until: null }, { held_key_until: null }]]) {
@@ -39,6 +39,12 @@ test("each decision says what becomes of the lockdown", () => {
     assert.match(effect(desired, true).reject, /until the agent is uninstalled/);
     assert.match(effect(desired, true).separate, /until you release it/);
   }
+});
+
+test("accepting says whose the stored administrator password is, when there is one", () => {
+  assert.match(claimPassword({ has_password: true, managed: true }), /is that of the computer before until this one rotates it\.$/);
+  assert.match(claimPassword({ has_password: true, managed: false }), /is that of the computer before\.$/);
+  for (const none of [{ has_password: false, managed: true }, null, undefined]) assert.equal(claimPassword(none), "");
 });
 
 test("what differs comes first", () => {

@@ -39,12 +39,14 @@ var (
 const adminPasswordKeep = 30 * 24 * time.Hour
 
 // adminPwLimits counts escrows per device (20 an hour: a rotation is at most every 5 minutes per part, and repeats of
-// one rotation are cheap) and rotate requests per device and part (one per 5 minutes, as the agent allows).
+// one rotation are cheap), rotate requests per device and part (one per 5 minutes, as the agent allows), and those of
+// them this server made by itself (one an hour).
 var adminPwLimits = struct {
 	mu      sync.Mutex
 	escrows map[int64][]time.Time
 	rotates map[[2]int64]time.Time
-}{escrows: map[int64][]time.Time{}, rotates: map[[2]int64]time.Time{}}
+	own     map[[2]int64]time.Time
+}{escrows: map[int64][]time.Time{}, rotates: map[[2]int64]time.Time{}, own: map[[2]int64]time.Time{}}
 
 func allowEscrow(deviceID int64, now time.Time) bool {
 	adminPwLimits.mu.Lock()
@@ -77,6 +79,25 @@ func allowRotate(deviceID, partID int64, now time.Time) bool {
 		return false
 	}
 	adminPwLimits.rotates[k] = now
+	return true
+}
+
+// allowOwnRotate is allowRotate for a request no technician made: a rotation that fails is asked for again, but not at
+// every report.
+func allowOwnRotate(deviceID, partID int64, now time.Time) bool {
+	k := [2]int64{deviceID, partID}
+	adminPwLimits.mu.Lock()
+	if len(adminPwLimits.own) > 50_000 {
+		clear(adminPwLimits.own)
+	}
+	t, asked := adminPwLimits.own[k]
+	adminPwLimits.mu.Unlock()
+	if (asked && now.Sub(t) < time.Hour) || !allowRotate(deviceID, partID, now) {
+		return false
+	}
+	adminPwLimits.mu.Lock()
+	adminPwLimits.own[k] = now
+	adminPwLimits.mu.Unlock()
 	return true
 }
 
@@ -278,6 +299,73 @@ func (m *module) onAdminPasswordSet(ctx context.Context, c *agentConn, raw []byt
 		Data: map[string]any{"item_id": partID, "admin_password_id": id}})
 	ack()
 	return nil
+}
+
+// passwordAgeSlack is how much older than the device's last rotation the newest stored password has to be before the
+// server takes it for an earlier one.
+const passwordAgeSlack = time.Hour
+
+// passwordOutdated reports whether a password last touched here at held is older than the rotation a device reports.
+// rotated and checked (the time of the report) are by the device's clock, held and now by the server's. The rotation has
+// to be later than the password, and also more recent: the first alone is true for a device whose clock is ahead, the
+// second alone for a report that was on its way for long. So a clock that is wrong by any constant amount asks for
+// nothing, and one that was corrected since the rotation asks once: the new password is as old here as there.
+func passwordOutdated(rotated, checked, held, now time.Time) bool {
+	return rotated.Sub(held) > passwordAgeSlack && now.Sub(held)-checked.Sub(rotated) > passwordAgeSlack
+}
+
+// requestMissingPasswords asks the agent to rotate a local administrator password that its report says it set and this
+// server does not hold: the agent brought its record of the rotation along to a new device record (a copied computer that
+// was added as a separate device, a record that was removed), or this server was restored from a backup made before the
+// rotation. Otherwise the server would have the password only at the next rotation, up to a year later. Only for parts
+// that are applied: a part that fails says so itself. A rotation on its way needs no exception, because the agent sets a
+// password, and reports it, only after this server stored it.
+func (m *module) requestMissingPasswords(ctx context.Context, c *agentConn, ep *effectivePolicy, items []cfgReportItem) {
+	if !c.caps["config.admin_password"] {
+		return
+	}
+	now, rotating := time.Now(), rotatingParts(ep)
+	for _, it := range items {
+		rp := rotating[it.ID]
+		rotated, checked := reportTime(it.rotation["rotated_at"]), reportTime(it.CheckedAt)
+		if rp == nil || it.Mode != "apply" || it.State != "applied" || rotated == nil {
+			continue
+		}
+		var held *time.Time
+		if err := m.a.DB.QueryRow(ctx, `select max(greatest(escrowed_at, set_at)) from admin_passwords
+			where device_id = $1 and part_id = $2 and state in ('current', 'pending', 'unknown')`, c.deviceID, it.ID).Scan(&held); err != nil {
+			slog.Warn("compare stored local administrator passwords", "device", c.deviceID, "err", err)
+			return
+		}
+		why := "the server holds none for it"
+		if held != nil {
+			if checked == nil || !passwordOutdated(*rotated, *checked, *held, now) {
+				continue
+			}
+			why = "the one the server holds is older than the device's"
+		}
+		if !allowOwnRotate(c.deviceID, it.ID, now) {
+			continue
+		}
+		c.push(map[string]any{"type": "admin_password_rotate", "id": newUUID(), "item_id": it.ID})
+		summary := fmt.Sprintf("Asked the device for a new local administrator password for %s: %s", adminPasswordAccount(rp.Settings), why)
+		m.a.LogActivity(ctx, app.Activity{DeviceID: c.deviceID, Kind: "device.admin_password_rotate", Severity: "info", Message: summary,
+			Data: map[string]any{"item_id": it.ID}})
+		m.a.AuditMetaAs(ctx, 0, "", c.clientID, "rotate_password", "device", c.deviceID, summary, map[string]any{"item_id": it.ID})
+	}
+}
+
+// reportTime is a time of a report item that validTimestamp let through.
+func reportTime(v any) *time.Time {
+	s, _ := v.(*string)
+	if s == nil {
+		return nil
+	}
+	t, err := time.Parse(time.RFC3339Nano, *s)
+	if err != nil {
+		return nil
+	}
+	return &t
 }
 
 // refreshAdminPasswordDevice keeps the device's name, serial, and client on its stored passwords current, so they can be

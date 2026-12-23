@@ -153,7 +153,10 @@ A technician who may manage devices decides:
   remote sessions and Ghost Shell workspaces. The device's approval stays as it is. The antivirus report of the agent
   before it is dropped, because it says nothing about this computer: the device counts as not having reported until the
   accepted agent sends its own. When none came two hours after it connected, the `av_health` alert follows, but not for
-  an agent up to 0.1.43, which sends none while Defender is off (section 4.4).
+  an agent up to 0.1.43, which sends none while Defender is off (section 4.4). What the agent before it reported about
+  configurations is dropped too (16.34), and missing updates count from the decision. The stored local administrator
+  passwords stay (16.21), since this may be the same Windows: they are those of the computer before until the accepted
+  one rotates its own.
 - **Reject.** The key is answered `403` with code `rejected` from then on. Installing the agent again makes a new
   request.
 - **Add as a separate device**, offered when the host names differ. The key is answered `unknown_device`, and the
@@ -3901,8 +3904,9 @@ what is new.
   `every_days` have passed since the last rotation; when the account or `name` changes in a new revision; when the
   hourly check finds the password was changed by someone else (`usri1_password_age` from `NetUserGetInfo` is
   shorter than the time since the agent set it, with 2 minutes' slack), counted as a drift correction; and when the
-  server sends `admin_password_rotate` (16.35), at most once per 5 minutes per part. Other changes (`every_days`,
-  `length`) take effect at the next rotation.
+  server sends `admin_password_rotate` (16.35), at most once per 5 minutes per part. An agent that brings its ledger along
+  to a new device record rotates when the server asks, since only the record it had before has the password. Other changes
+  (`every_days`, `length`) take effect at the next rotation.
 - **The named account.** Created with `NetUserAdd` level 1 (`UF_SCRIPT | UF_DONT_EXPIRE_PASSWD | UF_NORMAL_ACCOUNT`,
   comment `Managed by IT-Kajigger`; created only once its password is escrowed, step 4), then added to
   Administrators (`S-1-5-32-544`) as a separate step. Enforced hourly: it exists (a deleted account is created again, with a new
@@ -4600,8 +4604,14 @@ Server to agent:
 - `admin_password_set` is answered whatever the part's state (also after the part was removed), so a rotation in
   flight always settles; the server applies the rules of 16.21 (`set` makes it current, `not_set` discards it,
   `unknown` keeps it next to the current one).
-- `admin_password_rotate`: the technician asked for a rotation now (or the server's own rule, such as some hours
-  after a technician viewed the password). The agent rotates at once when connected and no rotation is in flight, at
+- `admin_password_rotate`: the technician asked for a rotation now, or the server does by itself: when a report says that a
+  part is `applied` and names a `rotated_at` (16.34), and the server holds no `pending`, `current`, or `unknown` password of
+  that part for the device, or only an older one. That is so when the agent brought its ledger along to a new record (a
+  copied computer that became a separate device, a record that was removed), or the server was restored from a backup.
+  "Older" allows for clocks that differ: the rotation has to be more than an hour later than the password was stored or
+  confirmed, and by the device's own clock (`checked_at` less `rotated_at`) more than an hour more recent than the
+  password is by the server's. After the rotation both agree, so a device is not asked again. While it cannot rotate, the
+  server asks at most once an hour. The agent rotates at once when connected and no rotation is in flight, at
   most once per 5 minutes per part; others are dropped, and the item's `rotation` shows whether it happened.
 - Every escrow the server stores, every view of a password, and every rotation request is recorded in the
   device's activity and the audit log.
