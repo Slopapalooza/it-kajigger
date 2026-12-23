@@ -108,8 +108,10 @@ func TestStoredTokenStaysWithItsHost(t *testing.T) {
 	if code, _ := call(m.putConfig, http.MethodPut, map[string]any{"url": other}); code != 400 {
 		t.Errorf("save a new host without a token: %d", code)
 	}
-	if code, _ := call(m.putConfig, http.MethodPut, map[string]any{"url": netbox.URL + "/api"}); code != 200 {
+	if code, out := call(m.putConfig, http.MethodPut, map[string]any{"url": netbox.URL + "/api"}); code != 200 {
 		t.Errorf("save the same host without a token: %d", code)
+	} else if w, _ := out["warning"].(string); !strings.Contains(w, "4.2.0") || out["configured"] != true {
+		t.Errorf("saving an old NetBox should warn: %v", out)
 	}
 	if tok, _ := a.GetSecret(ctx, secretKey); tok != "stored-token" {
 		t.Errorf("stored token changed: %q", tok)
@@ -117,8 +119,11 @@ func TestStoredTokenStaysWithItsHost(t *testing.T) {
 	// A test of the saved settings reaches the saved host and is audited with it.
 	if _, out := call(m.testConnection, http.MethodPost, map[string]any{}); out["ok"] != true {
 		t.Errorf("test the saved settings: %v", out)
+	} else if w, _ := out["warning"].(string); !strings.Contains(w, "4.2.0") {
+		t.Errorf("testing an old NetBox should warn: %v", out)
 	}
-	if len(gotAuth) != 1 || gotAuth[0] != "Token stored-token" {
+	// Saving checks the version, and the test asks for it again.
+	if len(gotAuth) != 2 || gotAuth[0] != "Token stored-token" || gotAuth[1] != "Token stored-token" {
 		t.Errorf("NetBox saw %v", gotAuth)
 	}
 	var n int

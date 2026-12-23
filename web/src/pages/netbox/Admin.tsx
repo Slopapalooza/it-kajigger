@@ -1,6 +1,6 @@
 // Page: NetBox integration settings at /admin/netbox (administrators). Connection, tenant mapping, and tenant sync.
 import { useQuery } from "@tanstack/react-query";
-import { AppWindow, ArrowDownToLine, ArrowUpFromLine, CheckCircle2, ExternalLink, Link2, Link2Off, Plug, Plus, RefreshCw, ShieldAlert, XCircle } from "lucide-react";
+import { AlertTriangle, AppWindow, ArrowDownToLine, ArrowUpFromLine, CheckCircle2, ExternalLink, Link2, Link2Off, Plug, Plus, RefreshCw, ShieldAlert, XCircle } from "lucide-react";
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
 import { Link } from "react-router";
 import { SearchInput } from "@/components/table";
@@ -11,7 +11,7 @@ import { Picker, TenantSelect, type Option, type RelationValue } from "./Relatio
 import { useLinkRefresh, useNbConfig, useTenants, type NbConfig, type Tenant } from "./registry";
 import { useUnlink } from "./TenantLinker";
 
-type TestResult = { ok: boolean; netbox_version?: string; error?: string };
+type TestResult = { ok: boolean; netbox_version?: string; error?: string; warning?: string };
 type SyncItem = { client_id?: number; client_name?: string; tenant_id?: number; tenant_name?: string };
 type SyncResult = {
   linked: SyncItem[]; clients_created: SyncItem[]; tenants_created: SyncItem[]; refreshed: number; stale_links: SyncItem[]; errors: string[];
@@ -41,6 +41,7 @@ function ConnectionCard({ config }: { config: NbConfig }) {
   const [testing, setTesting] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const [test, setTest] = useState<(TestResult & { unsaved: boolean }) | null>(null);
+  const [warning, setWarning] = useState(""); // from the last test or save: a NetBox that is too old
 
   useEffect(() => {
     setUrl(config.url);
@@ -68,9 +69,10 @@ function ConnectionCard({ config }: { config: NbConfig }) {
     setSaving(true);
     setError(null);
     try {
-      await api.put<NbConfig>("/netbox/config", { url: url.trim(), token: token || undefined, verify_tls: verifyTls, public_url: publicUrl.trim() });
+      const saved = await api.put<NbConfig & { warning?: string }>("/netbox/config", { url: url.trim(), token: token || undefined, verify_tls: verifyTls, public_url: publicUrl.trim() });
       toast("NetBox settings saved");
       setTest(null);
+      setWarning(saved.warning ?? "");
       invalidate("netbox-", "list");
     } catch (err) {
       setError(new Error(errorMessage(err)));
@@ -82,11 +84,13 @@ function ConnectionCard({ config }: { config: NbConfig }) {
   const runTest = async () => {
     setTesting(true);
     setTest(null);
+    setWarning("");
     try {
       // Unsaved values are tried as typed; blank ones fall back to what is stored.
       const body = connectionDirty ? { url: url.trim() || undefined, token: token || undefined, verify_tls: verifyTls } : {};
       const res = await api.post<TestResult>("/netbox/test", body);
       setTest({ ...res, unsaved: connectionDirty });
+      setWarning(res.warning ?? "");
     } catch (err) {
       setTest({ ok: false, error: errorMessage(err), unsaved: connectionDirty });
     } finally {
@@ -129,6 +133,12 @@ function ConnectionCard({ config }: { config: NbConfig }) {
                 : <>Connection failed: {test.error || "unknown error"}</>}
               {test.unsaved && <span className="block text-[12px] opacity-80">Tested with the values typed above, which are not saved yet.</span>}
             </span>
+          </div>
+        )}
+        {warning && (
+          <div className="flex items-start gap-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-[13px] text-amber-900 sm:col-span-2" role="status">
+            <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+            <span>{warning}</span>
           </div>
         )}
         <div className="flex items-center gap-2 sm:col-span-2">

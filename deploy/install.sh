@@ -2107,7 +2107,7 @@ update_remote() {
 # connect_netbox URL PUBLIC_URL: tests NetBox through the server, then saves it in Administration > NetBox. The
 # server seals the token like any stored secret.
 connect_netbox() {
-	local v
+	local v w
 	if ((SESSION == 0)); then return 1; fi
 	U=$1 T=$NETBOX_TOKEN jq -n '{url: env.U, token: env.T}' >"$TMP/body.json"
 	if ! api POST /api/v1/netbox/test "$TMP/body.json"; then
@@ -2121,6 +2121,7 @@ connect_netbox() {
 		return 1
 	fi
 	v=$(jq -r '.netbox_version // empty' "$TMP/api.out" 2>/dev/null || true)
+	w=$(jq -r '.warning // empty' "$TMP/api.out" 2>/dev/null || true)
 	U=$1 T=$NETBOX_TOKEN P=$2 jq -n '{url: env.U, token: env.T, public_url: env.P}' >"$TMP/body.json"
 	if ! api PUT /api/v1/netbox/config "$TMP/body.json"; then
 		rm -f "$TMP/body.json"
@@ -2131,6 +2132,7 @@ connect_netbox() {
 	NETBOX_CONNECTED=1
 	CHANGES+=("connected NetBox")
 	info "IT-Kajigger is connected to NetBox${v:+ $v} at $1."
+	if [[ -n $w ]]; then warn "$w"; fi
 }
 
 netbox_healthy() { # netbox_healthy SECONDS
