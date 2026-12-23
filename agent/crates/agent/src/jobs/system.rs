@@ -1,6 +1,8 @@
 //! `inventory`, `reboot`, `shutdown`, `process_kill`, `list_processes`,
 //! and `uninstall_agent`.
 
+use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use kajigger_common::protocol::{
@@ -96,7 +98,28 @@ pub fn shutdown_args(reboot: bool, delay_seconds: u32, message: &str, force: boo
     args
 }
 
-/// Schedules a restart or shutdown with `shutdown.exe`.
+/// `shutdown.exe`'s exit code while a restart or shutdown is already scheduled (`ERROR_SHUTDOWN_IS_SCHEDULED`).
+const ALREADY_SCHEDULED: i32 = 1190;
+
+/// How often a technician's restart or shutdown took the place of a scheduled one ([`replacements`]).
+static REPLACED: AtomicU64 = AtomicU64::new(0);
+
+/// Who scheduled a restart and may call it off later compares this first: once it changed, the scheduled one is a
+/// technician's.
+pub fn replacements() -> u64 {
+    REPLACED.load(Ordering::SeqCst)
+}
+
+/// Runs `shutdown.exe`: its exit code and what it printed.
+async fn run_shutdown(args: Vec<String>) -> Result<(Option<i32>, String), String> {
+    let cmd = Command::new(platform::system_program("shutdown.exe")).args(args).merged();
+    let captured = proc::capture(cmd, Duration::from_secs(60), 16 * 1024)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok((captured.exit_code, captured.stdout_text().trim().to_string()))
+}
+
+/// Schedules a restart or shutdown with `shutdown.exe`. One that is already scheduled stays, and this fails.
 pub async fn schedule_power(
     _permit: &SystemChange,
     reboot: bool,
@@ -104,17 +127,42 @@ pub async fn schedule_power(
     message: &str,
     force: bool,
 ) -> Result<(), String> {
-    let cmd = Command::new(platform::system_program("shutdown.exe"))
-        .args(shutdown_args(reboot, delay_seconds, message, force))
-        .merged();
-    let captured = proc::capture(cmd, Duration::from_secs(60), 16 * 1024)
-        .await
-        .map_err(|e| e.to_string())?;
-    if captured.success() {
-        Ok(())
-    } else {
-        Err(format!("shutdown.exe failed: {}", captured.stdout_text().trim()))
+    match run_shutdown(shutdown_args(reboot, delay_seconds, message, force)).await? {
+        (Some(0), _) => Ok(()),
+        (_, text) => Err(format!("shutdown.exe failed: {text}")),
     }
+}
+
+/// Runs `shutdown.exe` with `args`; a restart or shutdown that is already scheduled is called off first. Returns
+/// whether one was.
+async fn schedule_instead<F, R>(args: Vec<String>, run: F) -> Result<bool, String>
+where
+    F: Fn(Vec<String>) -> R,
+    R: Future<Output = Result<(Option<i32>, String), String>>,
+{
+    match run(args.clone()).await? {
+        (Some(0), _) => return Ok(false),
+        (Some(ALREADY_SCHEDULED), _) => {}
+        (_, text) => return Err(format!("shutdown.exe failed: {text}")),
+    }
+    // Before it is called off: whoever scheduled it must not call off the new one.
+    REPLACED.fetch_add(1, Ordering::SeqCst);
+    // Its answer does not matter: when nothing is scheduled any more, the next call works, and otherwise it says why not.
+    let called_off = matches!(run(vec!["/a".to_string()]).await, Ok((Some(0), _)));
+    let error = match run(args).await {
+        Ok((Some(0), _)) => return Ok(called_off),
+        Ok((_, text)) => text,
+        Err(e) => e,
+    };
+    Err(if called_off {
+        format!("the restart or shutdown that was scheduled before was called off, but shutdown.exe then failed: {error}")
+    } else {
+        format!("shutdown.exe failed: {error}")
+    })
+}
+
+async fn schedule_power_instead(_permit: &SystemChange, args: Vec<String>) -> Result<bool, String> {
+    schedule_instead(args, run_shutdown).await
 }
 
 pub fn report_reboot(core: &Core, delay_seconds: u32, reason: &str) {
@@ -133,9 +181,14 @@ pub async fn power(ctx: &JobCtx, permit: &SystemChange, reboot: bool) -> JobResu
     };
     // The delay Windows is given, so the output, the event, and the result say what will actually happen.
     let delay_seconds = payload.delay_seconds.min(MAX_SHUTDOWN_DELAY);
-    match schedule_power(permit, reboot, delay_seconds, &payload.message, payload.force).await {
-        Ok(()) => {
+    let args = shutdown_args(reboot, delay_seconds, &payload.message, payload.force);
+    match schedule_power_instead(permit, args).await {
+        Ok(replaced) => {
             let what = if reboot { "Restart" } else { "Shutdown" };
+            if replaced {
+                ctx.reporter
+                    .line("A restart or shutdown was already scheduled. It was called off; this one takes its place.");
+            }
             ctx.reporter
                 .line(&format!("{what} scheduled in {delay_seconds} seconds."));
             if reboot {
@@ -287,6 +340,42 @@ mod tests {
         let long = format!("x\r\n{}", "y".repeat(10_000));
         let err = requested_sections(&[long]).expect_err("unknown");
         assert!(err.len() < 120 && !err.contains('\n'), "{err}");
+    }
+
+    /// Answers for `shutdown.exe`, one per call, and what it was called with. Nothing is run.
+    async fn instead(answers: &[(i32, &str)]) -> (Result<bool, String>, Vec<Vec<String>>) {
+        let calls = std::sync::Mutex::new(Vec::new());
+        let run = |args: Vec<String>| {
+            let mut calls = calls.lock().expect("calls");
+            let (code, text) = answers[calls.len()];
+            calls.push(args);
+            std::future::ready(Ok((Some(code), text.to_string())))
+        };
+        let result = schedule_instead(shutdown_args(true, 60, "", true), run).await;
+        (result, calls.into_inner().expect("calls"))
+    }
+
+    #[tokio::test]
+    async fn a_technicians_restart_takes_the_place_of_a_scheduled_one() {
+        let restart = || names(&["/r", "/t", "60", "/f"]);
+        let (result, calls) = instead(&[(0, "")]).await;
+        assert_eq!((result, calls), (Ok(false), vec![restart()]), "nothing was scheduled");
+
+        let before = replacements();
+        let taken = "A system shutdown has already been scheduled.(1190)";
+        let (result, calls) = instead(&[(1190, taken), (0, ""), (0, "")]).await;
+        assert_eq!((result, calls), (Ok(true), vec![restart(), names(&["/a"]), restart()]));
+        assert!(replacements() > before, "whoever scheduled the first one can tell");
+
+        // It ran out or was called off in between: the new one is scheduled all the same.
+        let (result, calls) = instead(&[(1190, taken), (1116, "nothing to call off"), (0, "")]).await;
+        assert_eq!((result, calls.len()), (Ok(false), 3));
+
+        let (result, _) = instead(&[(1190, taken), (0, ""), (5, "Access is denied.(5)")]).await;
+        let error = result.expect_err("refused");
+        assert!(error.contains("was called off") && error.ends_with("Access is denied.(5)"), "{error}");
+        let (result, calls) = instead(&[(5, "Access is denied.(5)")]).await;
+        assert_eq!((result.expect_err("refused").as_str(), calls.len()), ("shutdown.exe failed: Access is denied.(5)", 1));
     }
 
     #[test]

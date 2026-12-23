@@ -545,6 +545,7 @@ impl Configs {
         if !self.mark_restart(Some(now)) {
             return;
         }
+        let replaced = crate::jobs::system::replacements();
         if let Err(e) = schedule_restart(&permit, delay, &wait.message).await {
             log::warn!(target: "configs", "the restart for configurations could not be scheduled: {e}");
             self.mark_restart(None);
@@ -553,7 +554,8 @@ impl Configs {
         if wait.mode == RestartMode::WhenIdle {
             // Someone may sign in during the minute's delay: looked at again before it ends, and called off then.
             tokio::time::sleep(IDLE_RECHECK).await;
-            if self.system.user_sessions() > 0 {
+            // Not when a technician's restart or shutdown took its place: that one stays.
+            if self.system.user_sessions() > 0 && crate::jobs::system::replacements() == replaced {
                 match abort_restart(&permit).await {
                     Ok(()) => {
                         log::info!(target: "configs", "the configuration restart was called off: a user signed in");
