@@ -218,7 +218,8 @@ sealed like it. The key of a computer that waits is not one of them until an app
   seconds, is older, or does not know the key), nothing is left, and a technician decides about a new installation.
 - When it left the key, the uninstall also keeps the record of what configurations changed on the computer (16.32), which
   it does not undo, in `configurations-kept.json` in the same folder: with the server, the machine ID, and the device ID of
-  the key, and without anything that may be a secret. An installation that found no key it may use, and replaces no other
+  the key. Left out are the values from before a configuration that may be a secret, and what protects Wi-Fi passwords. A value that a
+  configuration itself wrote stays in it, as it stays in the registry, so only SYSTEM and administrators can read the file. An installation that found no key it may use, and replaces no other
   installation, deletes the file. Otherwise the agent takes the record up at its first pass, which waits for an approved
   `welcome`, if server, machine ID, and device ID are the same, and deletes the file. So
   - a computer that waits keeps the file unused, and goes on with it once it is accepted;

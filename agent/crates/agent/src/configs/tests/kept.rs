@@ -107,6 +107,9 @@ fn a_kept_record_holds_no_secret() {
         (r"SOFTWARE\Acme\App", "List", RegData::Raw { ty: 7, hex: utf16("first\0Pwd=hunter2\0\0") }),
         (r"SOFTWARE\Acme\App", "Token", RegData::Raw { ty: 3, hex: "c0ffee".into() }),
         (r"SOFTWARE\Acme\App", "Layout", RegData::Raw { ty: 3, hex: "0badf00d".into() }),
+        // A switch about passwords, and a number that could be one.
+        (r"SOFTWARE\Acme\App", "AskForPassword", RegData::Dword(1)),
+        (r"SOFTWARE\Acme\App", "DoorPassword", RegData::Dword(4711)),
     ];
     for (path, name, data) in &before {
         rig.fake.put("HKLM", path, name, data.clone());
@@ -133,7 +136,7 @@ fn a_kept_record_holds_no_secret() {
     rig.ledger = installed(&paths, SERVER, "guid", 42);
     rig.pass_with(&[], &live);
     let now: Vec<_> = before.iter().map(|(path, name, _)| rig.fake.get("HKLM", path, name)).collect();
-    assert_eq!(now, [None, Some(before[1].2.clone()), None, None, None, Some(before[5].2.clone())]);
+    assert_eq!(now, [None, Some(before[1].2.clone()), None, None, None, Some(before[5].2.clone()), Some(RegData::Dword(1)), None]);
     let _ = std::fs::remove_dir_all(&paths.data_dir);
 }
 

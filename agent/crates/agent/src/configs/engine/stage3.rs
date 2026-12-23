@@ -708,9 +708,8 @@ impl Pass<'_> {
         }
         rec.account = name.clone();
         rec.builtin = builtin;
-        if let Some(u) = &user {
-            rec.sid = u.sid.clone();
-        }
+        // An account that does not exist yet has none: not the one of the account before it.
+        rec.sid = user.as_ref().map(|u| u.sid.clone()).unwrap_or_default();
         let mut why: Option<String> = rec.due_now.clone();
         match &user {
             Some(u) => {

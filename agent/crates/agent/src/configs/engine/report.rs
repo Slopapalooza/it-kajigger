@@ -1204,6 +1204,8 @@ fn data_text(data: &RegData, secret: &Secret) -> Option<String> {
 pub(in crate::configs) fn may_be_secret(path: &str, name: Option<&str>, data: &RegData) -> bool {
     let secret = named_secret(path, name);
     match data {
+        // A switch, such as "always ask for the password".
+        RegData::Dword(0 | 1) => false,
         // REG_MULTI_SZ: every text, not only the first.
         RegData::Raw { ty: 7, hex } => {
             let texts = super::hex_decode(hex).map(|b| {

@@ -115,6 +115,8 @@ pub(super) struct Live {
     escrow: RefCell<Result<(), SecretError>>,
     /// (rotation, account, password).
     pub escrowed: RefCell<Vec<(String, String, String)>>,
+    /// The SID in the newest escrow.
+    pub escrowed_sid: RefCell<String>,
     pub sets: RefCell<Vec<AdminPasswordSet>>,
     holds: bool,
     /// Whether the server is reachable before rules are added.
@@ -131,6 +133,7 @@ impl Live {
             asked: RefCell::default(),
             escrow: RefCell::new(Ok(())),
             escrowed: RefCell::default(),
+            escrowed_sid: RefCell::default(),
             sets: RefCell::default(),
             holds: true,
             reachable: true,
@@ -162,6 +165,7 @@ impl Secrets for Live {
     }
     fn escrow(&self, m: &AdminPasswordEscrow) -> Result<(), SecretError> {
         // The server takes the SID of a local account, or none for a named account that does not exist yet (16.35).
+        *self.escrowed_sid.borrow_mut() = m.account.sid.clone();
         assert!(m.account.sid.starts_with("S-1-5-21-") || (m.account.sid.is_empty() && !m.account.builtin), "{:?}", m.account);
         self.escrowed
             .borrow_mut()
@@ -843,6 +847,26 @@ fn a_block_rule_that_cannot_be_removed_again_keeps_its_record_and_is_tried_again
     rig.pass_with(&one_host_rule(1), &live);
     assert!(rig.fake.s3.borrow().rules.is_empty());
     assert!(rig.ledger.firewall_unverified.is_empty());
+}
+
+/// The server refuses the SID of another account, so an account that does not exist yet is named without one.
+#[test]
+fn a_new_account_is_escrowed_without_the_sid_of_the_one_before() {
+    let mut rig = Rig::new(machine());
+    let live = Live::new();
+    rig.pass_with(&items(json!([builtin_part(1)])), &live);
+    assert_eq!(*live.escrowed_sid.borrow(), BUILTIN_ADMIN);
+    // The part changes from the built-in account to a new one.
+    let named = items(json!([part(1, 2, "admin_password", json!({ "account": "named", "name": "itlocal" }))]));
+    let o = rig.pass_with(&named, &live);
+    assert_eq!((live.escrowed.borrow().len(), live.escrowed_sid.borrow().as_str()), (2, ""));
+    assert_eq!(report(&o, 1).state, ItemState::Applied, "{:?}", report(&o, 1));
+    let sid = rig.fake.s3.borrow().users["itlocal"].sid.clone();
+    assert_eq!(report(&o, 1).rotation.clone().expect("rotation").sid, sid);
+    // Somebody deletes it: made again, without the SID of the deleted one.
+    rig.fake.s3.borrow_mut().users.remove("itlocal");
+    rig.pass_with(&named, &live);
+    assert_eq!((live.escrowed.borrow().len(), live.escrowed_sid.borrow().as_str()), (3, ""));
 }
 
 #[test]
