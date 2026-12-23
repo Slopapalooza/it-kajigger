@@ -272,20 +272,31 @@ func TestAntivirusDefenderDoesNotAnswer(t *testing.T) {
 	}
 }
 
-// Defender may not answer yet when a device starts. The agent holds that report back and sends the next one with its second
-// inventory, an hour and a scan for updates later.
+// Defender may not answer yet when a device starts. The agent holds that report back and asks again 20 to 25 minutes later:
+// there is no alert in between, and none at all when Defender answers then, also with a daily inventory. When it still does
+// not answer, the alert comes with that second answer.
 func TestAntivirusFirstReportHeldBack(t *testing.T) {
-	r := newAvReportRig(t, "b2", fmt.Sprintf(avConditionOnly, ""))
-	r.report(avGood)
-	r.age(14 * time.Hour)
-	for _, up := range []time.Duration{time.Minute, 61 * time.Minute, 95 * time.Minute} {
-		r.connect(up)
-		r.other()
-		r.quiet(fmt.Sprintf("%v after the start", up), "waiting", "")
+	for i, answer := range []string{avGood, avSilent} {
+		r := newAvReportRig(t, fmt.Sprintf("b2-%d", i), fmt.Sprintf(avConditionOnly, `,"agent":{"inventory_minutes":1440}`))
+		r.report(avGood)
+		r.age(64 * time.Hour)
+		// The first inventory reaches the antivirus after half an hour of searching for updates.
+		for _, up := range []time.Duration{time.Minute, 31 * time.Minute, 55 * time.Minute} {
+			r.connect(up)
+			r.other()
+			r.quiet(fmt.Sprintf("%v after the start", up), "waiting", "")
+		}
+		r.connect(56 * time.Minute)
+		r.report(answer)
+		if answer == avSilent {
+			if r.alert() != "Microsoft Defender does not answer, and no other antivirus is active" {
+				t.Fatalf("at the second answer: alert %q", r.alert())
+			}
+			continue
+		}
+		r.connect(20 * time.Hour)
+		r.quiet("reported 25 minutes after the first question", "current", "")
 	}
-	r.report(avGood)
-	r.connect(3 * time.Hour)
-	r.quiet("reported with the second inventory", "current", "")
 }
 
 // The limit follows the policy's inventory interval, also when that changes after the report. A shorter interval leaves

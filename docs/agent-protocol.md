@@ -1029,13 +1029,16 @@ The agent checks these once a minute and sends an `event` with `kind: "condition
 
 - `threats` inventory is sent whenever the detection list or a threat's status changes, not only for new active threats.
 - When Defender does not answer (during a platform update, for example), the agent tries four times and then holds the
-  `antivirus` section back, so a short outage does not replace good data. If Defender has still not answered 20 minutes
-  or more later, at the next inventory, the section is sent with `status: null` and `status_error`. It is sent at once
-  when another antivirus is on. Agents up to 0.1.43 hold it back for as long as Defender does not answer.
+  `antivirus` section back, so a short outage does not replace good data. It asks for this section alone once more 20 to
+  25 minutes later, whatever `agent.inventory_minutes` is, and sends the answer as it is: with `status: null` and
+  `status_error` if Defender still does not answer. The question waits for a connection and survives a restart of the
+  agent; after a start or a sleep of the computer the 20 minutes begin again, because Defender may be starting too. The
+  section is sent at once when another antivirus is on. Agents up to 0.1.43 hold it back for as long as Defender does
+  not answer.
 - The server notes when a device last reported its `antivirus` section. The report counts for two inventory intervals
   (`agent.inventory_minutes`) and two hours, four hours by default. After that the server shows the device's protection
-  as not known, and the `av_health` condition raises an alert once the device has been connected for two hours: a first
-  report that was held back arrives with the second inventory. When the interval becomes shorter, the device has the new
+  as not known, and the `av_health` condition raises an alert once the device has been connected for two hours: enough
+  for a scan for updates and a first report that was held back. When the interval becomes shorter, the device has the new
   limit from that moment, or what was left of the old one if that is less. A longer interval does not make an overdue
   report current again; only the next report does.
 - Agents up to 0.1.43 send no `antivirus` section while Defender is off, which is how Windows leaves it beside another

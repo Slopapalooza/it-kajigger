@@ -23,15 +23,14 @@ import (
 // badge, and the pages alike.
 
 const (
-	// avReportRounds and avReportSlack make the limit: this many inventory intervals and some time to spare. The agent
-	// holds a report back once when Microsoft Defender does not answer, and a scan for updates of up to half an hour
-	// runs before the antivirus section.
+	// avReportRounds and avReportSlack make the limit: this many inventory intervals and some time to spare. A scan for
+	// updates of up to half an hour runs before the antivirus section, and the agent holds a report back once, for up to
+	// 25 minutes, when Microsoft Defender does not answer.
 	avReportRounds = 2
 	avReportSlack  = 2 * time.Hour
 	// avFirstReport is how long a device may take to report after it connects. A device that was switched off comes back
 	// with an overdue report, which says nothing about its antivirus until this has passed. When Defender does not answer
-	// yet, the agent holds the first report back; the second one starts an hour after the first (with the default
-	// inventory interval) and waits for the scan for updates again.
+	// yet, the agent holds the first report back and asks again 20 to 25 minutes later, whatever the inventory interval is.
 	avFirstReport = 2 * time.Hour
 )
 

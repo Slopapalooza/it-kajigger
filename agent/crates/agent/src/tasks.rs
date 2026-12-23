@@ -80,6 +80,25 @@ pub async fn antivirus_policy(core: Arc<Core>) {
     }
 }
 
+/// Asks for the antivirus once more after a report that was held back (section 4.4), and for nothing else.
+pub async fn antivirus_again(core: Arc<Core>) {
+    let mut asking = None;
+    while sleep(&core, Duration::from_secs(30)).await {
+        antivirus_round(&core, &mut asking);
+    }
+}
+
+/// One look at the clock. It does not wait for the question it starts: a gap between two looks means that the computer
+/// slept. Without a connection nothing is asked, and the question stays due.
+fn antivirus_round(core: &Arc<Core>, asking: &mut Option<tokio::task::JoinHandle<()>>) {
+    if core.antivirus_due() && asking.as_ref().is_none_or(|t| t.is_finished()) {
+        let core = core.clone();
+        *asking = Some(tokio::spawn(async move {
+            core.send_inventory(&[Section::Antivirus]).await
+        }));
+    }
+}
+
 // --------------------------------------------------------- threat polling
 
 /// Active threats that have not been reported before.
@@ -501,6 +520,113 @@ pub async fn tray_launcher(_core: Arc<Core>) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::defender::silence::fake::{on, silent, FakeSource};
+    use kajigger_common::protocol::AgentMessage;
+
+    fn connect(core: &Core) {
+        core.set_connected(true);
+        core.set_approval(kajigger_common::protocol::Approval::Approved);
+    }
+
+    /// Everything the core sent since the last look.
+    async fn sent(core: &Core) -> Vec<AgentMessage> {
+        let mut queue = core.volatile_rx.lock().await;
+        std::iter::from_fn(|| queue.try_recv().ok()).collect()
+    }
+
+    /// A connected agent whose task for the second question runs.
+    fn agent(source: &FakeSource, prepare: impl FnOnce(&kajigger_common::paths::Paths)) -> Arc<Core> {
+        let core = crate::core::testing::core_with_antivirus(source.clone(), prepare);
+        connect(&core);
+        tokio::spawn(antivirus_again(core.clone()));
+        core
+    }
+
+    fn stop(core: &Core) {
+        core.stop.cancel();
+        crate::core::testing::cleanup(core);
+    }
+
+    /// Lets `minutes` pass, for the made-up computer and for the agent.
+    async fn minutes(source: &FakeSource, minutes: i64) {
+        for _ in 0..minutes * 2 {
+            source.pass(30);
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+    }
+
+    /// The one antivirus report among what was sent, and nothing else.
+    fn only_antivirus(sent: &[AgentMessage]) -> serde_json::Value {
+        match sent {
+            [AgentMessage::Inventory(i)] if i.section == Section::Antivirus => i.data.clone(),
+            other => panic!("sent {other:?}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_held_back_antivirus_report_is_asked_for_once_more_and_sent_as_it_is() {
+        for (second, on) in [(on(), true), (silent(), false)] {
+            let source = FakeSource::new(&[silent(), second]);
+            let core = agent(&source, |_| {});
+            core.send_inventory(&[Section::Antivirus]).await;
+            assert!(sent(&core).await.is_empty(), "held back");
+            minutes(&source, 19).await;
+            assert!(sent(&core).await.is_empty() && source.asked().len() == 1, "too early");
+            minutes(&source, 7).await;
+            let report = only_antivirus(&sent(&core).await);
+            assert_eq!(report["status"]["realtime_enabled"] == true, on, "{report}");
+            assert_eq!(report["status_error"].is_string(), !on, "{report}");
+            minutes(&source, 24 * 60).await;
+            assert!(sent(&core).await.is_empty(), "one repeat, not a loop");
+            assert_eq!(source.asked().len(), 2);
+            stop(&core);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_second_antivirus_question_waits_for_the_connection() {
+        let source = FakeSource::new(&[silent()]);
+        let core = agent(&source, |_| {});
+        core.send_inventory(&[Section::Antivirus]).await;
+        core.set_connected(false);
+        minutes(&source, 90).await;
+        assert_eq!(source.asked().len(), 1);
+        connect(&core);
+        minutes(&source, 1).await;
+        assert!(only_antivirus(&sent(&core).await)["status"].is_null());
+
+        // Lost while the answer was on its way: the inventory of the next connection says so at once.
+        core.set_connected(false);
+        connect(&core);
+        core.send_inventory(&[Section::Antivirus]).await;
+        assert!(only_antivirus(&sent(&core).await)["status"].is_null());
+        stop(&core);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_second_antivirus_question_survives_a_restart() {
+        // The agent alone starts again after 10 minutes, or the computer after a night.
+        for (off, wait) in [(0, 10), (14 * 3600, 19)] {
+            let source = FakeSource::new(&[silent()]);
+            let before = agent(&source, |_| {});
+            before.send_inventory(&[Section::Antivirus]).await;
+            minutes(&source, 10).await;
+            if off > 0 {
+                source.restart(off);
+            }
+            let state = before.paths.state_file();
+            let core = agent(&source, |paths| {
+                std::fs::copy(&state, paths.state_file()).expect("the stored state");
+            });
+            stop(&before);
+            minutes(&source, wait - 1).await;
+            assert!(sent(&core).await.is_empty(), "too early");
+            minutes(&source, 8).await;
+            assert!(only_antivirus(&sent(&core).await)["status"].is_null());
+            stop(&core);
+        }
+    }
 
     /// A lapse of isolation is reported once, not at every five-minute refresh, and again after it held in between.
     #[test]

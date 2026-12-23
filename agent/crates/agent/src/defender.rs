@@ -3,8 +3,7 @@
 //! PowerShell reports raw values; the mapping to and from the protocol's
 //! vocabulary happens here in Rust where it can be tested.
 
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{bail, Result};
 use kajigger_common::policy::AntivirusPolicy;
@@ -14,6 +13,7 @@ use serde_json::{json, Map, Value};
 
 use crate::proc::Command;
 use crate::safety::SystemChange;
+use silence::Answer;
 
 /// Reads the registry values listed in `KJ_AV_PROBES` (the machine policies
 /// that can keep a protection off, [`enable::PROBES`]) and returns those that
@@ -41,6 +41,7 @@ function KjProbes {
 }
 
 pub mod enable;
+pub mod silence;
 
 // ------------------------------------------------------------- inventory
 
@@ -68,7 +69,7 @@ function KjAge($v) {
 }
 # "Not installed" and "did not answer just now" are different things: the
 # first is reported as no status, the second must not wipe what the server
-# knows at once (see `Silence`).
+# knows at once (see silence.rs).
 $hasDefender = [bool](Get-Command Get-MpComputerStatus -ErrorAction SilentlyContinue)
 $statusError = $null
 $status = $null
@@ -546,57 +547,27 @@ fn is_defender_name(name: &str) -> bool {
     n.contains("windows defender") || n.contains("microsoft defender")
 }
 
-/// How long Defender must have been silent before the report says so. A platform or definition update keeps it from
-/// answering for a few minutes; reporting "no status" then would replace good data on the server with nothing.
-const SILENT_FOR: Duration = Duration::from_secs(20 * 60);
-
-/// Since when Defender has not answered, from one inventory to the next.
-#[derive(Debug, Default)]
-struct Silence {
-    since: Option<Instant>,
-}
-
-impl Silence {
-    fn answered(&mut self) {
-        self.since = None;
-    }
-
-    /// Notes that Defender did not answer. False the first time, and until the silence has lasted [`SILENT_FOR`]: the
-    /// server keeps what it has. True after that: the server is told.
-    fn tell_server(&mut self, now: Instant) -> bool {
-        let since = *self.since.get_or_insert(now);
-        now.saturating_duration_since(since) >= SILENT_FOR
-    }
-}
-
-static SILENCE: Mutex<Silence> = Mutex::new(Silence { since: None });
-
-/// The `antivirus` inventory section.
-pub async fn collect_antivirus() -> Result<Value> {
+/// The `antivirus` inventory section, and whether it only says that Defender did not answer: the running agent does not
+/// send that at once (see [`silence`]).
+pub async fn ask_antivirus() -> Result<Answer> {
     const ATTEMPTS: u32 = 4;
     let mut attempt = 1;
     loop {
         let probes = [("KJ_AV_PROBES", enable::probes_env())];
         let raw: RawAntivirus = crate::ps::run_json(ANTIVIRUS_SCRIPT, &probes, Duration::from_secs(120)).await?;
         if !raw.defender_unresponsive() {
-            SILENCE.lock().unwrap_or_else(|e| e.into_inner()).answered();
-            return Ok(antivirus_inventory(raw));
+            return Ok(Answer::Report(antivirus_inventory(raw)));
         }
         let reason = raw.status_error.clone().unwrap_or_default();
         if attempt >= ATTEMPTS {
-            let tell = SILENCE
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .tell_server(Instant::now());
             // With another product in charge, a silent Defender is expected.
-            if tell || raw.third_party_active() {
-                return Ok(antivirus_inventory(raw));
+            if raw.third_party_active() {
+                return Ok(Answer::Report(antivirus_inventory(raw)));
             }
-            bail!(
-                "Microsoft Defender did not answer ({}); the previous antivirus inventory is kept, and the next one says so \
-                 if Defender still does not answer",
-                reason.trim()
-            );
+            return Ok(Answer::Silent {
+                reason: reason.trim().to_string(),
+                report: antivirus_inventory(raw),
+            });
         }
         log::debug!(target: "defender", "Defender did not answer (attempt {attempt}): {}", reason.trim());
         attempt += 1;
@@ -1863,16 +1834,7 @@ mod tests {
     }
 
     #[test]
-    fn a_defender_that_stays_silent_is_reported_after_a_while() {
-        let start = Instant::now();
-        let mut silence = Silence::default();
-        assert!(!silence.tell_server(start), "a short outage changes nothing");
-        assert!(!silence.tell_server(start + Duration::from_secs(60)));
-        assert!(silence.tell_server(start + Duration::from_secs(3600)));
-        assert!(silence.tell_server(start + Duration::from_secs(7200)));
-        silence.answered();
-        assert!(!silence.tell_server(start + Duration::from_secs(10800)));
-
+    fn a_silent_defender_is_reported_as_silent() {
         let silent = |other: Vec<RawProduct>| {
             antivirus_inventory(RawAntivirus {
                 has_defender: true,
