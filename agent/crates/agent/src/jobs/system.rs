@@ -112,7 +112,9 @@ pub fn replacements() -> u64 {
 
 /// Runs `shutdown.exe`: its exit code and what it printed.
 async fn run_shutdown(args: Vec<String>) -> Result<(Option<i32>, String), String> {
-    let cmd = Command::new(platform::system_program("shutdown.exe")).args(args).merged();
+    let cmd = Command::new(platform::system_program("shutdown.exe"))
+        .args(args)
+        .merged();
     let captured = proc::capture(cmd, Duration::from_secs(60), 16 * 1024)
         .await
         .map_err(|e| e.to_string())?;
@@ -155,7 +157,9 @@ where
         Err(e) => e,
     };
     Err(if called_off {
-        format!("the restart or shutdown that was scheduled before was called off, but shutdown.exe then failed: {error}")
+        format!(
+            "the restart or shutdown that was scheduled before was called off, but shutdown.exe then failed: {error}"
+        )
     } else {
         format!("shutdown.exe failed: {error}")
     })
@@ -373,9 +377,15 @@ mod tests {
 
         let (result, _) = instead(&[(1190, taken), (0, ""), (5, "Access is denied.(5)")]).await;
         let error = result.expect_err("refused");
-        assert!(error.contains("was called off") && error.ends_with("Access is denied.(5)"), "{error}");
+        assert!(
+            error.contains("was called off") && error.ends_with("Access is denied.(5)"),
+            "{error}"
+        );
         let (result, calls) = instead(&[(5, "Access is denied.(5)")]).await;
-        assert_eq!((result.expect_err("refused").as_str(), calls.len()), ("shutdown.exe failed: Access is denied.(5)", 1));
+        assert_eq!(
+            (result.expect_err("refused").as_str(), calls.len()),
+            ("shutdown.exe failed: Access is denied.(5)", 1)
+        );
     }
 
     #[test]
