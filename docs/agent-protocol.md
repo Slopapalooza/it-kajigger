@@ -1150,7 +1150,7 @@ The agent checks these once a minute and sends an `event` with `kind: "condition
   as not known, the compliance check no longer passes, and the `av_health` condition raises an alert once the device has
   been connected for two hours: enough for a scan for updates and a first report that was held back. A device that was
   away when the report became overdue keeps its last answer, shown with the date of its last contact, for up to 30 days:
-  the server compares the times it noted itself, the last connection or heartbeat and when the report was due. Once the
+  the server compares the times it noted itself, the last frame it received and when the report was due. Once the
   device is back, the answer stays for two hours of connected time. The server adds up the connections, so a computer
   that wakes for a minute at night keeps its answer, and one that is connected for two hours in all without a report does
   not, until it reports. When the interval becomes shorter, the device has the new limit from that moment, or what was

@@ -20,7 +20,7 @@ test("a device that is away keeps its answer, with the date, and threats found t
   const away = (extra) => { const r = row({ av_last_online: "Dec 22, 6:10 PM", ...extra }); return keptAnswer(r, protectionProblems(r, null)); };
   assert.equal(away(), "Protected when last online, Dec 22, 6:10 PM");
   assert.equal(away({ active_threats: 1 }), "When last online, Dec 22, 6:10 PM: 1 active threat");
-  assert.equal(away({ status: { realtime_enabled: false } }), "When last online, Dec 22, 6:10 PM: No active antivirus");
+  assert.equal(away({ status: { realtime_enabled: false } }), "When last online, Dec 22, 6:10 PM: Real-time protection is off");
   assert.equal(away({ av_last_online: null }), null);
   assert.equal(away({ av_known_product: "Northwall Endpoint Security" }), null);
 });

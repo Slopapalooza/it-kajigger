@@ -515,7 +515,9 @@ func (m *module) agentSocket(w http.ResponseWriter, r *http.Request) {
 	if m.hub.remove(c) {
 		// Use a fresh context: ctx is being canceled.
 		bg, bcancel := context.WithTimeout(context.Background(), 10*time.Second)
-		_, _ = m.a.DB.Exec(bg, `update devices set online = false, `+antivirus.NoteDisconnectedSQL+` where id = $1`, dev.ID, time.Since(heard).Seconds())
+		// The last contact is the last frame of any kind; the last heartbeat can be up to an hour older.
+		_, _ = m.a.DB.Exec(bg, `update devices set online = false, last_seen_at = greatest(last_seen_at, now() - make_interval(secs => $2)) where id = $1`,
+			dev.ID, time.Since(heard).Seconds())
 		m.ghostOffline(bg, dev.ID)
 		m.recomputeHealth(bg, dev.ID)
 		bcancel()

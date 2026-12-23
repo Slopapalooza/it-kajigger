@@ -25,6 +25,8 @@ test("the page shows a device as protected only when it passes, and as a problem
       if (last && c.page === "protected") assert.equal(said, `${c.detail}Dec 22, 6:10 PM`, c.name);
       else if (last && c.page === "problem") assert.equal(said, `When last online, Dec 22, 6:10 PM: ${problems.join(" · ")}`, c.name);
       else assert.equal(said, null, c.name);
+      // The reason, too, first and in the same words.
+      if (c.page === "problem") assert.equal(problems[0], c.detail, `${c.name}, managed: ${defender_managed}`);
     }
     assert.equal(COMPLIANCE[c.page], c.compliance, c.name);
   }

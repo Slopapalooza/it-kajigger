@@ -195,7 +195,8 @@ A device that is switched off keeps the answer from when it was last online, wit
 Dec 22, 6:10 PM", or what was wrong then.
 
 - The report must still have counted when the device was switched off. When it became overdue while the device was online,
-  the device stays Not known.
+  the device stays Not known. Only when the server itself is restarted before the device's next heartbeat, the answer
+  from that last heartbeat stays.
 - The answer stays for up to 30 days. When **Requirements** give a device less time offline, compliance stops counting it
   sooner.
 - When the device is back, the answer and its date stay until its first report is due: after two hours of connected time.

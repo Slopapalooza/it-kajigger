@@ -17,15 +17,12 @@ import (
 	"kajigger/internal/compliance"
 )
 
-// session connects the device over the agent's own endpoint and returns how to end the connection. A connection that the
-// server no longer knows about (a restart) ends with the test.
+// session connects the device over the agent's own endpoint and returns how to end the connection. A connection that is
+// still open is replaced, as when an agent connects again before the server notices that the line broke.
 func (r *avReportRig) session() (hangUp func()) {
 	r.t.Helper()
 	key := fmt.Sprintf("kjd_%d_test", r.id)
 	mustExec(r.t, r.ctx, r.m.a.DB, `update devices set agent_key_hash = $2 where id = $1`, r.id, auth.HashToken(key))
-	if old := r.m.hub.get(r.id); old != nil { // the rig's own connection
-		r.m.hub.remove(old)
-	}
 	srv := httptest.NewServer(http.HandlerFunc(r.m.agentSocket))
 	ws, _, err := websocket.Dial(r.ctx, srv.URL, &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": {"Bearer " + key}}})
 	mustDo(r.t, err)
@@ -329,5 +326,68 @@ func TestAntivirusAnswerStartsAnew(t *testing.T) {
 	hangUp = r.session()
 	r.later(121 * time.Minute)
 	r.says("two hours after that", "unknown", none, "waiting", 0)
+	hangUp()
+}
+
+// A report that became overdue while the device was connected does not count again when the connection ends, also when that
+// is before the next heartbeat. The last contact is the last thing the server heard, not the last heartbeat.
+func TestAntivirusAnswerOverdueBeforeConnectionEnds(t *testing.T) {
+	r := newAvReportRig(t, "gap", fmt.Sprintf(avConditionOnly, ""))
+	for _, c := range []struct {
+		name          string
+		before, after time.Duration // the last heartbeat before the report is due, and the end of the connection after it
+	}{
+		{"a heartbeat every minute", 30 * time.Second, 20 * time.Second},
+		{"a heartbeat every hour", 40 * time.Minute, 15 * time.Minute},
+	} {
+		hangUp := r.session()
+		r.report(avGood)
+		r.later(4*time.Hour - c.before)
+		r.heartbeat()
+		r.says(c.name+": before the next report is due", "pass", good, "current", 0)
+		r.later(c.before + c.after)
+		r.says(c.name+": connected", "unknown", none, "waiting", 0)
+		hangUp()
+		r.says(c.name+": the connection ended", "unknown", none, "waiting", 0)
+		var seen time.Time
+		mustDo(t, r.m.a.DB.QueryRow(r.ctx, `select last_seen_at from devices where id = $1`, r.id).Scan(&seen))
+		if !near(time.Since(seen), 0) {
+			t.Fatalf("%s: last seen %v ago, but the connection has only just ended", c.name, time.Since(seen))
+		}
+		r.later(29 * 24 * time.Hour)
+		r.says(c.name+": 29 days later", "unknown", none, "waiting", 0)
+		hangUp = r.session()
+		r.says(c.name+": back", "unknown", none, "waiting", 0)
+		r.heartbeat()
+		r.says(c.name+": back, after a heartbeat", "unknown", none, "waiting", 0)
+		r.report(avGood)
+		r.says(c.name+": after a report", "pass", good, "current", 0)
+		hangUp()
+	}
+}
+
+// Connections that a new one replaces before they end count as well, although nothing notes when they ended.
+func TestAntivirusAnswerWhileConnectionsAreReplaced(t *testing.T) {
+	r := newAvReportRig(t, "replaced", fmt.Sprintf(avConditionOnly, ""))
+	hangUp := r.session()
+	r.report(avGood)
+	r.heartbeat()
+	hangUp()
+	r.later(15 * time.Hour)
+	const each = 50 * time.Second
+	connected := time.Duration(0)
+	for connected < 125*time.Minute {
+		hangUp = r.session()
+		r.later(each)
+		connected += each
+		if connected == 115*time.Minute {
+			r.says("connected for 115 minutes", "pass", was, "kept", 15*time.Hour+connected)
+		}
+	}
+	r.says("connected for 125 minutes", "unknown", none, "waiting", 0)
+	hangUp()
+	r.says("away", "unknown", none, "waiting", 0)
+	hangUp = r.session()
+	r.says("back", "unknown", none, "waiting", 0)
 	hangUp()
 }

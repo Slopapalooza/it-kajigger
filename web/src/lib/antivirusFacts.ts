@@ -77,6 +77,23 @@ export function protectionState(r: ReportRow, hasProblems: boolean): "protected"
 }
 
 /**
+ * Why no antivirus is on, in the words of the compliance check (antivirusReported in server/internal/compliance); null when
+ * one is on, or when the report does not say.
+ */
+function nothingOn(r: ReportRow): string | null {
+  const s = r.status;
+  const others = r.other_products ?? [];
+  if (others.some((o) => o.enabled !== false)) return null;
+  if (!s) {
+    if (r.status_error) return `${DEFENDER_SILENT}, and no other antivirus is on`;
+    return others.length ? `${others[0]!.name.trim()} is off, and Microsoft Defender reports no status` : null;
+  }
+  const how = /^\s*not running/i.test(s.running_mode ?? "") ? "not running" : s.antivirus_enabled === false ? "off" : passive(s) ? "in passive mode" : null;
+  if (how) return `Microsoft Defender is ${how}, and no other antivirus is on`;
+  return s.realtime_enabled === false ? "Real-time protection is off" : null;
+}
+
+/**
  * What is wrong with a device's protection, most serious first; empty when everything is fine. `old` is why its report no
  * longer counts, or null. While another product is on, Windows turns Defender off, whatever a policy sets for it.
  */
@@ -87,13 +104,14 @@ export function protectionProblems(r: ReportRow, old: string | null): string[] {
   if (r.active_threats > 0) out.push(`${r.active_threats} active ${r.active_threats === 1 ? "threat" : "threats"}`);
   if (r.av_known_product) return out;
   if (old) return [...out, old];
-  if (!s && defenderSilent(r.status_error, others)) return [...out, DEFENDER_SILENT];
-  if (!s && !others.length) return [...out, "No status reported"];
-  if (!s || !showDefender(s, !!r.defender_managed && !others.some((o) => o.enabled !== false))) return [...out, ...otherProductProblems(others)];
-  if (s.realtime_enabled === false) out.push("Real-time protection is off");
-  if (s.antivirus_enabled === false) out.push("Antivirus is disabled");
+  const none = nothingOn(r);
+  if (none) out.push(none);
+  if (!s || !showDefender(s, !!r.defender_managed && !others.some((o) => o.enabled !== false))) {
+    if (none) return out;
+    return [...out, ...(!s && !others.length ? ["No status reported"] : otherProductProblems(others))];
+  }
   if (s.am_service_enabled === false) out.push("Antimalware service is stopped");
-  if ((s.signature_age_days ?? 0) > 7) out.push("Definitions are out of date");
+  if ((s.signature_age_days ?? 0) > 7) out.push(`Microsoft Defender's definitions are ${Math.round(s.signature_age_days ?? 0)} days old`);
   if (s.tamper_protected === false) out.push("Tamper protection is off");
   return out;
 }
