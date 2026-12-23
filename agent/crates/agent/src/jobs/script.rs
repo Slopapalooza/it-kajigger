@@ -6,8 +6,11 @@
 
 use std::path::{Path, PathBuf};
 
+use std::collections::BTreeMap;
+
 use kajigger_common::protocol::ScriptPayload;
-use kajigger_common::validate::{is_reserved_env_name, is_valid_env_name};
+use kajigger_common::validate::{is_field_env_name, is_reserved_env_name, is_valid_env_name};
+use serde_json::{json, Value};
 
 use super::{JobCtx, JobResult};
 use crate::platform;
@@ -16,6 +19,8 @@ use crate::proc::{Command, RunAs};
 const MAX_SCRIPT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_VARIABLES: usize = 200;
 const MAX_VARIABLE_BYTES: usize = 32 * 1024;
+/// Custom field values one script gets; they do not count toward [`MAX_VARIABLES`].
+const MAX_FIELDS: usize = 200;
 
 /// A temporary file that is deleted when the job is over, however it ends.
 pub struct TempFile(pub PathBuf);
@@ -99,6 +104,32 @@ pub fn validate_variables(
         out.push((name.clone(), value.clone()));
     }
     Ok(out)
+}
+
+/// A custom field a script does without: its variable and why.
+type SkippedField = (String, &'static str);
+
+/// The custom field values of a job as environment variables, and the ones left out with the reason. Unlike a
+/// variable the script declares, a field is there whether the script reads it or not, so one the agent cannot accept
+/// never fails the job: it is left out and named.
+pub fn field_variables(fields: &BTreeMap<String, Value>) -> (Vec<(String, String)>, Vec<SkippedField>) {
+    let mut out = Vec::with_capacity(fields.len().min(MAX_FIELDS));
+    let mut skipped = Vec::new();
+    for (name, value) in fields {
+        let reason = match value.as_str() {
+            _ if !is_field_env_name(name) => "its name is not a custom field's",
+            None => "its value is not text",
+            Some(text) if text.contains('\0') => "its value holds a null character",
+            Some(text) if text.len() > MAX_VARIABLE_BYTES => "its value is longer than 32 KB",
+            Some(_) if out.len() >= MAX_FIELDS => "a script gets at most 200 custom fields",
+            Some(text) => {
+                out.push((name.clone(), text.to_string()));
+                continue;
+            }
+        };
+        skipped.push((name.clone(), reason));
+    }
+    (out, skipped)
 }
 
 /// The bytes written to the script file for a language. A cmd script is written in the console (OEM) code page, the
@@ -418,8 +449,20 @@ pub async fn run_script(ctx: &JobCtx) -> JobResult {
     if let Some(files) = &files {
         env.extend(files.env.iter().cloned());
     }
-    let result = run_file(ctx, language, &payload.content, env).await;
+    let (fields, skipped) = field_variables(&payload.fields);
+    env.extend(fields);
+    for (name, reason) in &skipped {
+        log::warn!(target: "jobs", "job {}: {name:?} was not passed to the script: {reason}", ctx.job.job_id);
+    }
+    let mut result = run_file(ctx, language, &payload.content, env).await;
     drop(files);
+    if !skipped.is_empty() {
+        let skipped: Vec<Value> = skipped
+            .iter()
+            .map(|(name, reason)| json!({ "name": name, "reason": reason }))
+            .collect();
+        result.outcome = result.outcome.with_result(json!({ "skipped_fields": skipped }));
+    }
     result
 }
 
@@ -430,8 +473,6 @@ mod tests {
     use crate::jobs::output::RecordingSink;
     use crate::jobs::run_job;
     use kajigger_common::protocol::{Job, JobStatus, JobUpdate, RunAs as WireRunAs};
-    use serde_json::json;
-    use std::collections::BTreeMap;
 
     /// Only plain folders on fixed drives become candidates; the others are dropped before anything is opened (the
     /// drive check is only asked about entries that passed the text check).
@@ -529,6 +570,56 @@ mod tests {
         // The error never echoes a value.
         let err = validate_variables(&vars(&[("OK", "hunter2\0")])).expect_err("bad value");
         assert!(!err.contains("hunter2"));
+    }
+
+    /// Custom field values come beside the script's own variables. One the agent cannot take is left out and named;
+    /// the others still arrive.
+    #[test]
+    fn custom_fields_become_variables_and_bad_ones_are_named() {
+        let fields = |v: Value| serde_json::from_value::<BTreeMap<String, Value>>(v).expect("fields");
+        let (env, skipped) = field_variables(&fields(json!({
+            "KJ_FIELD_ASSET_TAG": "A-1042", "KJ_CLIENT_FIELD_SITE_CODE": "HQ", "KJ_FIELD_EMPTY": ""
+        })));
+        assert_eq!(
+            env,
+            vec![
+                ("KJ_CLIENT_FIELD_SITE_CODE".to_string(), "HQ".to_string()),
+                ("KJ_FIELD_ASSET_TAG".to_string(), "A-1042".to_string()),
+                ("KJ_FIELD_EMPTY".to_string(), String::new()),
+            ]
+        );
+        assert!(skipped.is_empty());
+
+        let (env, skipped) = field_variables(&fields(json!({
+            "KJ_FIELD_OK": "x".repeat(MAX_VARIABLE_BYTES),
+            "KJ_FIELD_LONG": "x".repeat(MAX_VARIABLE_BYTES + 1),
+            "KJ_FIELD_NUL": "a\0b",
+            "KJ_FIELD_NUMBER": 5,
+            "KJ_FIELD_": "x",
+            "KJ_FIELD_A=B": "x",
+            "KJ_SERVER": "x",
+            "PATH": "C:\\evil",
+        })));
+        assert_eq!(env.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["KJ_FIELD_OK"]);
+        assert_eq!(
+            skipped.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+            [
+                "KJ_FIELD_",
+                "KJ_FIELD_A=B",
+                "KJ_FIELD_LONG",
+                "KJ_FIELD_NUL",
+                "KJ_FIELD_NUMBER",
+                "KJ_SERVER",
+                "PATH"
+            ]
+        );
+
+        let many: BTreeMap<String, Value> = (0..MAX_FIELDS + 2)
+            .map(|i| (format!("KJ_FIELD_F{i:03}"), json!("x")))
+            .collect();
+        let (env, skipped) = field_variables(&many);
+        assert_eq!((env.len(), skipped.len()), (MAX_FIELDS, 2));
+        assert_eq!(skipped[1].0, "KJ_FIELD_F201");
     }
 
     #[test]
@@ -684,6 +775,45 @@ mod tests {
             "the value is data, never code: {output}"
         );
         assert_eq!(leftover_scripts(&core), 0, "the script file is deleted afterward");
+        testing::cleanup(&core);
+    }
+
+    /// The frame the server sends for a script on a device with custom fields (the server's test
+    /// TestScriptFrameWithCustomFields checks the same file): the script runs and reads them. A field the agent cannot take is
+    /// named in the result, and the script still runs.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_script_reads_the_custom_fields_the_server_sends() {
+        let core = testing::core(true);
+        let frame: Value =
+            serde_json::from_str(include_str!("../../../../../docs/protocol-samples/script-job.json")).expect("frame");
+        let from_server: Job = serde_json::from_value(frame).expect("job");
+        let (frames, output) = run(&core, from_server.clone()).await;
+        let last = frames.last().expect("final");
+        assert_eq!(
+            (last.status, last.exit_code),
+            (JobStatus::Success, Some(0)),
+            "{output} {:?}",
+            last.error
+        );
+        assert!(
+            output.contains("tag=[A-1042] site=[HQ & East] mode=[quiet]"),
+            "{output}"
+        );
+        assert_eq!(last.result, None);
+
+        let mut with_bad_field = from_server;
+        with_bad_field.payload["fields"]["KJ_FIELD_NOTES"] = json!("secret-looking ".repeat(4000));
+        let (frames, output) = run(&core, with_bad_field).await;
+        let last = frames.last().expect("final");
+        assert_eq!(last.status, JobStatus::Success, "{output}");
+        assert!(output.contains("tag=[A-1042]"), "{output}");
+        assert_eq!(
+            last.result,
+            Some(
+                json!({ "skipped_fields": [{ "name": "KJ_FIELD_NOTES", "reason": "its value is longer than 32 KB" }] })
+            )
+        );
         testing::cleanup(&core);
     }
 

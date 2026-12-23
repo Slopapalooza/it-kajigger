@@ -106,6 +106,7 @@ fn collect(section: CollectSection, offline: bool) -> Result<()> {
     let runtime = async_runtime()?;
     let options = inventory::Options {
         online_patch_scan: !offline,
+        third_party: true,
         // A developer command prints to the console: key IDs only, never the passwords.
         escrow_recovery_keys: false,
     };

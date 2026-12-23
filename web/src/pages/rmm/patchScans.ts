@@ -16,8 +16,10 @@ export type ScanNotice = { kind: "os" | "software"; text: string; reason: string
 const sentence = (s: string | null | undefined) => (s?.trim() ? `${s.trim().replace(/\.+$/, "")}.` : null);
 
 /** What to say above a device's updates when the list may be old or incomplete. `openSoftware` is how many third-party
- * updates are listed as not installed: a device without Chocolatey is worth a note only when there are any. */
-export function scanNotices(s: PatchSummary | null | undefined, openSoftware: number, now = Date.now()): ScanNotice[] {
+ * updates are listed as not installed: a device without Chocolatey is worth a note only when there are any. While
+ * `chocoProblem` is set, the page has a banner of its own about it (ChocoProblem.tsx), so a third-party search that was
+ * not complete gets no second one. */
+export function scanNotices(s: PatchSummary | null | undefined, openSoftware: number, chocoProblem: string | null = null, now = Date.now()): ScanNotice[] {
   const out: ScanNotice[] = [];
   const os = s?.scans?.os, software = s?.scans?.software;
   const osSince = s?.last_scan_at ?? null, softwareSince = s?.software_scan_at ?? null;
@@ -30,7 +32,7 @@ export function scanNotices(s: PatchSummary | null | undefined, openSoftware: nu
     if (openSoftware > 0) {
       out.push({ kind: "software", text: "Third-party updates are no longer checked on this device. The ones listed are from an earlier search.", reason: sentence(software.error), since: softwareSince });
     }
-  } else if (software && software.state !== "complete") {
+  } else if (software && software.state !== "complete" && !chocoProblem) {
     out.push({ kind: "software", text: "The last search for third-party updates was not complete. Some may be missing from this list, and the ones listed may be from an earlier search.", reason: sentence(software.error), since: softwareSince });
   }
   return out;

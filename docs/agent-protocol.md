@@ -118,7 +118,7 @@ connection started ends with it.
   "capabilities": ["script", "choco", "windows_update", "defender", "lockdown", "tray", "run_as_user", "remote", "ghost",
                    "ghost_user_context", "ghost_files", "ghost_files_tree", "snmp_relay", "bitlocker_enable",
                    "software_icons", "desktop_preview", "server_address", "software_replace", "choco_business",
-                   "file_library", "jit"] }
+                   "file_library", "script_fields", "jit"] }
 ```
 
 The server only sends a message that depends on a capability to an agent that announced it. `ghost` (section 11)
@@ -147,6 +147,8 @@ creates that job only for an agent that announced it, or, while the device is of
 Chocolatey jobs carry (section 3); older agents ignore them. `file_library` (agent 0.1.38 and later) means the agent
 keeps the IT folder and library files (section 15): it reads the policy's `library` section, the `files` of `script`
 jobs, and runs `library_fetch`. The server sends jobs that name library files only to agents that announced it.
+`script_fields` (agent 0.1.44 and later) means the agent gives scripts the custom field values in a `script` job's
+`fields` (section 3). The server leaves `fields` out for an agent without it, which would ignore them.
 
 `safe_mode` is true when the agent runs with `--safe` (development): it reports inventory and runs scripts but
 refuses anything that changes system protection or installs software (see section 5).
@@ -216,7 +218,11 @@ heartbeat to the next. The agent leaves out volumes Windows reports as removable
   `complete` for the others, so one package that was installed from a file does not make every search `incomplete`.
   After `absent` the server removes the device's third-party updates that are pending, approved, or failed, because
   nothing can install them, and keeps the rejected ones for the day Chocolatey is back. So `absent` means only that:
-  a Chocolatey that is there and not used, or not asked for any other reason, is `incomplete`.
+  a Chocolatey that is there and not used, or not asked for any other reason, is `incomplete`. A `windows_only` scan
+  (section 3) did not look, so it reports `incomplete`, never `absent`.
+  While the server cannot read the Chocolatey license or a source password, it uses nothing a report lists as missing
+  third-party updates, whatever the agent's version, and stores a `complete` search as `incomplete`: the device may have
+  asked other sources than it should. `absent` and the `software` inventory still count, because they are about the device.
   A report without `scans` (agents up to 0.1.43, which send the same empty list when nothing is outdated and when no
   source answered) counts as `complete` for Windows and as `incomplete` for third-party updates.
   A device's `patch_summary` keeps the time of the last `complete` search of each kind and the latest `scans`.
@@ -651,7 +657,7 @@ protects builds only.
 
 | kind | payload | notes |
 |---|---|---|
-| `script` | `{ language: "powershell"\|"cmd"\|"python"\|"bash", content, variables: {NAME: "value"}, files: [...] }` | Written to a temp file, run with the variables as environment variables, deleted afterward. PowerShell runs with `-NoProfile -NonInteractive -ExecutionPolicy Bypass` (the file is UTF-8 with a byte order mark). A `cmd` script is written with CRLF line ends in the device's console (OEM) code page, which cmd.exe reads batch files in (agent 0.1.42 and later; earlier agents wrote UTF-8, which turned non-ASCII text into other characters); a character that code page cannot hold fails the job with a message naming it, so use PowerShell for such text. Python and bash files are UTF-8. Exit code 0 = success. `files` (agents with `file_library`) names library files the script uses; each is placed and checked first and its path set as a variable (section 15.3). |
+| `script` | `{ language: "powershell"\|"cmd"\|"python"\|"bash", content, variables: {NAME: "value"}, fields: {KJ_FIELD_KEY: "value"}, files: [...] }` | Written to a temp file, run with the variables as environment variables, deleted afterward. PowerShell runs with `-NoProfile -NonInteractive -ExecutionPolicy Bypass` (the file is UTF-8 with a byte order mark). A `cmd` script is written with CRLF line ends in the device's console (OEM) code page, which cmd.exe reads batch files in (agent 0.1.42 and later; earlier agents wrote UTF-8, which turned non-ASCII text into other characters); a character that code page cannot hold fails the job with a message naming it, so use PowerShell for such text. Python and bash files are UTF-8. Exit code 0 = success. `fields` (agents with `script_fields`) are the device's custom field values; see "Custom fields in scripts" below. `files` (agents with `file_library`) names library files the script uses; each is placed and checked first and its path set as a variable (section 15.3). |
 | `software_install` | `{ package, version?, params? }` | Chocolatey. The agent installs Chocolatey first if it is missing. Followed by `software` inventory. |
 | `software_uninstall` | `{ package }` | Chocolatey. Followed by `software` inventory. |
 | `software_upgrade` | `{ packages: ["id"], all: false }` | `choco upgrade`. Followed by `software` and `patches` inventory. |
@@ -659,8 +665,8 @@ protects builds only.
 | (install, uninstall, upgrade, replace) | | The agent's own folders (agent 0.1.40 and later). Before it runs Chocolatey for `software_install`, `software_uninstall`, `software_upgrade`, or `software_replace`, the agent creates the folders of the account it runs as (SYSTEM) that package scripts put shortcuts and files in, when missing: Desktop, Documents, Favorites, Start Menu and its Programs folder, Startup, SendTo, and Templates, through the known-folder API so a redirected folder lands where Windows puts it (one that is not on a fixed local drive is left alone). Windows makes them only when something asks for them, and a script that asks PowerShell for a missing one gets an empty path and fails (`Cannot bind argument to parameter 'Path' because it is an empty string`). It writes a line naming any folder it created. |
 | (any Chocolatey job) | `chocolatey: { license, sources: [{ name, url, priority, username, password }], community }` | Chocolatey for Business settings, added by the server to every `software_install`, `software_uninstall`, `software_upgrade`, `software_replace`, and `patch_scan` once they are set up (never before). The agent applies them before it runs Chocolatey: `license` (the license file's text) is written to `<Chocolatey root>\license\chocolatey.license.xml` after the same folder checks as installing Chocolatey, and `chocolatey.extension` is installed when missing; an empty `license` removes a license the agent placed earlier. Each source is set with `choco source add` (which updates one of that name); sources the agent added earlier and no longer named are removed, and the community source `chocolatey` is enabled or disabled by `community`. Chocolatey keeps a source's password in `<Chocolatey root>\config\chocolatey.config`, protected only with machine-wide DPAPI, which any local user who can read the file can undo; so whenever the settings carry a source user name or password, the agent closes that folder and file to everyone but SYSTEM and Administrators (agent 0.1.42 and later), every time such settings come with a job (Chocolatey run by an ordinary user then cannot read its configuration). The password is also on `choco source add`'s command line while it runs, where process auditing can record it: the feed account should be able to read packages only, ideally one per client. The agent remembers a digest of what it applied (in its data folder, with the sources it added and whether it placed the license), so unchanged settings run nothing. For the install, uninstall, upgrade, and replace jobs a failure to apply them fails the job; a `patch_scan` notes it and scans anyway, and in safe mode applies nothing. |
 | `software_replace` | `{ package, remove: [{ name, version? }], force: false }` | Removes other installs of an app, then installs its Chocolatey package. `remove` names at most 20 programs by the `name` and `version` the `software` inventory reported. The agent finds each in this machine's uninstall registry keys (system components and updates of other products, which the inventory leaves out, are not matched) and runs the command from there, never one from the server: `msiexec /x {product code} /qn /norestart` for a Windows Installer product, else its `QuietUninstallString`, whose program must pass the same trust check as any program the agent runs as SYSTEM. A program installed for one user only, or without a silent uninstall command, is not removed. Exit codes 1641 and 3010 count as removed (restart needed); 1605 (Windows Installer no longer knows the product) as already gone. After an uninstaller returns, the agent waits up to five minutes for the program to leave the machine's list, since some uninstallers hand over to a copy of themselves and return at once; one still listed then counts as not removed. Chocolatey is installed first if missing, before anything is removed. Then `choco install <package>`, or with `force: true` (the package is installed already) `choco install <package> --force --force-dependencies`, which puts back files a removed program shared with it; the install runs even after a removal failed. Fails when the install fails or any program was not removed. Result: `{ removed: ["name version"], not_installed: [...], failed: ["name version: why"], reboot_required }`. Followed by `software` and `patches` inventory. |
-| `patch_scan` | `{ }` | Scan Windows Update and `choco outdated`, then send `patches` inventory. |
-| `patch_install` | `{ update_ids: ["..."], reboot: { mode: "none"\|"if_required"\|"force", delay_minutes: 15, message } }` | Windows Update Agent download + install. Final `result`: `{ updates: [{update_id, result: "installed"\|"failed"\|"not_found", hresult, reboot_required}] }`. Followed by `patches` inventory. |
+| `patch_scan` | `{ windows_only: false }` | Scan Windows Update and `choco outdated`, then send `patches` inventory. With `windows_only: true` the agent does not run Chocolatey: the server could not send its settings (see below). |
+| `patch_install` | `{ update_ids: ["..."], reboot: { mode: "none"\|"if_required"\|"force", delay_minutes: 15, message }, windows_only: false }` | Windows Update Agent download + install. Final `result`: `{ updates: [{update_id, result: "installed"\|"failed"\|"not_found", hresult, reboot_required}] }`. Followed by `patches` inventory, for Windows updates only when `windows_only` is true. |
 | `av_scan` | `{ scan_type: "quick"\|"full"\|"custom", path? }` | `Start-MpScan`. A `custom` `path` must be an absolute path on a drive of the device (`C:\Users`); network, device, and relative paths are refused. Followed by `antivirus` and `threats` inventory. |
 | `av_update` | `{ }` | `Update-MpSignature`. Followed by `antivirus` inventory. |
 | `av_threat_action` | `{ threat_key, action: "remove"\|"quarantine"\|"allow" }` | Sets the threat's default action (`Add-MpPreference -ThreatIDDefaultAction...`), prints `Applied: the default action for threat <id> is now <action>.` as soon as it took effect, then (`remove`, `quarantine`) runs `Remove-MpThreat`. A job stopped during `Remove-MpThreat` keeps that line: the default action stays set. |
@@ -698,6 +704,29 @@ Windows loads, or that the agent uses itself, are refused whatever their case (`
 `BASH_ENV`, `ENV`, `SHELLOPTS`, `BASHOPTS`, `PS4`, and every name starting with `KJ_`, `ITKJ_`, `KAJIGGER_`, `COR_`,
 `CORECLR_`, `COMPLUS_`, `DOTNET_`, `LD_`, `DYLD_`, or `BASH_FUNC_`. A script that needs one of them (for example
 `DOTNET_CLI_TELEMETRY_OPTOUT`) sets it itself.
+
+**Custom fields in scripts.** `fields` of a `script` job holds the custom field values the script may read, by
+environment variable: `KJ_FIELD_<KEY>` for the device's fields and `KJ_CLIENT_FIELD_<KEY>` for its client's. They are
+apart from `variables`, where names starting with `KJ_` are refused. The server adds the values that are not secret to
+every script job of the device, whether the script reads them or not, and a secret field's value only when the script's
+`content` has the variable's name (whole, in any case). A value the agent cannot accept never fails the job: the agent
+leaves it out and runs the script. It leaves out a name that is not one of the two forms, a value that is not text,
+holds a null character, or is longer than 32 KiB, and everything past the first 200 (by name). When it left any out, the
+final `result` is `{ skipped_fields: [{ name, reason }] }`, which the server shows with the job. The server sends at most
+1 MiB of field values per job. Values can be secrets: they are never logged.
+`docs/protocol-samples/script-job.json` is a complete job; the tests of both sides read it.
+
+Agents without `script_fields` (0.1.43 and older) ignore `fields` and run the script without the values, so the server
+does not send them any. The job then says that the script ran without the custom fields it reads, and the server does not
+use the result of a script check that ran that way. A script that names a secret field is not sent to such an agent: the
+server fails the job, so the script never runs with an empty password.
+
+**Scans for Windows updates only.** When the server cannot read the Chocolatey license or a source's password, it does not
+send jobs that install, update, or remove packages, but Windows updates go on: `patch_scan` and `patch_install` carry
+`windows_only: true` and no `chocolatey` (`docs/protocol-samples/patch-scan-windows-only.json`; the tests of both sides
+read it). Agents up to 0.1.43 ignore it and run `choco outdated` with the sources the device has, as they do for every
+periodic inventory, and send an empty list when that fails. So until the settings can be read again, the server uses
+nothing that any agent lists, or leaves out, as a missing software update (section 2.3, `scans`).
 
 **Programs the agent finds on the device.** PowerShell and cmd are Windows' own. Python comes from `PATH`, or else from
 the list of the Python launcher (`py -0p`; the launcher itself never starts the script), and bash is Git for

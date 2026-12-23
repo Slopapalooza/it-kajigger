@@ -261,8 +261,8 @@ pub async fn uninstall_agent(ctx: &JobCtx, _permit: &SystemChange) -> JobResult 
     JobResult {
         outcome: Outcome::success(),
         followup: Followup {
-            refresh: Vec::new(),
             exit: Some(ExitAction::Uninstall),
+            ..Followup::default()
         },
     }
 }

@@ -1,0 +1,9 @@
+{
+  "type": "job",
+  "job_id": 502,
+  "kind": "patch_scan",
+  "name": "Scan for updates",
+  "payload": { "windows_only": true },
+  "run_as": "system",
+  "timeout_seconds": 3600
+}

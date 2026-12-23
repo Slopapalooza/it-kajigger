@@ -89,7 +89,10 @@ func TestOpenPayloadVariables(t *testing.T) {
 	m := secretsModule(t)
 	sealedPW, _ := m.sealValue("s3cret")
 	payload, _ := json.Marshal(map[string]any{"language": "powershell", "content": "x", "variables": map[string]string{"PASSWORD": sealedPW, "DAYS": "3"}})
-	out := m.openPayloadVariables(1, payload, map[string]bool{"PASSWORD": true})
+	out, err := m.openPayloadVariables(payload, map[string]bool{"PASSWORD": true})
+	if err != nil {
+		t.Fatal(err)
+	}
 	var p struct {
 		Variables map[string]string `json:"variables"`
 		Language  string            `json:"language"`
@@ -100,11 +103,28 @@ func TestOpenPayloadVariables(t *testing.T) {
 	if p.Variables["PASSWORD"] != "s3cret" || p.Variables["DAYS"] != "3" || p.Language != "powershell" {
 		t.Fatalf("opened payload = %+v", p)
 	}
-	// A value that cannot be opened is sent empty rather than as the sealed text.
-	bad, _ := json.Marshal(map[string]any{"variables": map[string]string{"PASSWORD": sealedPrefix + "AAAA"}})
-	_ = json.Unmarshal(m.openPayloadVariables(2, bad, map[string]bool{"PASSWORD": true}), &p)
-	if p.Variables["PASSWORD"] != "" {
-		t.Fatalf("unopenable value sent as %q", p.Variables["PASSWORD"])
+	// A value that does not open keeps the job from being sent, naming the variable: one sealed with another master
+	// key, a damaged one, and one in a form this server does not know.
+	other, err := vault.New([]byte("another key another key another!"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreign, _ := (&module{a: &app.App{Vault: other}}).sealValue("s3cret")
+	for _, sealed := range []string{foreign, sealedPrefix + "AAAA", sealedPrefix + "not base64", "kjsealed:v2:AAAA"} {
+		bad, _ := json.Marshal(map[string]any{"variables": map[string]string{"PASSWORD": sealed, "DAYS": "3"}})
+		out, err := m.openPayloadVariables(bad, map[string]bool{"PASSWORD": true})
+		var refused unsendable
+		if out != nil || !errors.As(err, &refused) || !strings.HasPrefix(string(refused), "the value of PASSWORD could not be read") {
+			t.Errorf("a value that does not open (%s): payload %s, error %v", sealed, out, err)
+		}
+	}
+	// The same when the variable was renamed or is no longer secret since the job was queued.
+	for _, secret := range []map[string]bool{{"LOCAL_PASSWORD": true}, {}, nil} {
+		out, err := m.openPayloadVariables(payload, secret)
+		var refused unsendable
+		if out != nil || !errors.As(err, &refused) || !strings.Contains(string(refused), "no longer has a secret variable") {
+			t.Errorf("declared secrets %v: payload %s, error %v", secret, out, err)
+		}
 	}
 }
 
@@ -154,18 +174,12 @@ func TestSealedValuesOnlyFromTheServer(t *testing.T) {
 	if env["NOTE"] != "none" || env["PASSWORD"] != foreign {
 		t.Errorf("job variables = %v", env)
 	}
-	// Dispatch opens only declared secrets; anything else sealed goes out empty.
+	// Dispatch opens only declared secrets; a job with anything else sealed is not sent.
 	payload, _ := json.Marshal(map[string]any{"variables": map[string]string{"NOTE": foreign, "PASSWORD": foreign}})
-	var p struct {
-		Variables map[string]string `json:"variables"`
-	}
-	_ = json.Unmarshal(m.openPayloadVariables(1, payload, map[string]bool{"PASSWORD": true}), &p)
-	if p.Variables["NOTE"] != "" || p.Variables["PASSWORD"] != "a stored credential's password" {
-		t.Errorf("opened for a saved script: %v", p.Variables)
-	}
-	_ = json.Unmarshal(m.openPayloadVariables(2, payload, nil), &p)
-	if p.Variables["NOTE"] != "" || p.Variables["PASSWORD"] != "" {
-		t.Errorf("opened for ad hoc code: %v", p.Variables)
+	for _, secret := range []map[string]bool{{"PASSWORD": true}, nil} {
+		if out, err := m.openPayloadVariables(payload, secret); err == nil || out != nil {
+			t.Errorf("a sealed value outside the declared secrets %v: payload %s, error %v", secret, out, err)
+		}
 	}
 }
 

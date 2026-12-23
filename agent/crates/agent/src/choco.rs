@@ -474,7 +474,8 @@ pub struct OutdatedScan {
 }
 
 impl OutdatedScan {
-    fn unknown(reason: impl Into<String>) -> Self {
+    /// Nothing is known about any package, for this reason.
+    pub fn unknown(reason: impl Into<String>) -> Self {
         OutdatedScan {
             packages: Vec::new(),
             not_found: Vec::new(),

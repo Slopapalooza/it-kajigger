@@ -300,10 +300,12 @@ fn build_inventory(scan: RawScan, os_problem: Option<String>, outdated: Outdated
     json!({ "scanned_at": now_rfc3339(), "scans": scans, "missing": missing, "recently_installed": recently_installed })
 }
 
-/// What the `scans` part of a `patches` document says could not be looked for in full, for a job's output.
-pub fn scan_problems(data: &Value) -> Vec<String> {
+/// What the `scans` part of a `patches` document says could not be looked for in full, for a job's output. Without
+/// `third_party` the scan left those updates out on purpose, which is no problem to report.
+pub fn scan_problems(data: &Value, third_party: bool) -> Vec<String> {
     [("os", "Windows updates"), ("software", "Third-party updates")]
         .into_iter()
+        .filter(|(key, _)| third_party || *key != "software")
         .filter(|(key, _)| data["scans"][key]["state"] == "incomplete")
         .map(|(key, what)| {
             format!(
@@ -329,9 +331,26 @@ fn search_error(e: &anyhow::Error) -> String {
     }
 }
 
+/// Why a scan for Windows updates only says nothing about the others.
+const LEFT_OUT: &str =
+    "The scan looked for Windows updates only, because the server could not send the Chocolatey settings";
+
+/// What `ask` finds, or without asking, when third-party updates are left out, that nothing is known about them. That is
+/// never [`Answer::NotInstalled`]: nobody looked whether Chocolatey is there, and the server removes updates after it.
+async fn outdated_packages(third_party: bool, ask: impl std::future::Future<Output = OutdatedScan>) -> OutdatedScan {
+    if !third_party {
+        return OutdatedScan::unknown(LEFT_OUT);
+    }
+    let outdated = ask.await;
+    if let Answer::Incomplete(reason) = &outdated.answer {
+        log::warn!(target: "updates", "third-party updates could not be checked in full: {reason}");
+    }
+    outdated
+}
+
 /// Scans Windows Update and Chocolatey and returns the `patches` inventory.
-/// `online: false` reads only what Windows Update already knows locally.
-pub async fn scan(online: bool) -> Result<Value> {
+/// `online: false` reads only what Windows Update already knows locally; without `third_party`, Chocolatey is not run.
+pub async fn scan(online: bool, third_party: bool) -> Result<Value> {
     let run = |online: bool| async move {
         let env = [("KJ_ONLINE", if online { "1" } else { "0" }.to_string())];
         crate::ps::run_json::<RawScan>(SCAN_SCRIPT, &env, Duration::from_secs(1800)).await
@@ -356,10 +375,7 @@ pub async fn scan(online: bool) -> Result<Value> {
         }
         Err(e) => return Err(e.context("Windows Update could not be queried")),
     };
-    let outdated = crate::choco::list_outdated().await;
-    if let Answer::Incomplete(reason) = &outdated.answer {
-        log::warn!(target: "updates", "third-party updates could not be checked in full: {reason}");
-    }
+    let outdated = outdated_packages(third_party, crate::choco::list_outdated()).await;
     Ok(build_inventory(scan, os_problem, outdated))
 }
 
@@ -464,6 +480,37 @@ mod tests {
         assert_eq!(kb_from_title("KB12"), None);
     }
 
+    /// A scan limited to Windows updates does not run Chocolatey, and its report does not pass for "no third-party
+    /// update is missing".
+    #[tokio::test]
+    async fn a_windows_only_scan_leaves_third_party_updates_out() {
+        let frame: Value = serde_json::from_str(include_str!(
+            "../../../../docs/protocol-samples/patch-scan-windows-only.json"
+        ))
+        .expect("frame");
+        let payload: kajigger_common::protocol::PatchScanPayload =
+            serde_json::from_value(frame["payload"].clone()).expect("payload");
+        let outdated = outdated_packages(!payload.windows_only, async { panic!("Chocolatey was asked") }).await;
+        let v = build_inventory(RawScan::default(), None, outdated);
+        // The Windows part of the search is complete all the same. The other never reads "absent": nobody looked.
+        assert_eq!(v["scans"]["os"]["state"], "complete");
+        assert_eq!(
+            v["scans"]["software"],
+            json!({ "state": "incomplete", "error": LEFT_OUT, "not_found": [] })
+        );
+        assert_eq!(v["missing"], json!([]));
+        // The job has said so before the scan, and says it once.
+        assert!(scan_problems(&v, false).is_empty());
+        assert_eq!(scan_problems(&v, true).len(), 1);
+
+        let found = OutdatedScan {
+            packages: Vec::new(),
+            not_found: vec!["ourapp".into()],
+            answer: Answer::Complete,
+        };
+        assert_eq!(outdated_packages(true, async { found.clone() }).await, found);
+    }
+
     #[test]
     fn inventory_shape() {
         let scan: RawScan = serde_json::from_value(json!({
@@ -509,7 +556,7 @@ mod tests {
             v["scans"]["software"],
             json!({ "state": "complete", "error": null, "not_found": ["ourapp"] })
         );
-        assert!(scan_problems(&v).is_empty());
+        assert!(scan_problems(&v, true).is_empty());
         let missing = v["missing"].as_array().expect("missing");
         assert_eq!(missing.len(), 3, "invalid ids and pinned packages are left out");
         assert_eq!(missing[0]["update_id"], "0f8fad5b-d9cb-469f-a165-70867728950e");
@@ -590,7 +637,7 @@ mod tests {
         assert_eq!(v["scans"]["os"]["error"].as_str().map(str::len), Some(MAX_REASON));
         assert_eq!(v["scans"]["software"]["state"], "incomplete");
         assert_eq!(v["missing"][0]["update_id"], "git");
-        let problems = scan_problems(&v);
+        let problems = scan_problems(&v, true);
         assert_eq!(problems.len(), 2);
         assert_eq!(
             problems[1],
@@ -608,7 +655,7 @@ mod tests {
         );
         assert_eq!(v["scans"]["software"]["state"], "absent");
         assert!(
-            scan_problems(&v).is_empty(),
+            scan_problems(&v, true).is_empty(),
             "a device without Chocolatey is nothing to report"
         );
     }

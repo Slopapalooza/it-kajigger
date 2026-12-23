@@ -2115,7 +2115,7 @@ export function register() {
   });
   get("/rmm/jobs/:id", (c) => {
     const j = find(jobs, c.params.id!, "job");
-    return { ...jobRow(j), output: j.output, result: j.result, payload: j.payload, device_online: devById(j.device_id)!.online };
+    return { ...jobRow(j), output: j.output, result: j.result, note: null, payload: j.payload, device_online: devById(j.device_id)!.online };
   });
   on("POST", "/rmm/jobs/:id/cancel", () => { throw unavailable("Canceling jobs"); });
 

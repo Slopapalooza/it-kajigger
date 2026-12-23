@@ -12,6 +12,7 @@ import { errorMessage } from "@/lib/api";
 import { fmtDate, plural } from "@/lib/format";
 import { useCan, useInvalidate, useScope } from "@/lib/scope";
 import { decidePatches, deviceAction } from "./actions";
+import { ChocoProblem } from "./ChocoProblem";
 import { putParam, useAll, usePatchParams } from "./lists";
 import { Ago, dash, DeviceLink, LabelBadge, SeverityBadge, TabBar } from "./parts";
 import {
@@ -438,6 +439,7 @@ export default function Patching() {
         onChange={setTab}
         tabs={[{ id: "os", label: updateKindLabel.os }, { id: "software", label: updateKindLabel.software }, { id: "auto-approve", label: ruleTabLabel.approve }, { id: "blocked", label: ruleTabLabel.reject }]}
       />
+      {(tab === "os" || tab === "software") && <ChocoProblem />}
       {tab === "os" && <Updates key="os" kind="os" />}
       {tab === "software" && <Updates key="software" kind="software" />}
       {tab === "auto-approve" && <PatchRules key="approve" action="approve" />}

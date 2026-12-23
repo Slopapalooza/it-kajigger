@@ -10,6 +10,7 @@ import { fmtBytes, fmtDate, plural } from "@/lib/format";
 import { useCan, useScope } from "@/lib/scope";
 import { describeSchedule } from "@/pages/automation/ScheduleEditor";
 import { decidePatches, errorMessage } from "../actions";
+import { ChocoProblem, useChocoProblem } from "../ChocoProblem";
 import { useAll, useLocalList, useParam } from "../lists";
 import { Ago, Banner, Chips, dash, LabelBadge, SeverityBadge } from "../parts";
 import { scanNotices, updatesKnown } from "../patchScans";
@@ -114,11 +115,13 @@ export default function PatchesTab() {
   ];
 
   const summary = device.patch_summary;
-  const notices = scanNotices(summary, rows.filter((p) => p.kind === "software" && p.status !== "installed").length);
-  const known = updatesKnown(summary) && !notices.length;
+  const chocoProblem = useChocoProblem();
+  const notices = scanNotices(summary, rows.filter((p) => p.kind === "software" && p.status !== "installed").length, chocoProblem);
+  const known = updatesKnown(summary) && !notices.length && !chocoProblem;
 
   return (
     <>
+      <ChocoProblem />
       {notices.map((n) => (
         <Banner key={n.kind} tone="yellow" icon={TriangleAlert}>
           {n.text}{n.reason && <> Reason: {n.reason}</>}{" "}

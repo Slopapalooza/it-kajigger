@@ -206,6 +206,15 @@ func (m *module) ingestPatches(ctx context.Context, deviceID int64, data json.Ra
 	if in.Scans != nil && in.Scans.Software != nil && len(in.Scans.Software.NotFound) > maxPatchReport {
 		return fmt.Errorf("patch report lists %d packages that were not found; the limit is %d", len(in.Scans.Software.NotFound), maxPatchReport)
 	}
+	// While the license or a source password cannot be read, devices do not get the sources they should ask, so what a
+	// report says about third-party updates is not used: the ones listed stay as they are, whatever the agent's version
+	// and however well its search went. That Chocolatey is not there is a fact about the device, and counts.
+	if m.chocoProblem(ctx) != "" {
+		in.Missing = slices.DeleteFunc(in.Missing, func(p missingPatch) bool { return p.Kind == "software" })
+		if in.Scans != nil && in.Scans.Software.complete() {
+			in.Scans.Software = &patchScan{State: "incomplete", Error: "The server could not read its Chocolatey settings, so the answer about third-party updates was not used"}
+		}
+	}
 	okSeverity := map[string]bool{"critical": true, "important": true, "moderate": true, "low": true}
 	return pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
 		// Rule changes wait for reports in progress, and a report started after a rule change reads the new rules:

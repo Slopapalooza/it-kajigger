@@ -350,8 +350,8 @@ func TestRMMReviewAuditDetail(t *testing.T) {
 	}
 }
 
-// TestRMMReviewSecretFieldsInScripts: ad hoc code gets secret custom field values only from a technician who may
-// reveal secrets, saved scripts keep getting them, and a printed secret is masked in the job output (review A2-33).
+// TestRMMReviewSecretFieldsInScripts: ad hoc code gets the secret custom field values it names only from a technician who
+// may reveal secrets, saved scripts get the ones they name, and a printed secret is masked in the job output (review A2-33).
 func TestRMMReviewSecretFieldsInScripts(t *testing.T) {
 	ctx, m, stamp := reviewDB(t)
 	a := m.a
@@ -365,8 +365,8 @@ func TestRMMReviewSecretFieldsInScripts(t *testing.T) {
 	enc, err := a.Vault.Seal("Tr0ub4dor&3")
 	mustDo(t, err)
 	mustExec(t, ctx, a.DB, `insert into custom_field_values(field_id, device_id, value_enc) values($1, $2, $3)`, fieldID, deviceID, enc)
-	mustDo(t, a.DB.QueryRow(ctx, `insert into scripts(name, language, os, content) values('Secret fields '||$1, 'powershell', 'windows', 'x') returning id`,
-		stamp).Scan(&scriptID))
+	mustDo(t, a.DB.QueryRow(ctx, `insert into scripts(name, language, os, content) values('Secret fields '||$1, 'powershell', 'windows', $2) returning id`,
+		stamp, "Set-BiosPassword $env:KJ_FIELD_"+strings.ToUpper(key)).Scan(&scriptID))
 	t.Cleanup(func() {
 		bg := context.Background()
 		_, _ = a.DB.Exec(bg, `delete from jobs where device_id = $1`, deviceID)
@@ -384,7 +384,7 @@ func TestRMMReviewSecretFieldsInScripts(t *testing.T) {
 		mustDo(t, err)
 		_, err = m.createJob(ctx, spec)
 		mustDo(t, err)
-		c := &agentConn{deviceID: deviceID, approved: true, send: make(chan []byte, 8), done: make(chan struct{})}
+		c := &agentConn{deviceID: deviceID, approved: true, caps: map[string]bool{scriptFieldsCap: true}, send: make(chan []byte, 8), done: make(chan struct{})}
 		m.hub.add(c)
 		defer m.hub.remove(c)
 		m.dispatch(ctx, deviceID)
@@ -392,11 +392,11 @@ func TestRMMReviewSecretFieldsInScripts(t *testing.T) {
 		case b := <-c.send:
 			var f struct {
 				Payload struct {
-					Variables map[string]string `json:"variables"`
+					Fields map[string]string `json:"fields"`
 				} `json:"payload"`
 			}
 			mustDo(t, json.Unmarshal(b, &f))
-			return f.Payload.Variables
+			return f.Payload.Fields
 		default:
 			t.Fatal("no job was sent")
 			return nil
@@ -404,12 +404,15 @@ func TestRMMReviewSecretFieldsInScripts(t *testing.T) {
 	}
 	runner := &auth.User{ID: 1, Name: "Runner", Perms: map[string]bool{"devices.run": true}, AllClients: true}
 	revealer := &auth.User{ID: 1, Name: "Revealer", Perms: map[string]bool{"devices.run": true, "credentials.reveal": true}, AllClients: true}
-	adhoc := &runRequest{Language: "powershell", Content: "Get-ChildItem Env:KJ_FIELD_*"}
+	adhoc := &runRequest{Language: "powershell", Content: "Write-Output $env:" + envName}
 	if v := runAs(runner, adhoc); v[envName] != "" {
 		t.Errorf("ad hoc code without Reveal secrets got the secret: %v", v)
 	}
 	if v := runAs(revealer, adhoc); v[envName] != "Tr0ub4dor&3" {
 		t.Errorf("ad hoc code with Reveal secrets: %v", v)
+	}
+	if v := runAs(revealer, &runRequest{Language: "powershell", Content: "Get-ChildItem Env:KJ_FIELD_*"}); v[envName] != "" {
+		t.Errorf("ad hoc code that does not name the secret got it: %v", v)
 	}
 	if v := runAs(runner, &runRequest{ScriptID: scriptID}); v[envName] != "Tr0ub4dor&3" {
 		t.Errorf("a saved script: %v", v)
