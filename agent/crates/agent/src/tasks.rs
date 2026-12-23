@@ -35,13 +35,15 @@ async fn sleep(core: &Core, duration: Duration) -> bool {
 
 // ------------------------------------------------------- Defender policy
 
-/// Whether the Defender preferences should be applied now: after a policy
-/// change, and once a day to correct drift.
+/// Whether the Defender preferences should be applied now: after a policy change, and once a day to correct drift. When
+/// Defender did not take them (`failures` times in a row), 10 minutes later, then after 20, 40, and so on up to a day:
+/// where Defender is off for good, that ends as the daily correction.
 pub fn antivirus_apply_due(
     manage: bool,
     policy_version: u64,
     applied_version: Option<u64>,
     applied_at: Option<&str>,
+    failures: u32,
     now: time::OffsetDateTime,
 ) -> bool {
     if !manage {
@@ -51,7 +53,14 @@ pub fn antivirus_apply_due(
         return true;
     }
     match applied_at.and_then(parse_rfc3339) {
-        Some(at) => kajigger_common::timefmt::period_passed(at, now, time::Duration::hours(24)),
+        Some(at) => {
+            let day = time::Duration::hours(24);
+            let wait = match failures {
+                0 => day,
+                n => time::Duration::minutes(10_i64 << (n - 1).min(8)).min(day),
+            };
+            kajigger_common::timefmt::period_passed(at, now, wait)
+        }
         None => true,
     }
 }
@@ -60,15 +69,16 @@ pub async fn antivirus_policy(core: Arc<Core>) {
     loop {
         if core.is_approved() && !core.safe.is_enabled() {
             let policy = core.policy();
-            let (version, at) = {
+            let (version, at, failures) = {
                 let state = core.state.lock().unwrap_or_else(|e| e.into_inner());
-                (state.av_applied_version, state.av_applied_at.clone())
+                (state.av_applied_version, state.av_applied_at.clone(), state.av_apply_failures)
             };
             if antivirus_apply_due(
                 policy.config.antivirus.manage,
                 policy.version,
                 version,
                 at.as_deref(),
+                failures,
                 time::OffsetDateTime::now_utc(),
             ) {
                 core.apply_antivirus_policy().await;
@@ -521,7 +531,7 @@ pub async fn tray_launcher(_core: Arc<Core>) {}
 mod tests {
     use super::*;
 
-    use crate::defender::silence::fake::{on, silent, FakeSource};
+    use crate::defender::silence::fake::{off, on, silent, FakeSource};
     use kajigger_common::protocol::AgentMessage;
 
     fn connect(core: &Core) {
@@ -580,6 +590,28 @@ mod tests {
             minutes(&source, 24 * 60).await;
             assert!(sent(&core).await.is_empty(), "one repeat, not a loop");
             assert_eq!(source.asked().len(), 2);
+            stop(&core);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_defender_that_says_it_is_not_running_is_asked_again_5_minutes_later() {
+        for (second, running) in [(on(), true), (off(), false)] {
+            let source = FakeSource::new(&[on(), off(), second]);
+            let core = agent(&source, |_| {});
+            core.send_inventory(&[Section::Antivirus]).await;
+            only_antivirus(&sent(&core).await);
+            core.send_inventory(&[Section::Antivirus]).await;
+            minutes(&source, 4).await;
+            assert!(sent(&core).await.is_empty() && source.asked().len() == 2, "held back");
+            minutes(&source, 2).await;
+            let report = only_antivirus(&sent(&core).await);
+            assert_eq!(report["status"]["running_mode"] != "Not running", running, "{report}");
+            // One repeat, and from then on every inventory says so at once.
+            minutes(&source, 24 * 60).await;
+            assert!(sent(&core).await.is_empty() && source.asked().len() == 3);
+            core.send_inventory(&[Section::Antivirus]).await;
+            only_antivirus(&sent(&core).await);
             stop(&core);
         }
     }
@@ -783,23 +815,30 @@ mod tests {
         let now = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("time");
         let stamp = |hours_ago: i64| kajigger_common::timefmt::format_rfc3339(now - time::Duration::hours(hours_ago));
         assert!(
-            !antivirus_apply_due(false, 5, None, None, now),
+            !antivirus_apply_due(false, 5, None, None, 0, now),
             "never when manage is off"
         );
-        assert!(antivirus_apply_due(true, 5, None, None, now), "first time");
+        assert!(antivirus_apply_due(true, 5, None, None, 0, now), "first time");
         assert!(
-            antivirus_apply_due(true, 5, Some(4), Some(&stamp(1)), now),
+            antivirus_apply_due(true, 5, Some(4), Some(&stamp(1)), 0, now),
             "policy changed"
         );
         assert!(
-            !antivirus_apply_due(true, 5, Some(5), Some(&stamp(1)), now),
+            !antivirus_apply_due(true, 5, Some(5), Some(&stamp(1)), 0, now),
             "applied recently"
         );
         assert!(
-            antivirus_apply_due(true, 5, Some(5), Some(&stamp(25)), now),
+            antivirus_apply_due(true, 5, Some(5), Some(&stamp(25)), 0, now),
             "daily drift correction"
         );
-        assert!(antivirus_apply_due(true, 5, Some(5), Some("garbage"), now));
+        assert!(antivirus_apply_due(true, 5, Some(5), Some("garbage"), 0, now));
+
+        // Defender did not take them: soon again, then less and less often.
+        let minutes = |m: i64| (now - time::Duration::minutes(m)).format(&time::format_description::well_known::Rfc3339).expect("a time");
+        for (failures, wait) in [(1, 10), (2, 20), (3, 40), (7, 640), (8, 1280), (9, 1440), (4_000_000_000, 1440)] {
+            assert!(!antivirus_apply_due(true, 5, Some(5), Some(&minutes(wait - 1)), failures, now), "{failures}");
+            assert!(antivirus_apply_due(true, 5, Some(5), Some(&minutes(wait)), failures, now), "{failures}");
+        }
     }
 
     #[test]

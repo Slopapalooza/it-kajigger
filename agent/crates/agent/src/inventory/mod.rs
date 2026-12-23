@@ -47,7 +47,7 @@ pub async fn collect(section: Section, options: Options) -> Result<Value> {
         Section::Patches => crate::updates::scan(options.online_patch_scan, options.third_party).await,
         // The running agent does not come this way: it may hold the report back (see `Core::antivirus_report`).
         Section::Antivirus => Ok(match crate::defender::ask_antivirus().await? {
-            Answer::Report(report) | Answer::Silent { report, .. } => report,
+            Answer::Report(report) | Answer::Off(report) | Answer::Silent { report, .. } => report,
         }),
         Section::Threats => crate::defender::collect_threats().await,
         Section::Encryption => encryption::collect(options.escrow_recovery_keys).await,

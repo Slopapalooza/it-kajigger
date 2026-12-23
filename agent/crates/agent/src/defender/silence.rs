@@ -1,9 +1,12 @@
-//! What happens to an antivirus report while Microsoft Defender gives no answer.
+//! What happens to an antivirus report while Microsoft Defender gives no answer, or says that it is not running.
 //!
 //! Defender does not answer for some minutes while it starts or updates itself. Such a report is held back: the server
 //! keeps the one it has. The agent asks once more after 20 minutes, whatever the inventory interval is, and what it gets
 //! then goes out as it is. After a start of the computer the 20 minutes begin again, because Defender starts again too.
 //! After a sleep they go on: a laptop that is opened for a quarter of an hour at a time must reach their end as well.
+//!
+//! While Defender replaces its own platform it can also answer that it is not running. That may as well be true, so the
+//! agent asks again after 5 minutes only, and sends what it gets then.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -21,10 +24,15 @@ const ASLEEP: i64 = 5 * 60;
 /// After a sleep the second question comes this many seconds later at the earliest: Defender may be updating itself.
 const AFTER_WAKING: i64 = 5 * 60;
 
+/// Seconds between a report that Defender is not running and the second question.
+const LOOK_AGAIN_AFTER: i64 = 5 * 60;
+
 /// An answer to the question about the antivirus.
 #[derive(Debug, Clone)]
 pub enum Answer {
     Report(Value),
+    /// Defender says that it is not running, and no other product is on. The report says so.
+    Off(Value),
     /// Defender is there and gave no answer, and no other product is on.
     Silent {
         /// The report that says so.
@@ -61,12 +69,15 @@ fn again_from(start: i64) -> i64 {
     start.saturating_add(ASK_AGAIN_AFTER + fastrand::i64(0..=SPREAD))
 }
 
-/// Decides whether a silent answer goes out. When to ask again (`again`, Unix seconds) belongs to the agent's stored
-/// state, so a restart of the agent does not put it off.
+/// Decides whether a silent answer, or one that says Defender is not running, goes out. When to ask again after silence
+/// (`again`, Unix seconds) belongs to the agent's stored state, so a restart of the agent does not put it off.
 #[derive(Debug)]
 pub struct Silence {
-    /// The server knows about this silence: while it lasts, every inventory says so.
+    /// The server knows that Defender does not answer or run: while that lasts, every inventory says so.
     told: bool,
+    /// When to ask again after Defender said that it is not running. Not stored: after a restart of the agent the 5 minutes
+    /// begin again.
+    look: Option<i64>,
     /// The last look at the clock.
     seen: i64,
 }
@@ -78,7 +89,7 @@ impl Silence {
         if let Some(at) = again {
             *at = (*at).max(again_from(now.saturating_sub(uptime)));
         }
-        let mut silence = Silence { told: false, seen: now };
+        let mut silence = Silence { told: false, look: None, seen: now };
         silence.tick(now, again);
         silence
     }
@@ -86,8 +97,13 @@ impl Silence {
     /// Looks at the clock: the time asleep does not count as waiting, and a clock that was set back does not make the wait
     /// longer.
     pub fn tick(&mut self, now: i64, again: &mut Option<i64>) {
+        let gap = now.saturating_sub(self.seen);
+        if let Some(at) = &mut self.look {
+            if gap > ASLEEP || at.saturating_sub(now) > LOOK_AGAIN_AFTER {
+                *at = now.saturating_add(LOOK_AGAIN_AFTER);
+            }
+        }
         if let Some(at) = again {
-            let gap = now.saturating_sub(self.seen);
             if gap > ASLEEP {
                 *at = at.saturating_add(gap).max(now.saturating_add(AFTER_WAKING));
             }
@@ -101,18 +117,35 @@ impl Silence {
     /// Whether it is time to ask again.
     pub fn due(&mut self, now: i64, again: &mut Option<i64>) -> bool {
         self.tick(now, again);
-        again.is_some_and(|at| now >= at)
+        [*again, self.look].into_iter().flatten().any(|at| now >= at)
     }
 
-    /// There was an answer.
+    /// There was an answer: Defender runs, or another product is on.
     pub fn answered(&mut self, again: &mut Option<i64>) {
         self.told = false;
+        self.look = None;
         *again = None;
+    }
+
+    /// Defender said that it is not running. `None`: the report goes out. Otherwise it is held back, and the agent asks
+    /// again at that time.
+    pub fn off(&mut self, now: i64, again: &mut Option<i64>) -> Option<i64> {
+        if self.due(now, again) {
+            self.told = true;
+        }
+        if self.told {
+            self.look = None;
+            *again = None;
+            return None;
+        }
+        Some(*self.look.get_or_insert(now.saturating_add(LOOK_AGAIN_AFTER)))
     }
 
     /// There was no answer. `None`: the report goes out. Otherwise it is held back, and the agent asks again at that time.
     pub fn silent(&mut self, now: i64, again: &mut Option<i64>) -> Option<i64> {
-        if self.due(now, again) {
+        self.tick(now, again);
+        self.look = None;
+        if again.is_some_and(|at| now >= at) {
             self.told = true;
         }
         if self.told {
@@ -124,9 +157,9 @@ impl Silence {
 
     /// The question itself failed. When it was the second one, the next inventory asks: one repeat, not a loop.
     pub fn failed(&mut self, now: i64, again: &mut Option<i64>) {
-        if self.due(now, again) {
-            *again = None;
-        }
+        self.tick(now, again);
+        *again = again.filter(|at| now < *at);
+        self.look = self.look.filter(|at| now < *at);
     }
 }
 
@@ -218,6 +251,9 @@ pub mod fake {
 
     pub fn on() -> Option<Answer> {
         Some(Answer::Report(json!({ "status": { "realtime_enabled": true } })))
+    }
+    pub fn off() -> Option<Answer> {
+        Some(Answer::Off(json!({ "status": { "running_mode": "Not running", "realtime_enabled": false } })))
     }
     pub fn silent() -> Option<Answer> {
         Some(Answer::Silent {
@@ -330,6 +366,58 @@ mod tests {
             awake(&mut silence, &mut again, morning, at);
             assert_eq!(silence.silent(at, &mut again), None);
         }
+    }
+
+    #[test]
+    fn a_defender_that_is_not_running_is_reported_after_a_second_look() {
+        let mut again = None;
+        let mut silence = Silence::started(START, 86_400, &mut again);
+        let at = silence.off(START, &mut again).expect("held back");
+        assert_eq!((at, again), (START + 5 * MINUTE, None));
+        awake(&mut silence, &mut again, START, at - 1);
+        assert_eq!(silence.off(at - 1, &mut again), Some(at), "an inventory in between changes nothing");
+        assert!(!silence.due(at - 1, &mut again) && silence.due(at, &mut again));
+        assert_eq!(silence.off(at, &mut again), None, "the server is told");
+        assert!(!silence.due(at + 60 * MINUTE, &mut again));
+        assert_eq!(silence.off(at + 60 * MINUTE, &mut again), None, "the next inventory says so too");
+        silence.answered(&mut again);
+        assert!(silence.off(at + 61 * MINUTE, &mut again).is_some(), "it ran in between");
+    }
+
+    #[test]
+    fn not_running_and_not_answering_take_turns_without_an_endless_wait() {
+        // While Defender replaces itself both come up. No answer waits its 20 minutes, not the 5.
+        let mut again = None;
+        let mut silence = Silence::started(START, 86_400, &mut again);
+        let look = silence.off(START, &mut again).expect("held back");
+        awake(&mut silence, &mut again, START, look);
+        let at = silence.silent(look, &mut again).expect("held back");
+        assert!(at >= look + 20 * MINUTE);
+        assert!(!silence.due(look + MINUTE, &mut again));
+        // At the end of the longer wait it goes out, whichever of the two it is.
+        awake(&mut silence, &mut again, look + MINUTE, at);
+        assert_eq!(silence.off(at, &mut again), None);
+        assert_eq!(again, None);
+    }
+
+    #[test]
+    fn a_second_look_that_fails_or_comes_after_a_sleep() {
+        let mut again = None;
+        let mut silence = Silence::started(START, 86_400, &mut again);
+        let at = silence.off(START, &mut again).expect("held back");
+        silence.failed(START + MINUTE, &mut again);
+        awake(&mut silence, &mut again, START + MINUTE, at);
+        assert!(silence.due(at, &mut again), "it was not the second question");
+        silence.failed(at, &mut again);
+        assert!(!silence.due(at + MINUTE, &mut again), "one repeat, not a loop");
+
+        // Asleep during the wait: Defender may be updating itself after waking. A clock set back changes nothing.
+        silence.off(at + MINUTE, &mut again).expect("held back");
+        let morning = at + 600 * MINUTE;
+        assert!(!silence.due(morning, &mut again));
+        assert!(!silence.due(morning - 300 * MINUTE, &mut again));
+        awake(&mut silence, &mut again, morning - 300 * MINUTE, morning - 295 * MINUTE);
+        assert!(silence.due(morning - 295 * MINUTE, &mut again));
     }
 
     #[test]

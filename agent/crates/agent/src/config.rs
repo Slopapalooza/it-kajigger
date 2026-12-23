@@ -407,10 +407,12 @@ pub struct AgentState {
     pub threat_states: BTreeSet<String>,
     /// Agent-evaluated conditions that are currently triggered.
     pub triggered_conditions: BTreeMap<String, bool>,
-    /// When Defender preferences were last applied (RFC 3339).
+    /// When Defender preferences were last applied, or tried (RFC 3339).
     pub av_applied_at: Option<String>,
-    /// Policy version the Defender preferences were last applied for.
+    /// Policy version the Defender preferences were last applied, or tried, for.
     pub av_applied_version: Option<u64>,
+    /// How many times in a row Defender did not take the preferences of that version; 0 once it did.
+    pub av_apply_failures: u32,
     /// When to ask for the antivirus again, after a report that was held back because Defender did not answer (Unix
     /// seconds; see defender/silence.rs).
     pub av_ask_again_at: Option<i64>,

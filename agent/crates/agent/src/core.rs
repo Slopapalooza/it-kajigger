@@ -725,6 +725,14 @@ impl Core {
                 self.with_silence(|silence, _, again| silence.answered(again));
                 Ok(report)
             }
+            Ok(Answer::Off(report)) => match self.with_silence(|silence, now, again| silence.off(now, again)) {
+                None => Ok(report),
+                Some(at) => anyhow::bail!(
+                    "Microsoft Defender says that it is not running; it may be starting or updating itself, so the last report \
+                     stays, and the agent asks again at {}",
+                    kajigger_common::timefmt::unix_to_rfc3339(at).unwrap_or_default()
+                ),
+            },
             Ok(Answer::Silent { report, reason }) => {
                 match self.with_silence(|silence, now, again| silence.silent(now, again)) {
                     None => Ok(report),
@@ -876,16 +884,23 @@ impl Core {
             Ok(p) => p,
             Err(_) => return,
         };
-        match crate::defender::apply_policy(&permit, &policy.config.antivirus, &self.paths.tmp_dir()).await {
+        let failed = match crate::defender::apply_policy(&permit, &policy.config.antivirus, &self.paths.tmp_dir()).await {
             Ok(report) => {
                 log::info!(target: "defender", "applied {} Defender settings", report.applied.len());
                 for error in &report.errors {
                     log::warn!(target: "defender", "setting not applied: {error}");
                 }
+                report.failed()
             }
-            Err(e) => log::error!(target: "defender", "could not apply Defender preferences: {e:#}"),
-        }
+            Err(e) => {
+                log::error!(target: "defender", "could not apply Defender preferences: {e:#}");
+                true
+            }
+        };
         self.with_state(|s| {
+            // Tried again soon (tasks.rs, `antivirus_apply_due`); a new version of the policy starts over.
+            let before = if s.av_applied_version == Some(policy.version) { s.av_apply_failures } else { 0 };
+            s.av_apply_failures = if failed { before.saturating_add(1) } else { 0 };
             s.av_applied_at = Some(now_rfc3339());
             s.av_applied_version = Some(policy.version);
         });

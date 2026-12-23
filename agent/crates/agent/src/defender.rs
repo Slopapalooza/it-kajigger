@@ -163,6 +163,15 @@ impl RawAntivirus {
         self.has_defender && self.status.is_none() && self.status_error.is_some()
     }
 
+    /// Defender answered that it is not running. True for good when someone turned it off, and for a moment while it starts
+    /// or replaces its own platform.
+    fn defender_off(&self) -> bool {
+        self.status.as_ref().is_some_and(|s| {
+            let mode = s["running_mode"].as_str().unwrap_or_default().trim().to_ascii_lowercase();
+            mode.starts_with("not running") || s["am_service_enabled"] == false
+        })
+    }
+
     /// Whether an antivirus other than Defender is on.
     fn third_party_active(&self) -> bool {
         self.other
@@ -547,8 +556,8 @@ fn is_defender_name(name: &str) -> bool {
     n.contains("windows defender") || n.contains("microsoft defender")
 }
 
-/// The `antivirus` inventory section, and whether it only says that Defender did not answer: the running agent does not
-/// send that at once (see [`silence`]).
+/// The `antivirus` inventory section, and whether it only says that Defender did not answer or is not running: the running
+/// agent does not send that at once (see [`silence`]).
 pub async fn ask_antivirus() -> Result<Answer> {
     const ATTEMPTS: u32 = 4;
     let mut attempt = 1;
@@ -556,7 +565,10 @@ pub async fn ask_antivirus() -> Result<Answer> {
         let probes = [("KJ_AV_PROBES", enable::probes_env())];
         let raw: RawAntivirus = crate::ps::run_json(ANTIVIRUS_SCRIPT, &probes, Duration::from_secs(120)).await?;
         if !raw.defender_unresponsive() {
-            return Ok(Answer::Report(antivirus_inventory(raw)));
+            // With another product in charge, Defender is expected to be off.
+            let off = raw.defender_off() && !raw.third_party_active();
+            let report = antivirus_inventory(raw);
+            return Ok(if off { Answer::Off(report) } else { Answer::Report(report) });
         }
         let reason = raw.status_error.clone().unwrap_or_default();
         if attempt >= ATTEMPTS {
@@ -1214,6 +1226,18 @@ if ($x -and $xchanged) {
 pub struct ApplyReport {
     pub applied: Vec<String>,
     pub errors: Vec<String>,
+}
+
+/// Defender's error while its service does not answer: it is starting, updating itself, or off.
+const SERVICE_UNAVAILABLE: &str = "0x800106ba";
+
+impl ApplyReport {
+    /// Defender took nothing, or stopped answering on the way: worth another try soon. Single settings that it refuses
+    /// (tamper protection, a value this Windows does not know) are not.
+    pub fn failed(&self) -> bool {
+        !self.errors.is_empty()
+            && (self.applied.is_empty() || self.errors.iter().any(|e| e.to_ascii_lowercase().contains(SERVICE_UNAVAILABLE)))
+    }
 }
 
 /// A file that is deleted when this value goes: also when a write fails half way, and when the future that owns it
@@ -1890,6 +1914,22 @@ function Get-MpComputerStatus {
 }
 "#;
 
+    #[test]
+    fn preferences_that_defender_did_not_take_count_as_failed() {
+        let report = |applied: &[&str], errors: &[&str]| ApplyReport {
+            applied: applied.iter().map(|s| s.to_string()).collect(),
+            errors: errors.iter().map(|s| s.to_string()).collect(),
+        };
+        let busy = "MAPSReporting: Operation failed with the following error: 0x800106BA. Operation: Set-MpPreference.";
+        let refused = "HighThreatDefaultAction: Defender kept its own value (0); tamper protection or another policy is in control";
+        assert!(report(&[], &[busy, busy]).failed());
+        assert!(report(&["PUAProtection"], &[busy]).failed(), "it stopped answering on the way");
+        assert!(report(&[], &[refused]).failed(), "nothing at all was taken");
+        assert!(!report(&["PUAProtection"], &[refused]).failed());
+        assert!(!report(&["PUAProtection"], &[]).failed());
+        assert!(!report(&[], &[]).failed());
+    }
+
     #[cfg(windows)]
     #[tokio::test]
     async fn a_defender_that_is_not_running_is_reported() {
@@ -1899,6 +1939,7 @@ function Get-MpComputerStatus {
             ))
             .await;
             assert!(!raw.defender_unresponsive(), "{age}: {:?}", raw.status_error);
+            assert!(raw.defender_off());
             let report = antivirus_inventory(raw);
             assert_eq!(report["product"], "Microsoft Defender");
             assert_eq!(report["status"]["antivirus_enabled"], json!(false));
@@ -1909,6 +1950,7 @@ function Get-MpComputerStatus {
             "$on = $true; $mode = 'Normal'; $age = [uint32]3{STATUS_STAND_IN}"
         ))
         .await;
+        assert!(!raw.defender_off());
         let report = antivirus_inventory(raw);
         assert_eq!(report["status"]["signature_age_days"], json!(3));
         assert_eq!(report["status"]["realtime_enabled"], json!(true));
