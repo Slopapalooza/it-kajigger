@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"slices"
 	"strconv"
@@ -185,7 +186,8 @@ func decideCoverage(ctx context.Context, db pgx.Tx, clientID int64, change *cove
 	if err := releaseLabor(ctx, db, clientID, covering); err != nil {
 		return err
 	}
-	if err := checkPast(ctx, db, clientID, covering, change); err != nil {
+	past, err := checkPast(ctx, db, clientID, covering, change)
+	if err != nil {
 		return err
 	}
 	// Take the cover off what is decided again: the unbilled time of each agreement in its own two periods. Agreements can have
@@ -230,6 +232,9 @@ func decideCoverage(ctx context.Context, db pgx.Tx, clientID int64, change *cove
 				return err
 			}
 		}
+	}
+	if err := past.tell(ctx, db, clientID); err != nil {
+		return err
 	}
 	// What lost its cover can be older than the two periods of another agreement that includes it.
 	lost, first, err := uncovered(ctx, db, cleared)
@@ -419,75 +424,202 @@ func billableMinutes(ctx context.Context, db pgx.Tx, entries []int64) (n int, er
 
 func hoursText(minutes int) string { return fmt.Sprintf("%d h %d min", minutes/60, minutes%60) }
 
+// pastLabor is what checkPast did with labor in past periods.
+type pastLabor struct {
+	again []int64 // it was not covered, and is again
+	moved []int64 // it goes from a later agreement back to the one that includes it first
+	wait  []int64 // it is not certain which agreement includes it, so it waits for billing by hand
+}
+
 // checkPast looks once, after migration 0322, for labor in the past periods of an agreement that the agreement includes, but
-// that is neither covered nor billed. An earlier version took the cover off such labor when the client had another agreement
-// with longer periods. It is covered again when the agreement is certain to have included it (pastIsSure). Other labor waits
-// for billing by hand. One activity per client tells both.
-func checkPast(ctx context.Context, db pgx.Tx, clientID int64, covering []*agreement, change *coverChange) error {
+// does not cover. An earlier version took the cover off such labor when the client had another agreement with longer periods.
+// Then nothing covered it, or a later agreement did, whose included hours it used up. The agreement gets it back when it is
+// certain to have included it (pastIsSure). Other labor waits for billing by hand, unless a later agreement covers it and that
+// takes no hours from other labor.
+func checkPast(ctx context.Context, db pgx.Tx, clientID int64, covering []*agreement, change *coverChange) (found pastLabor, err error) {
 	rows, err := db.Query(ctx, `update agreements set check_past = false where client_id = $1 and check_past returning id`, clientID)
 	if err != nil {
-		return err
+		return found, err
 	}
 	marked, err := pgx.CollectRows(rows, pgx.RowTo[int64])
 	if err != nil || len(marked) == 0 {
-		return err
+		return found, err
 	}
 	var candidates []int64
 	if err := db.QueryRow(ctx, `select coalesce(array_agg(e.id), '{}') from time_entries e left join tickets t on t.id = e.ticket_id left join work_types wt on wt.id = e.work_type_id
 		where coalesce(t.client_id, e.client_id) = $1 and not e.bill_by_hand and `+unbilledEntries, clientID).Scan(&candidates); err != nil {
-		return err
+		return found, err
 	}
-	_, first, err := uncovered(ctx, db, candidates)
-	if err != nil || len(candidates) == 0 {
-		return err
-	}
-	var again, wait []int64
-	for _, a := range covering {
+	for i, a := range covering {
 		if !slices.Contains(marked, a.ID) {
 			continue
 		}
-		from := first
+		held, err := heldByLater(ctx, db, a, covering[i+1:])
+		if err != nil {
+			return found, err
+		}
+		offered := slices.AppendSeq(slices.Clone(candidates), maps.Keys(held))
+		free, from, err := uncovered(ctx, db, offered)
+		if err != nil {
+			return found, err
+		}
+		if len(free) == 0 {
+			continue
+		}
 		if from.Before(a.StartsOn) {
 			from = a.StartsOn
 		}
+		changing := change != nil && change.agreement.ID == a.ID // then nothing is certain
 		until, _, _ := a.window()
 		for start, end := a.periodOf(from); start.Before(until) && end.After(start); start, end = end, a.next(end) {
-			list, err := coverPeriod(ctx, db, a, clientID, start, end, candidates, false)
-			if err != nil {
-				return err
-			}
-			var sure []int64
-			if len(list) > 0 && (change == nil || change.agreement.ID != a.ID) { // not when it is being changed now
-				if sure, err = pastIsSure(ctx, db, a, clientID, start, end, list); err != nil {
-					return err
+			before := len(found.wait)
+			for {
+				list, err := coverPeriod(ctx, db, a, clientID, start, end, offered, false)
+				if err != nil {
+					return found, err
 				}
+				var sure, back []int64
+				if len(list) > 0 && !changing {
+					if sure, err = pastIsSure(ctx, db, a, clientID, start, end, list); err != nil {
+						return found, err
+					}
+				}
+				for _, id := range list {
+					h, covered := held[id]
+					switch certain := slices.Contains(sure, id); {
+					case certain && covered:
+						found.moved = append(found.moved, id)
+						delete(held, id)
+					case certain:
+						found.again = append(found.again, id)
+					case covered:
+						back = append(back, id)
+						takes, err := h.takesHours(ctx, db, candidates)
+						if err != nil {
+							return found, err
+						}
+						if takes {
+							found.wait = append(found.wait, id)
+							delete(held, id)
+						}
+					default:
+						found.wait = append(found.wait, id)
+					}
+				}
+				if len(back) == 0 {
+					break
+				}
+				// This labor does not stay here, so there can be hours for other labor of the period.
+				if _, err := db.Exec(ctx, `update time_entries set agreement_id = null where id = any($1)`, back); err != nil {
+					return found, err
+				}
+				offered = slices.DeleteFunc(offered, func(id int64) bool { return slices.Contains(back, id) })
+			}
+			waits := found.wait[before:]
+			if len(waits) == 0 || a.IncludedMinutes == nil {
+				continue
+			}
+			// Labor that waits uses no included hours. They go to labor that is certain and would be billed otherwise.
+			if _, err := db.Exec(ctx, `update time_entries set agreement_id = null where id = any($1)`, waits); err != nil {
+				return found, err
+			}
+			waiting := func(id int64) bool { return slices.Contains(waits, id) }
+			offered, candidates = slices.DeleteFunc(offered, waiting), slices.DeleteFunc(candidates, waiting)
+			if changing {
+				continue
+			}
+			sure, err := pastIsSure(ctx, db, a, clientID, start, end, offered)
+			if err != nil {
+				return found, err
+			}
+			list, err := coverPeriod(ctx, db, a, clientID, start, end, sure, false)
+			if err != nil {
+				return found, err
 			}
 			for _, id := range list {
-				if slices.Contains(sure, id) {
-					again = append(again, id)
+				if _, covered := held[id]; covered {
+					found.moved = append(found.moved, id)
+					delete(held, id)
 				} else {
-					wait = append(wait, id)
+					found.again = append(found.again, id)
 				}
 			}
 		}
+		// The rest stays where it was.
+		for id, h := range held {
+			if _, err := db.Exec(ctx, `update time_entries set agreement_id = $2 where id = $1 and agreement_id is null and invoice_id is null`, id, h.by.ID); err != nil {
+				return found, err
+			}
+		}
 	}
-	if _, err := db.Exec(ctx, `update time_entries set agreement_id = null, bill_by_hand = true where id = any($1)`, wait); err != nil {
+	_, err = db.Exec(ctx, `update time_entries set agreement_id = null, bill_by_hand = true where id = any($1)`, found.wait)
+	return found, err
+}
+
+// heldLabor is labor that an agreement covers.
+type heldLabor struct {
+	by  *agreement
+	day time.Time
+}
+
+// heldByLater takes the unbilled labor that agreement a includes in its past periods off the agreements after it, and returns
+// it by its ID.
+func heldByLater(ctx context.Context, db pgx.Tx, a *agreement, later []*agreement) (map[int64]heldLabor, error) {
+	held := map[int64]heldLabor{}
+	until, _, _ := a.window()
+	for _, b := range later {
+		rows, err := db.Query(ctx, `update time_entries e set agreement_id = null from time_entries x left join tickets t on t.id = x.ticket_id
+			where x.id = e.id and e.agreement_id = $1 and e.invoice_id is null and e.billable and not e.bill_by_hand and (t.id is null or t.billable)
+				and coalesce(t.client_id, x.client_id) = $2 and e.started_at >= $3 and e.started_at < $4 and (cardinality($5::bigint[]) = 0 or e.work_type_id = any($5))
+			returning e.id, e.started_at`, b.ID, a.ClientID, kdb.Midnight(a.StartsOn), kdb.Midnight(until), a.CoveredTypes)
+		if err != nil {
+			return nil, err
+		}
+		var id int64
+		var at time.Time
+		if _, err := pgx.ForEachRow(rows, []any{&id, &at}, func() error { held[id] = heldLabor{by: b, day: kdb.DateOf(at)}; return nil }); err != nil {
+			return nil, err
+		}
+	}
+	return held, nil
+}
+
+// takesHours reports whether the labor takes included hours from other labor: in the periods that are still decided, where
+// labor can follow, or in an older one with open (uncovered) labor that the agreement includes.
+func (h heldLabor) takesHours(ctx context.Context, db pgx.Tx, open []int64) (yes bool, err error) {
+	if h.by.IncludedMinutes == nil {
+		return false, nil
+	}
+	start, end := h.by.periodOf(h.day)
+	if from, _, _ := h.by.window(); !start.Before(from) {
+		return true, nil
+	}
+	err = db.QueryRow(ctx, `select exists (select 1 from time_entries where id = any($1) and agreement_id is null and started_at >= $2 and started_at < $3
+		and (cardinality($4::bigint[]) = 0 or work_type_id = any($4)))`, open, kdb.Midnight(start), kdb.Midnight(end), h.by.CoveredTypes).Scan(&yes)
+	return yes, err
+}
+
+// tell adds one activity about past labor. It runs after the coverage is decided, because another agreement without a limit
+// can cover labor that waits.
+func (p pastLabor) tell(ctx context.Context, db pgx.Tx, clientID int64) error {
+	var again, moved, waiting int
+	if err := db.QueryRow(ctx, `select coalesce(sum(minutes) filter (where id = any($1)), 0), coalesce(sum(minutes) filter (where id = any($2)), 0),
+			coalesce(sum(minutes) filter (where id = any($3) and agreement_id is null), 0)
+		from time_entries where id = any($1) or id = any($2) or id = any($3)`, p.again, p.moved, p.wait).Scan(&again, &moved, &waiting); err != nil || again+moved+waiting == 0 {
 		return err
 	}
-	var covered, waiting int
-	if err := db.QueryRow(ctx, `select coalesce(sum(minutes) filter (where id = any($1)), 0), coalesce(sum(minutes) filter (where id = any($2)), 0)
-		from time_entries where id = any($1) or id = any($2)`, again, wait).Scan(&covered, &waiting); err != nil || covered+waiting == 0 {
-		return err
+	msg, severity := "Labor in past periods was checked once, because an earlier version could take it off the agreement that includes it.", "info"
+	if again > 0 {
+		msg += " " + hoursText(again) + " of it counts as covered again."
 	}
-	msg, severity := "Labor in past periods of an agreement was neither covered nor billed, although the agreement includes it.", "info"
-	if covered > 0 {
-		msg += " " + hoursText(covered) + " of it counts as covered again."
+	if moved > 0 {
+		msg += " " + hoursText(moved) + " of it moved back from another agreement."
 	}
 	if waiting > 0 {
-		msg += " " + hoursText(waiting) + " of it waits under Unbilled work, because it is not certain that the agreement included it then. Automatic billing leaves it out: check it, and bill by hand what the client owes."
+		msg += " " + hoursText(waiting) + " of it waits under Unbilled work, because it is not certain which agreement includes it. Automatic billing leaves it out: check it, and bill by hand what the client owes."
 		severity = "warning"
 	}
-	_, err = db.Exec(ctx, `insert into activities(client_id, kind, severity, message) values($1, 'billing.coverage_checked', $2, $3)`, clientID, severity, msg)
+	_, err := db.Exec(ctx, `insert into activities(client_id, kind, severity, message) values($1, 'billing.coverage_checked', $2, $3)`, clientID, severity, msg)
 	return err
 }
 

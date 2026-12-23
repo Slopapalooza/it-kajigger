@@ -331,12 +331,13 @@ One whose first invoice was due and never made, or that ended before it started,
 day is released as above. Each of these agreements gets a `billing.agreement_end_date` activity with the date and the reason, to
 be checked by hand. Ended agreements that have a date keep it, also a later one.
 
-Earlier versions took the coverage off time in older periods when the client had another agreement with longer periods. After the
-update, each client that has or had more than one agreement is checked once for unbilled time in past periods that an agreement
-includes. That time is covered again when it is certain: neither the agreement nor the time was changed since that period was last
-recalculated, and an agreement with included hours has no invoiced time in that period. Otherwise it waits with `bill_by_hand`. One
-`billing.coverage_checked` activity per client tells how much was covered again and how much waits. Time that was invoiced
-is not changed.
+Earlier versions took the coverage off time in older periods when the client had another agreement with longer periods. That time
+was then not covered, or it used up the included hours of the other agreement. After the update, each client that has or had more
+than one agreement is checked once for unbilled time in past periods that an agreement includes. The agreement gets it back when it
+is certain: neither the agreement nor the time was changed since that period was last recalculated, and an agreement with included
+hours has no invoiced time in that period. Otherwise it waits with `bill_by_hand`; time that another agreement covers stays there
+when it takes no included hours from other time. One `billing.coverage_checked` activity per client tells how much was covered again,
+how much moved back from another agreement, and how much waits. Time that was invoiced is not changed.
 
 | Method | Path | Notes |
 |---|---|---|

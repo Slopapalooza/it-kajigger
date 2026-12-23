@@ -511,3 +511,141 @@ func TestPastLaborMigration(t *testing.T) {
 		t.Errorf("active with a past end: activities %q, want one", told)
 	}
 }
+
+// Labor of a monthly agreement that an earlier version gave to a later agreement goes back once, so that the included hours of
+// the later one are free for its own labor. When it is not certain whose labor it is, it waits for billing by hand, and
+// automatic billing takes nothing. It stays where it is when it takes no hours from other labor.
+func TestIncludedHoursAreGivenBack(t *testing.T) {
+	const long, lately = -300, -5 // when the monthly agreement was saved last
+	const first, second, waits, open = "first", "second", "waits", "open"
+	type labor struct {
+		what    string
+		day     int  // in the period of the case
+		covered bool // by the second agreement, before the check
+		want    string
+	}
+	for _, c := range []struct {
+		name          string
+		saved         int
+		limit         *int   // included minutes of the monthly agreement
+		types         string // its work type; "" for all
+		frequency     string // of the second agreement
+		hours         *int   // its included minutes
+		secondType    string // its work type; "" for all
+		old           bool   // the labor is in a period that the second agreement does not decide about any longer
+		late          int    // so many entries, from the first on, were entered lately
+		changed       bool   // a person changes the monthly agreement while the check runs
+		labor         []labor
+		says, notSaid []string
+	}{
+		{name: "certain", saved: long, types: "Remote support", frequency: "annual", hours: new(120),
+			labor: []labor{{"Remote support", 1, true, first}, {"Remote support", 2, true, first}, {"Onsite", 3, false, second}},
+			says:  []string{"2 h 0 min of it moved back"}, notSaid: []string{"waits"}},
+		{name: "not certain", saved: lately, types: "Remote support", frequency: "annual", hours: new(120),
+			labor: []labor{{"Remote support", 1, true, waits}, {"Remote support", 2, true, waits}, {"Onsite", 3, false, second}},
+			says:  []string{"2 h 0 min of it waits"}, notSaid: []string{"covered again", "moved"}},
+		{name: "not certain, no limit", saved: lately, types: "Remote support", frequency: "annual",
+			labor: []labor{{"Remote support", 1, true, second}, {"Onsite", 3, true, second}}},
+		{name: "certain, in an old period", saved: long, types: "Remote support", frequency: "quarterly", hours: new(120), old: true,
+			labor: []labor{{"Remote support", 1, true, first}, {"Remote support", 2, true, first}, {"Onsite", 3, false, second}},
+			says:  []string{"1 h 0 min of it counts as covered again", "2 h 0 min of it moved back"}},
+		{name: "not certain, in an old period", saved: lately, types: "Remote support", frequency: "quarterly", hours: new(120), old: true,
+			labor: []labor{{"Remote support", 1, true, waits}, {"Remote support", 2, true, waits}, {"Onsite", 3, false, second}},
+			says:  []string{"1 h 0 min of it counts as covered again", "2 h 0 min of it waits"}},
+		{name: "not certain, in an old period without other labor", saved: lately, types: "Remote support", frequency: "quarterly", hours: new(120), old: true,
+			labor: []labor{{"Remote support", 1, true, second}, {"Remote support", 2, true, second}}},
+		{name: "hours of the monthly agreement", saved: lately, limit: new(60), frequency: "annual", secondType: "Onsite",
+			labor: []labor{{"Onsite", 1, true, second}, {"Remote support", 2, false, waits}},
+			says:  []string{"1 h 0 min of it waits"}},
+		{name: "beyond the hours of the monthly agreement", saved: long, limit: new(60), types: "Remote support", frequency: "annual", hours: new(60),
+			labor: []labor{{"Remote support", 1, true, first}, {"Remote support", 2, false, second}, {"Onsite", 3, false, open}},
+			says:  []string{"1 h 0 min of it moved back"}},
+		{name: "entered late", saved: long, limit: new(60), types: "Remote support", frequency: "annual", secondType: "Onsite", late: 2,
+			labor: []labor{{"Remote support", 1, false, waits}, {"Remote support", 2, false, open}, {"Remote support", 3, false, first}, {"Remote support", 4, false, open}},
+			says:  []string{"1 h 0 min of it counts as covered again", "1 h 0 min of it waits"}},
+		{name: "changed now", saved: long, limit: new(60), types: "Remote support", frequency: "annual", secondType: "Onsite", changed: true,
+			labor: []labor{{"Remote support", 1, false, waits}, {"Remote support", 2, false, open}},
+			says:  []string{"1 h 0 min of it waits"}, notSaid: []string{"covered again"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newMoneyFixture(t, "Given back")
+			db := f.m.a.DB
+			types := func(name string) []int64 {
+				ids := []int64{}
+				if name != "" {
+					f.must(db.QueryRow(f.ctx, `select array_agg(id) from work_types where name = $1`, name).Scan(&ids))
+				}
+				return ids
+			}
+			monthly := f.agreementRow(db, "active", dayFromToday(-400), nil)
+			f.set(db, monthly, `included_minutes = $2, covered_work_type_ids = $3, check_past = true`, c.limit, types(c.types))
+			other := f.agreementRow(db, "active", dayFromToday(-390), nil)
+			f.set(db, other, `frequency = $2, included_minutes = $3, covered_work_type_ids = $4, check_past = true`, c.frequency, c.hours, types(c.secondType))
+			noon := func(day time.Time) time.Time { return kdb.Midnight(day).Add(12 * time.Hour) }
+			for id, saved := range map[int64]int{monthly: c.saved, other: long} {
+				_, err := db.Exec(f.ctx, `insert into audit_log (ts, client_id, action, entity_type, entity_id) values ($1, $2, 'update', 'agreement', $3::bigint::text)`,
+					noon(dayFromToday(saved)), f.clientID, id)
+				f.must(err)
+			}
+			// The labor is in one period of each agreement: a past one of the monthly agreement.
+			of := monthly
+			if c.old {
+				of = other
+			}
+			a, err := loadAgreement(f.ctx, db, of)
+			f.must(err)
+			start, _ := a.periodOf(dayFromToday(-200))
+			var entries []int64
+			for i, l := range c.labor {
+				by := int64(0)
+				if l.covered {
+					by = other
+				}
+				day := start.AddDate(0, 0, l.day)
+				e := f.labor(db, day, 60, by)
+				entered := noon(day)
+				if i < c.late {
+					entered = noon(dayFromToday(lately))
+				}
+				_, err := db.Exec(f.ctx, `update time_entries set work_type_id = $2, created_at = $3, updated_at = $3 where id = $1`, e, types(l.what)[0], entered)
+				f.must(err)
+				entries = append(entries, e)
+			}
+			for run := 1; run <= 2; run++ {
+				if c.changed && run == 1 {
+					now, err := loadAgreement(f.ctx, db, monthly)
+					f.must(err)
+					f.must(pgx.BeginFunc(f.ctx, db, func(tx pgx.Tx) error {
+						return decideCoverage(f.ctx, tx, f.clientID, &coverChange{agreement: now})
+					}))
+				} else {
+					f.must(refreshCoverage(f.ctx, db, f.clientID))
+				}
+				auto := 0
+				for i, l := range c.labor {
+					if l.want == open {
+						auto += 60
+					}
+					f.wantCovered(db, fmt.Sprintf("run %d, %s of day %d", run, l.what, l.day), entries[i], map[string]int64{first: monthly, second: other}[l.want], l.want == waits)
+				}
+				if n := f.automatic(); n != auto {
+					t.Errorf("run %d: automatic billing takes %d minutes, want %d", run, n, auto)
+				}
+				told := f.activities(db, "billing.coverage_checked")
+				if len(told) != min(1, len(c.says)) {
+					t.Fatalf("run %d: activities %q, want one with %q", run, told, c.says)
+				}
+				for _, s := range c.says {
+					if !strings.Contains(told[0], s) {
+						t.Errorf("run %d: the activity %q does not say %q", run, told[0], s)
+					}
+				}
+				for _, s := range c.notSaid {
+					if strings.Contains(told[0], s) {
+						t.Errorf("run %d: the activity %q says %q", run, told[0], s)
+					}
+				}
+			}
+		})
+	}
+}
