@@ -30,8 +30,8 @@ const (
 	avReportSlack  = 2 * time.Hour
 	// avFirstReport is how long a device may take to report after it connects. A device that was switched off comes back
 	// with an overdue report, which says nothing about its antivirus until this has passed. When Defender does not answer
-	// yet, the agent holds the first report back; the second one starts an hour after the first and waits for the scan
-	// for updates again.
+	// yet, the agent holds the first report back; the second one starts an hour after the first (with the default
+	// inventory interval) and waits for the scan for updates again.
 	avFirstReport = 2 * time.Hour
 )
 
@@ -127,7 +127,8 @@ func (r avReport) problem() string {
 
 // settleAvDue keeps the due time in step with the device's policy, whose inventory interval may have changed since the
 // report, and starts the count for a device that has not reported yet. A shorter interval moves it closer, but leaves the
-// device the time to report under the new interval, which it has not heard of before now.
+// device the time to report under the new interval, which it has not heard of before now. No interval makes an overdue
+// report current again: that takes the next report.
 func (m *module) settleAvDue(ctx context.Context, deviceID int64, r *avReport, ep *effectivePolicy, now time.Time) {
 	fresh := now.Add(avReportLimit(ep))
 	due := fresh
@@ -135,7 +136,7 @@ func (m *module) settleAvDue(ctx context.Context, deviceID int64, r *avReport, e
 		due = r.At.Add(avReportLimit(ep))
 	}
 	if r.Due != nil {
-		if r.At == nil || due.Sub(*r.Due).Abs() < time.Minute {
+		if r.overdue(now) || r.At == nil && !fresh.Before(*r.Due) || due.Sub(*r.Due).Abs() < time.Minute {
 			return
 		}
 		if due.Before(*r.Due) {

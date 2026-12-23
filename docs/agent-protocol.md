@@ -1034,7 +1034,8 @@ The agent checks these once a minute and sends an `event` with `kind: "condition
   (`agent.inventory_minutes`) and two hours, four hours by default. After that the server shows the device's protection
   as not known, and the `av_health` condition raises an alert once the device has been connected for two hours: a first
   report that was held back arrives with the second inventory. When the interval becomes shorter, the device has the new
-  limit from that moment, or what was left of the old one if that is less.
+  limit from that moment, or what was left of the old one if that is less. A longer interval does not make an overdue
+  report current again; only the next report does.
 - Agents up to 0.1.43 send no `antivirus` section while Defender is off, which is how Windows leaves it beside another
   antivirus product. An overdue report of such an agent raises an alert only when Defender was the active antivirus in
   the last report, no other product is known, and that report arrived after the server began to note the time of reports

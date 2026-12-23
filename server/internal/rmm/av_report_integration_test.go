@@ -109,6 +109,13 @@ func (r *avReportRig) alerted(when, msg string) {
 	}
 }
 
+// interval changes how often the policy asks for an inventory.
+func (r *avReportRig) interval(minutes int) {
+	r.t.Helper()
+	mustExec(r.t, r.ctx, r.m.a.DB, `update policies set config = config || jsonb_build_object('agent', jsonb_build_object('inventory_minutes', $2::int)) where id = $1`, r.policyID, minutes)
+	r.m.policies.clear()
+}
+
 // beforeUpdate makes the device's report one that was stored before the server noted the time of reports, some hours after
 // the update (migration 0325).
 func (r *avReportRig) beforeUpdate() {
@@ -330,6 +337,52 @@ func TestAntivirusReportFollowsInventoryInterval(t *testing.T) {
 	if !near(r.dueIn(), 50*time.Hour) {
 		t.Fatalf("with daily inventory again the report is due in %v", r.dueIn())
 	}
+}
+
+// A longer interval does not make an overdue report current again. The next report does, and is good for the new limit.
+func TestAntivirusOverdueReportWithLongerInterval(t *testing.T) {
+	for i, c := range []struct {
+		from, to int
+		silent   time.Duration
+	}{{60, 1440, 10 * time.Hour}, {5, 10080, 3 * time.Hour}} {
+		r := newAvReportRig(t, fmt.Sprintf("l%d", i), fmt.Sprintf(avConditionOnly, fmt.Sprintf(`,"agent":{"inventory_minutes":%d}`, c.from)))
+		r.report(avGood)
+		r.age(c.silent)
+		r.alerted("silent", avNoAnswer)
+		r.interval(c.to)
+		r.alerted(fmt.Sprintf("the interval is now %d minutes", c.to), avNoAnswer)
+		if row := r.row(); row["av_report_state"] != "overdue" || r.dueIn() > 0 {
+			t.Fatalf("interval %d to %d: state %v, due in %v", c.from, c.to, row["av_report_state"], r.dueIn())
+		}
+		r.report(avGood)
+		r.quiet("reported again", "current", "")
+		if want := 2*time.Duration(c.to)*time.Minute + 2*time.Hour; !near(r.dueIn(), want) {
+			t.Fatalf("the next report is due in %v, want %v", r.dueIn(), want)
+		}
+	}
+}
+
+// A device that never reported has the new limit too when the interval becomes shorter, or what was left of the old one.
+func TestAntivirusNeverReportedShorterInterval(t *testing.T) {
+	r := newAvReportRig(t, "n", fmt.Sprintf(avConditionOnly, `,"agent":{"inventory_minutes":1440}`))
+	r.quiet("on the first heartbeat", "current", "")
+	if !near(r.dueIn(), 50*time.Hour) {
+		t.Fatalf("with daily inventory the first report is due in %v", r.dueIn())
+	}
+	r.interval(60)
+	r.quiet("just after the change to hourly inventory", "current", "")
+	if !near(r.dueIn(), 4*time.Hour) {
+		t.Fatalf("after the change to hourly inventory the first report is due in %v", r.dueIn())
+	}
+	r.set(`av_report_due_at = now() + interval '1 hour'`) // three hours of heartbeats
+	r.quiet("three hours after the change", "current", "")
+	r.interval(1440)
+	r.quiet("daily inventory again", "current", "")
+	if !near(r.dueIn(), time.Hour) {
+		t.Fatalf("the due time moved out without a report: %v", r.dueIn())
+	}
+	r.set(`av_report_due_at = now() - interval '1 minute'`)
+	r.alerted("never reported", "There is no current antivirus report from the device")
 }
 
 // A device that never reports is given the same time from its first heartbeat, and only Windows devices have reports.
