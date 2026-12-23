@@ -152,7 +152,8 @@ A technician who may manage devices decides:
 - **Accept.** The waiting computer's key becomes the device's. The connection of the agent before it ends, with open
   remote sessions and Ghost Shell workspaces. The device's approval stays as it is. The antivirus report of the agent
   before it is dropped, because it says nothing about this computer: the device counts as not having reported until the
-  accepted agent sends its own, and the `av_health` alert follows when none came two hours after it connected.
+  accepted agent sends its own. When none came two hours after it connected, the `av_health` alert follows, but not for
+  an agent up to 0.1.43, which sends none while Defender is off (section 4.4).
 - **Reject.** The key is answered `403` with code `rejected` from then on. Installing the agent again makes a new
   request.
 - **Add as a separate device**, offered when the host names differ. The key is answered `unknown_device`, and the
@@ -163,20 +164,32 @@ reloaded, gets `409` with who decided what. Removing the device drops its waitin
 (`device_removed`) until the agent is installed on them again.
 
 **Lockdown.** The order for a lockdown (section 4.1) belongs to the device's record; the firewall rules are on a computer.
-An installation can part the two, for example after a reset of Windows. No enrollment ends a lockdown:
+An installation can part the two. After a reset of Windows the rules are gone, and the computer usually has a new machine
+ID: it enrolls as a new device, which is not in lockdown. The server does not lock it down by itself. The order stays with
+the device's record, and an alert tells technicians where a computer may be out of it:
 
 - A computer that proves to be the device or is accepted as it gets the device's lockdown with the next `welcome`
   (`isolation_desired: true`). When the record orders none, a lockdown the computer still has ends there.
 - A computer that waits, was rejected, or became a separate device is not under the device's lockdown. The device's page,
-  the alert, and the record of the decision say so.
+  the alert, and the record of the decision say so, also when the lockdown is ordered or released while a computer
+  waits.
 - When an agent connects to a new record for the first time and says in `hello` that it is in lockdown, the server
   takes that over as the record's order, also before the device is approved, instead of releasing it. The computer was
   in lockdown as another device: it became a separate one, or its record was removed or lost in a restore. An
   approved device gets the critical `lockdown` alert, and a technician releases it.
-- The critical alert `lockdown_lost` (kind `lockdown`) says that a device's lockdown may not hold any more: after
-  `POST /agent/v1/uninstalled`, since an uninstall releases the computer first, and when a computer got a record of its own
-  without a technician although it may be the device under another host name (the device is in lockdown and not
-  connected, and the serial numbers do not differ). It is resolved when the device is in lockdown again or released.
+- The critical alert `lockdown_lost` (kind `lockdown`) on a device that is ordered to be in lockdown says that this may
+  not hold any more. It is resolved when the device is in lockdown again or released. It is raised
+  - after `POST /agent/v1/uninstalled`, since an uninstall releases the computer first;
+  - when a new device of the same client has the serial number of the device (in the enrollment, or in the first inventory
+    that names one). It links both devices. There is no alert while the device is connected, or when the serial number
+    does not tell one computer from another: it is missing, a text the manufacturer never replaced or digits like `00000000`,
+    also on another device that is connected, on more than three devices besides the new one, or a virtual machine's;
+  - when a computer got a record of its own because it reports the device's machine ID under another host name, the
+    device is not connected, and the serial numbers do not differ.
+
+  One new device raises it once. During maintenance and before the device's approval it waits, and it comes when that ends.
+  Nothing is noticed when an agent up to 0.1.43 is uninstalled or `uninstall --forget` is used, until the computer enrolls
+  again, nor when the computer enrolls for another client.
 
 **Limits.** At most 5 computers wait for one device, and at most 3 of them from one source address (for IPv6, one /64
 network). An address that has 3 replaces its own that has been silent longest, never one that is connected. When all 5
@@ -202,7 +215,8 @@ sealed like it. The key of a computer that waits is not one of them until an app
   seconds, is older, or does not know the key), nothing is left, and a technician decides about a new installation.
 - `uninstall --forget` leaves no file and does not call the server; use it on a computer that becomes a disk image or
   goes to someone else. An uninstall the server orders does the same.
-- After a reset of Windows, a new disk, or a reinstall with an older agent there is no proof, and a technician decides.
+- After a reset of Windows, a new disk, or a reinstall with an older agent there is no proof. A technician decides if the
+  computer still has its machine ID; with a new one, as usual after Windows was installed anew, it is a new device.
 
 **While the server is updated** to the first version with these rules, connected agents reconnect with the keys they
 have. An agent that enrolls again in that time, because its key was replaced or the server was restored, waits for a

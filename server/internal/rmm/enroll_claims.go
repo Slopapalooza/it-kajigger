@@ -506,7 +506,7 @@ func describeClaim(c deviceClaim) string {
 		s += " It holds the key this device had until " + c.HeldKeyUntil.UTC().Format("2006-01-02 15:04 UTC") + "."
 	}
 	if c.Isolated != nil && *c.Isolated {
-		s += " It is in lockdown."
+		s += " It says that it is in lockdown."
 	}
 	return s
 }

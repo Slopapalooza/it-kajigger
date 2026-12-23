@@ -22,9 +22,9 @@ type Waiting = Pick<DeviceClaim, "isolated">;
 /** What to know about lockdown before deciding: the device's lockdown does not reach a computer that waits. Null when neither is in one. */
 export function claimLockdown(device: Locked, claim: Waiting): string | null {
   if (!device.isolation_desired) {
-    return claim.isolated ? "The waiting computer is in lockdown, and this device is not." : null;
+    return claim.isolated ? "The waiting computer says that it is in lockdown, and this device is not." : null;
   }
-  if (claim.isolated) return "This device is in lockdown, and so is the waiting computer.";
+  if (claim.isolated) return "This device is in lockdown, and the waiting computer says that it is too.";
   if (claim.isolated === false) return "This device is in lockdown, but the waiting computer is not: it can use the network until you accept it.";
   return "This device is in lockdown. Whether the waiting computer is will show when it connects.";
 }

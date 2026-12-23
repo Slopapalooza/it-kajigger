@@ -280,8 +280,12 @@ func (m *module) enroll(w http.ResponseWriter, r *http.Request) error {
 		m.noteReadmitted(ctx, readmitted, in.DeployID, clientID, deviceID, storedMachine, in.Hostname, httpx.ClientIP(r))
 	}
 	m.a.LogActivity(ctx, app.Activity{ClientID: clientID, DeviceID: deviceID, Kind: "device.enrolled", Severity: severity, Message: msg})
-	if copyOf != "" {
-		m.noteSeparateFromLockdown(ctx, clientID, in.MachineID, in.Hostname, in.Serial)
+	if inserted {
+		sharedID := ""
+		if copyOf != "" {
+			sharedID = in.MachineID
+		}
+		m.noteNewBesideLockdown(ctx, newComputer{ID: deviceID, ClientID: clientID, Hostname: in.Hostname, Serial: in.Serial, Virtual: in.IsVirtual}, sharedID)
 	}
 	m.revokeConn(deviceID) // the old key is no longer valid
 	go m.syncNetBox(deviceID)

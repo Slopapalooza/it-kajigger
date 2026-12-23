@@ -21,7 +21,7 @@ test("a device in lockdown says that the waiting computer may be out of it", () 
   const device = { isolation_desired: true };
   assert.match(claimLockdown(device, { isolated: false }), /the waiting computer is not/);
   assert.match(claimLockdown(device, { isolated: null }), /will show when it connects/);
-  assert.match(claimLockdown(device, { isolated: true }), /so is the waiting computer/);
+  assert.match(claimLockdown(device, { isolated: true }), /waiting computer says that it is too/);
   assert.match(claimLockdown({ isolation_desired: false }, { isolated: true }), /this device is not/);
   for (const isolated of [false, null]) assert.equal(claimLockdown({ isolation_desired: false }, { isolated }), null);
 });

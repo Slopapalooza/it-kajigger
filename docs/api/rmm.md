@@ -141,8 +141,8 @@ volume_exclusions: [{volume, label, reason, excluded_at, excluded_by_name}]` (th
 
 ### Computers that wait to be confirmed
 
-An agent that enrolls as a known device without proving that it holds the device's key (after a reset of Windows, for
-example) waits for a technician, and the device stays as it is (docs/agent-protocol.md, section 1.1). `claims[]` on the
+An agent that enrolls as a known device without proving that it holds the device's key (after the agent was
+installed again without it, for example) waits for a technician, and the device stays as it is (docs/agent-protocol.md, section 1.1). `claims[]` on the
 device lists the ones that wait, newest first:
 
 `{id, hostname, address, agent_version, created_at, last_seen_at, connected, held_key_until, can_separate, isolated, facts: [{field, known, claimed, match}]}`
@@ -157,8 +157,9 @@ device lists the ones that wait, newest first:
 
 `accept` makes the waiting computer the device: its key replaces the device's, the agent connected until then is
 disconnected, and open remote sessions and Ghost Shell workspaces end. The device's `approval` and lockdown do not
-change; its antivirus report is dropped, and a report counts as overdue (`av_report_state`) until the accepted agent
-sends one. `reject`
+change. Its antivirus report is dropped: until the accepted agent sends one, `av_report_overdue` is true, and
+`av_report_state` is `waiting` at first, then `overdue` two hours after it connected, or `agent_outdated` for an agent up
+to 0.1.43, which raises no alert. `reject`
 turns the computer away. `separate` lets it enroll as a device of its own. The first decision about a computer counts;
 any later one gets `409` with a message that names who decided and what ("Alex already rejected this computer, so your
 decision was not applied; reload the page").
@@ -166,10 +167,16 @@ decision was not applied; reload the page").
 At most 5 computers wait for a device, at most 3 of them from one source address.
 
 A device with waiting computers has one open alert of kind `enroll_claim`: `moderate`, or `major` while the device's own
-agent is connected, or when the device is in lockdown and a computer that waits is not or is not connected. It resolves when the last one is decided or gives up (7 days without contact). Activity kinds:
+agent is connected, or when the device is in lockdown and a computer that waits is not or is not connected. It follows a
+lockdown that is ordered or released meanwhile; the severity does not go down again. It resolves when the last one is
+decided or gives up (7 days without contact). Activity kinds:
 `device.claim_waiting`, `device.claim_accept`, `device.claim_reject`, `device.claim_separate`. `device.uninstalled` says
-that an agent was uninstalled and until when a new installation on that computer is recognized. For a device in lockdown
-it comes with the critical alert `lockdown_lost` (kind `lockdown`), because an uninstall releases the computer.
+that an agent was uninstalled and until when a new installation on that computer is recognized.
+
+A device that is ordered to be in lockdown gets the critical alert `lockdown_lost` (kind `lockdown`) when its computer may
+be out of it: its agent was uninstalled, or a new device of the client seems to be the same computer, by its serial number
+or machine ID (docs/agent-protocol.md, section 1.1, "Lockdown"). `data.other_device_id` and `data.other_device_name` then
+name the new device. In maintenance the alert waits until the end of it.
 
 ### Volumes not monitored
 

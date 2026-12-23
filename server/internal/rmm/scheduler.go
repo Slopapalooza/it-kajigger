@@ -48,6 +48,7 @@ func (m *module) runWorkers(ctx context.Context) {
 		if n%2 == 0 {
 			m.safely("agent updates", func() { m.sweepUpdates(ctx) })
 			m.safely("waiting enrollments", func() { m.sweepClaims(ctx) })
+			m.safely("lost lockdowns", func() { m.sweepLockdownLost(ctx) })
 			m.safely("backups", func() { m.backupTick(ctx) })
 		}
 		if n%4 == 0 {

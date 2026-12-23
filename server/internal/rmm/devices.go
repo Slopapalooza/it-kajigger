@@ -637,11 +637,12 @@ func (m *module) setIsolation(ctx context.Context, r *http.Request, id int64, is
 		Message: fmt.Sprintf("%s by %s%s", verb, u.Name, map[bool]string{true: ": " + reason, false: ""}[reason != ""])})
 	m.hub.sendTo(id, map[string]any{"type": "state", "isolation_desired": isolate, "isolation_reason": reason})
 	if !isolate {
-		m.resolveAlert(ctx, id, lockdownLostKey, "The lockdown was released")
+		m.lockdownFound(ctx, id, "The lockdown was released")
 	}
 	if isolate {
 		m.endGuestSessions(context.WithoutCancel(ctx), guestEndFilter{deviceID: id}, "The device was isolated, which ends guest sessions.")
 	}
+	m.noteClaims(ctx, id) // the alert about computers that wait says whether the device is in lockdown
 	return nil
 }
 

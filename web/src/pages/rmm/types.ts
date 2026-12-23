@@ -118,8 +118,8 @@ export type Alert = {
   id: number; device_id: number | null; device_name: string | null; device_online: boolean | null; client_id: number | null; client_name: string | null;
   kind: string; severity: string; title: string; message: string | null; status: "open" | "acknowledged" | "resolved"; ticket_id: number | null;
   ticket_number: number | null; triggered_at: string; acknowledged_at: string | null; acknowledged_by_name: string | null; resolved_at: string | null;
-  /** volume: the volume a low disk space alert is about. */
-  data?: { backup_monitor_id?: number; volume?: string; updates?: FailedUpdate[] } | null;
+  /** volume: the volume a low disk space alert is about. other_device: the new device that may be the computer of a device whose lockdown was lost. */
+  data?: { backup_monitor_id?: number; volume?: string; updates?: FailedUpdate[]; other_device_id?: number; other_device_name?: string } | null;
 };
 
 export type DevicePatch = {

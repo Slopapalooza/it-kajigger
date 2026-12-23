@@ -232,10 +232,12 @@ func (m *module) ingestSystem(ctx context.Context, deviceID int64, data json.Raw
 	// is_virtual shapes which admin access rules work offline on the device, so a change marks its policy for rebuilding
 	// in the same transaction (review W1T3d4-N4).
 	virtualChanged := false
+	computer := newComputer{ID: deviceID} // with the serial number known so far
 	err := pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
 		// Read and locked in its own statement: a CTE that locks the row the same statement updates reads nothing.
 		var was bool
-		if err := tx.QueryRow(ctx, `select is_virtual from devices where id = $1 for no key update`, deviceID).Scan(&was); err != nil {
+		if err := tx.QueryRow(ctx, `select is_virtual, coalesce(serial, ''), client_id, hostname from devices where id = $1 for no key update`, deviceID).
+			Scan(&was, &computer.Serial, &computer.ClientID, &computer.Hostname); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return nil
 			}
@@ -264,6 +266,11 @@ func (m *module) ingestSystem(ctx context.Context, deviceID int64, data json.Raw
 	}
 	if virtualChanged {
 		jit.SyncMarked()
+	}
+	// The enrollment did not name the serial number (Windows did not answer in time): it is looked at now.
+	if computer.Serial == "" && computer.ClientID != 0 && s.Serial != "" {
+		computer.Serial, computer.Hostname, computer.Virtual = s.Serial, nonEmpty(s.Hostname, computer.Hostname), s.IsVirtual != nil && *s.IsVirtual
+		m.noteNewBesideLockdown(ctx, computer, "")
 	}
 	m.syncNetBoxDebounced(deviceID, time.Now())
 	return nil
@@ -455,11 +462,14 @@ func (m *module) onEvent(ctx context.Context, c *agentConn, raw []byte) error {
 		}
 		m.a.LogActivity(ctx, app.Activity{DeviceID: c.deviceID, Kind: kind, Severity: ev.Severity, Message: nonEmpty(ev.Message, "Network isolation changed"), Data: boundEventData(ev.Data)})
 		if isolated {
-			m.resolveAlert(ctx, c.deviceID, lockdownLostKey, "The device is in lockdown")
+			m.lockdownFound(ctx, c.deviceID, "The device is in lockdown")
 			m.raiseAlert(ctx, alertInput{DeviceID: c.deviceID, Key: "lockdown", Kind: "lockdown", Severity: "critical",
 				Title: "Device is in lockdown", Message: nonEmpty(reason, ev.Message), Notify: true})
 		} else {
 			m.resolveAlert(ctx, c.deviceID, "lockdown", "Network isolation released")
+		}
+		if source == "policy" && isolated {
+			m.noteClaims(ctx, c.deviceID) // a computer that waits for this device is not in this lockdown
 		}
 		m.recomputeHealth(ctx, c.deviceID)
 	default:

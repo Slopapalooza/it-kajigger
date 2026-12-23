@@ -198,7 +198,7 @@ func (m *module) agentUninstalled(w http.ResponseWriter, r *http.Request) error 
 			", it is recognized as this device; after that a technician has to accept it."})
 	m.resolveAlert(ctx, dev.ID, "lockdown", "The agent was uninstalled, which ends a lockdown on the computer")
 	if dev.Isolation {
-		m.lockdownLost(ctx, dev.ID, "The agent on "+dev.Hostname+" was uninstalled, which ended the lockdown on the computer. "+
+		m.lockdownLost(ctx, dev.ID, 0, "", "The agent on "+dev.Hostname+" was uninstalled, which ended the lockdown on the computer. "+
 			"The device is locked down again when the agent is installed again and recognized or accepted as this device.")
 	}
 	m.recomputeHealth(ctx, dev.ID)

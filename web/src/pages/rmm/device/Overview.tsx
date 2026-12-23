@@ -2,7 +2,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { AlertOctagon, BellOff, CheckCircle2, ChevronRight, Lock, RotateCw, ShieldAlert, type LucideIcon } from "lucide-react";
 import { useMemo, useState, type ReactNode } from "react";
-import { Link } from "react-router";
+import { Link, useNavigate } from "react-router";
 import { ActivityFeed, jobStatusTone, severityTone, StatusBadge, type ActivityItem } from "@/components/bits";
 import type { Job } from "@/components/jobs";
 import { Button, Card, cx, DL, ErrorNote, Loading } from "@/components/ui";
@@ -43,6 +43,8 @@ function IssueRow({ icon: Icon, tone, title, detail, action }: { icon: LucideIco
 
 function HealthIssues() {
   const { device, act, goToTab } = useDevice();
+  const navigate = useNavigate();
+  const scope = useScope();
   const canRun = useCan("devices.run");
   const canTicket = useCan("tickets.edit");
   const canManage = useCanEdit("devices.manage");
@@ -60,6 +62,9 @@ function HealthIssues() {
   /** The quickest way to act on an alert, next to the acknowledge and resolve buttons. */
   const fix = (a: Alert): ReactNode => {
     const kind = a.kind;
+    // The lockdown may have been lost to a new device: the next thing to look at is that one.
+    const other = kind === "lockdown" ? a.data?.other_device_id : undefined;
+    if (other) return <Button size="sm" onClick={() => void navigate(scope.forClient(a.client_id, `/devices/${other}`))}>Open {a.data?.other_device_name ?? "the new device"}<ChevronRight className="size-3.5" /></Button>;
     if (kind === "threat" || kind === "lockdown" || kind === "av_health") return view("antivirus");
     if (kind === "patch_failed") return view("patches", { status: "failed" });
     if (kind === "reboot_pending") return restart;

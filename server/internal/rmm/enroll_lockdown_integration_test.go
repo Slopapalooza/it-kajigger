@@ -5,6 +5,7 @@ package rmm
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
@@ -97,7 +98,7 @@ func TestLockdownOfAnAcceptedComputer(t *testing.T) {
 	if c := f.oneClaim(dev.DeviceID); c.Isolated == nil || !*c.Isolated {
 		t.Errorf("a computer in lockdown that waits: %+v", c)
 	}
-	if a := f.alerts(dev.DeviceID, claimAlertKey); !says(a, "The device is in lockdown, and so is the computer that waits.", "It is in lockdown.") {
+	if a := f.alerts(dev.DeviceID, claimAlertKey); !says(a, "The device is in lockdown, and the computer that waits says that it is too.", "It says that it is in lockdown.") {
 		t.Errorf("the alert once the computer in lockdown is connected: %q", a)
 	}
 	mustDo(t, f.decide("accept", dev.DeviceID, f.oneClaim(dev.DeviceID).ID))
@@ -150,7 +151,9 @@ func TestLockdownOfARefusedComputer(t *testing.T) {
 			if desired, actual, reason := f.lockdown(own.DeviceID); !desired || !actual || reason != keptLockdown {
 				t.Errorf("the separate device's lockdown: %v %v %q", desired, actual, reason)
 			}
-			f.wait("the alert", func() bool { return says(f.alerts(own.DeviceID, "lockdown"), "critical ", "until a technician releases it") })
+			f.wait("the alert", func() bool {
+				return says(f.alerts(own.DeviceID, "lockdown"), "critical ", "until a technician releases it")
+			})
 			if a := f.activity(own.DeviceID, "lockdown.engaged"); !says(a, "warning REFUSED-B was in lockdown already") {
 				t.Errorf("the record of the kept lockdown: %q", a)
 			}
@@ -228,6 +231,244 @@ func TestLockdownAndAutomaticSeparateDevice(t *testing.T) {
 		// It was another computer after all: the device is back, in lockdown.
 		f.joins(dev.Key, true)
 		f.wait("the alert to be resolved", func() bool { return f.alerts(dev.DeviceID, lockdownLostKey) == "" })
+	}
+}
+
+// lostAlerts counts all alerts about a lost lockdown the device ever had.
+func (f *enrollFixture) lostAlerts(device int64) (n int) {
+	f.t.Helper()
+	mustDo(f.t, f.m.a.DB.QueryRow(f.ctx, `select count(*) from alerts where device_id = $1 and condition_key = $2`, device, lockdownLostKey).Scan(&n))
+	return
+}
+
+// A new installation of Windows has another machine ID: the computer comes back as a new device, out of its lockdown. Its
+// serial number tells, and one alert names both devices. The new device is not locked down by itself.
+func TestLockdownAfterWindowsWasInstalledAgain(t *testing.T) {
+	f := newEnrollFixture(t)
+	serial := "SN-" + f.stamp
+	dev := f.must("before", "RESET-PC", map[string]any{"serial": serial})
+	f.lockDown(dev.DeviceID, true)
+	f.leaves(f.joins(dev.Key, true), dev.DeviceID)
+
+	fresh := f.must("after", "DESKTOP-1", map[string]any{"serial": " " + strings.ToLower(serial)})
+	if fresh.Claim || fresh.DeviceID == dev.DeviceID {
+		t.Fatalf("another machine ID: %+v", fresh)
+	}
+	if a := f.alerts(dev.DeviceID, lockdownLostKey); !says(a, "critical DESKTOP-1 enrolled as a new device with the serial number of this device") {
+		t.Errorf("the alert: %q", a)
+	}
+	var raw []byte
+	var data struct {
+		ID   int64  `json:"other_device_id"`
+		Name string `json:"other_device_name"`
+	}
+	mustDo(t, f.m.a.DB.QueryRow(f.ctx, `select data from alerts where device_id = $1 and condition_key = $2`, dev.DeviceID, lockdownLostKey).Scan(&raw))
+	if mustDo(t, json.Unmarshal(raw, &data)); data.ID != fresh.DeviceID || data.Name != "DESKTOP-1" {
+		t.Errorf("the alert leads to %s, want device %d", raw, fresh.DeviceID)
+	}
+	if a := f.activity(fresh.DeviceID, "lockdown.failed"); !says(a, "warning ", "the serial number of RESET-PC") {
+		t.Errorf("what the new device's page says: %q", a)
+	}
+	if a := f.joins(fresh.Key, false); a.welcome["isolation_desired"] != false {
+		t.Errorf("the new device was locked down: %+v", a.welcome)
+	}
+	if desired, _, _ := f.lockdown(dev.DeviceID); !desired {
+		t.Error("the order went from the device in lockdown")
+	}
+	// Closed by a technician, it does not come back when the same installation enrolls again.
+	mustExec(t, f.ctx, f.m.a.DB, `update alerts set status = 'resolved', resolved_at = now() where device_id = $1`, dev.DeviceID)
+	f.must("after", "DESKTOP-1", map[string]any{"serial": serial, "previous_key": fresh.Key})
+	f.m.sweepLockdownLost(f.ctx)
+	if n := f.lostAlerts(dev.DeviceID); n != 1 {
+		t.Errorf("%d alerts for one new device", n)
+	}
+}
+
+// The serial number can arrive with the first inventory, when Windows did not name it in time for the enrollment.
+func TestLockdownAndASerialNumberKnownLater(t *testing.T) {
+	f := newEnrollFixture(t)
+	serial := "LATE-" + f.stamp
+	dev := f.must("before", "LATE-PC", map[string]any{"serial": serial})
+	f.lockDown(dev.DeviceID, true)
+	fresh := f.must("after", "LATE-PC", nil)
+	if a := f.alerts(dev.DeviceID, lockdownLostKey); a != "" {
+		t.Errorf("without a serial number: %q", a)
+	}
+	f.joins(fresh.Key, false)
+	inventory := func() {
+		t.Helper()
+		mustDo(t, f.m.onInventory(f.ctx, f.m.hub.get(fresh.DeviceID), []byte(`{"type":"inventory","section":"system","data":{"hostname":"LATE-PC","serial":"`+serial+`","is_virtual":false}}`)))
+	}
+	inventory()
+	if a := f.alerts(dev.DeviceID, lockdownLostKey); !says(a, "critical LATE-PC enrolled as a new device") {
+		t.Errorf("once the serial number is known: %q", a)
+	}
+	mustExec(t, f.ctx, f.m.a.DB, `update alerts set status = 'resolved', resolved_at = now() where device_id = $1`, dev.DeviceID)
+	inventory()
+	if n := f.lostAlerts(dev.DeviceID); n != 1 {
+		t.Errorf("%d alerts after the second inventory", n)
+	}
+}
+
+// Where the serial number does not say that it is the same computer, or no lockdown is lost, there is no alert.
+func TestLockdownAndSerialNumbersThatSayNothing(t *testing.T) {
+	f := newEnrollFixture(t)
+	otherClient, otherDeploy := f.client("Serial numbers, other " + f.stamp)
+	for i, c := range []struct {
+		name   string
+		serial string         // "own" for one that only these devices have
+		before map[string]any // of the device in lockdown
+		after  map[string]any // of the new device
+		also   int            // further devices with the serial number
+		online bool           // one of them is connected
+		setup  func(device int64)
+	}{
+		{name: "empty"},
+		{name: "never filled in", serial: "To be filled by O.E.M."},
+		{name: "a default", serial: "Default string"},
+		{name: "zeros", serial: "00000000"},
+		{name: "counting", serial: "123456789"},
+		{name: "a new virtual machine", serial: "own", after: map[string]any{"is_virtual": true}},
+		{name: "a virtual machine in lockdown", serial: "own", before: map[string]any{"is_virtual": true}},
+		{name: "on many devices", serial: "own", also: maxSerialDevices},
+		{name: "on another device that is connected", serial: "own", also: 1, online: true},
+		{name: "of another client", serial: "own", after: map[string]any{"deploy_id": otherDeploy}},
+		{name: "released", serial: "own", setup: func(id int64) { f.lockDown(id, false) }},
+	} {
+		serial := c.serial
+		if serial == "own" {
+			serial = "SAME-" + itoa64(int64(i)) + "-" + f.stamp
+		}
+		fields := func(extra map[string]any) map[string]any {
+			out := map[string]any{"serial": serial}
+			for k, v := range extra {
+				out[k] = v
+			}
+			return out
+		}
+		machine := "serial-" + itoa64(int64(i))
+		for n := range c.also {
+			other := f.must(machine+"-also-"+itoa64(int64(n)), "ALSO-PC", fields(nil))
+			if c.online {
+				f.joins(other.Key, false)
+			}
+		}
+		dev := f.must(machine, "LOCKED-PC", fields(c.before))
+		f.lockDown(dev.DeviceID, true)
+		if c.setup != nil {
+			c.setup(dev.DeviceID)
+		}
+		f.must(machine+"-new", "NEW-PC", fields(c.after))
+		if a := f.alerts(dev.DeviceID, lockdownLostKey); a != "" {
+			t.Errorf("%s: %q", c.name, a)
+		}
+	}
+	var n int
+	mustDo(t, f.m.a.DB.QueryRow(f.ctx, `select count(*) from alerts where client_id = $1`, otherClient).Scan(&n))
+	if n != 0 {
+		t.Errorf("%d alerts at the other client", n)
+	}
+	// As a control: a few records of one computer still tell.
+	serial := "FEW-" + f.stamp
+	dev := f.must("few", "LOCKED-PC", map[string]any{"serial": serial})
+	f.lockDown(dev.DeviceID, true)
+	for n := range maxSerialDevices {
+		f.must("few-"+itoa64(int64(n)), "NEW-"+itoa64(int64(n)), map[string]any{"serial": serial})
+		if a := f.alerts(dev.DeviceID, lockdownLostKey); !says(a, "critical NEW-"+itoa64(int64(n))) || f.lostAlerts(dev.DeviceID) != 1 {
+			t.Errorf("installed anew %d times: %d alerts, %q", n+1, f.lostAlerts(dev.DeviceID), a)
+		}
+	}
+}
+
+// The alert about a computer that waits follows a lockdown that is ordered or released meanwhile.
+func TestClaimAlertFollowsTheLockdown(t *testing.T) {
+	f := newEnrollFixture(t)
+	const inLockdown = "The device is in lockdown"
+	waits := func(machine string) (dev, claimed enrollAnswer) {
+		t.Helper()
+		dev = f.inUse(machine, "FOLLOW-PC", nil)
+		f.silent(dev.DeviceID)
+		claimed = f.must(machine, "FOLLOW-PC", nil)
+		f.joins(claimed.Key, false)
+		if a := f.alerts(dev.DeviceID, claimAlertKey); !says(a, "moderate ") || says(a, inLockdown) {
+			t.Fatalf("a computer that waits: %q", a)
+		}
+		return
+	}
+	dev, _ := waits("person")
+	f.lockDown(dev.DeviceID, true)
+	if a := f.alerts(dev.DeviceID, claimAlertKey); !says(a, "major ", inLockdown) {
+		t.Errorf("ordered by a technician: %q", a)
+	}
+	f.lockDown(dev.DeviceID, false)
+	if a := f.alerts(dev.DeviceID, claimAlertKey); a == "" || says(a, inLockdown) {
+		t.Errorf("released by a technician: %q", a)
+	}
+	// The device's own agent is back, and locks the computer down by its policy.
+	dev, _ = waits("policy")
+	f.joins(dev.Key, false)
+	mustDo(t, f.m.onEvent(f.ctx, f.m.hub.get(dev.DeviceID), []byte(`{"type":"event","kind":"isolation_changed","severity":"warning","message":"Device isolated",
+		"data":{"isolated":true,"source":"policy","reason":"Threat detected"}}`)))
+	if a := f.alerts(dev.DeviceID, claimAlertKey); !says(a, "major ", inLockdown) {
+		t.Errorf("ordered by the policy: %q", a)
+	}
+	// A device that connects for the first time, in lockdown.
+	fresh := f.must("kept", "KEPT-PC", nil)
+	mustExec(t, f.ctx, f.m.a.DB, `update devices set created_at = now() - interval '2 hours' where id = $1`, fresh.DeviceID)
+	if a := f.must("kept", "KEPT-PC", nil); !a.Claim {
+		t.Fatalf("a record of two hours ago: %+v", a)
+	}
+	f.joins(fresh.Key, true)
+	if a := f.alerts(fresh.DeviceID, claimAlertKey); !says(a, "major ", inLockdown) {
+		t.Errorf("a lockdown that the device came with: %q", a)
+	}
+}
+
+// Maintenance holds the alert about a lost lockdown back, as it does others, and not for good.
+func TestLostLockdownDuringMaintenance(t *testing.T) {
+	f := newEnrollFixture(t)
+	maintenance := func(device int64, on bool) {
+		t.Helper()
+		mustExec(t, f.ctx, f.m.a.DB, `update devices set maintenance_until = case when $2 then now() + interval '1 hour' end where id = $1`, device, on)
+	}
+	lose := func(name string) (device, other int64) {
+		t.Helper()
+		serial := name + "-" + f.stamp
+		dev := f.must(name, "MAINTAINED-PC", map[string]any{"serial": serial})
+		f.lockDown(dev.DeviceID, true)
+		maintenance(dev.DeviceID, true)
+		other = f.must(name+"-new", "AFTER-PC", map[string]any{"serial": serial}).DeviceID
+		f.m.sweepLockdownLost(f.ctx)
+		if a := f.alerts(dev.DeviceID, lockdownLostKey); a != "" {
+			t.Errorf("%s: an alert during maintenance: %q", name, a)
+		}
+		return dev.DeviceID, other
+	}
+	device, other := lose("held")
+	maintenance(device, false)
+	f.m.sweepLockdownLost(f.ctx)
+	if a := f.alerts(device, lockdownLostKey); !says(a, "critical AFTER-PC enrolled as a new device") {
+		t.Errorf("after maintenance: %q", a)
+	}
+	var leads int64
+	mustDo(t, f.m.a.DB.QueryRow(f.ctx, `select (data ->> 'other_device_id')::bigint from alerts where device_id = $1 and condition_key = $2`, device, lockdownLostKey).Scan(&leads))
+	if leads != other {
+		t.Errorf("the late alert leads to device %d, want %d", leads, other)
+	}
+	// Once: closed by a technician, it stays closed.
+	mustExec(t, f.ctx, f.m.a.DB, `update alerts set status = 'resolved', resolved_at = now() where device_id = $1`, device)
+	f.m.sweepLockdownLost(f.ctx)
+	if n := f.lostAlerts(device); n != 1 {
+		t.Errorf("%d alerts for one lost lockdown", n)
+	}
+	// Released and ordered again during maintenance: what happened before is settled.
+	device, _ = lose("settled")
+	f.lockDown(device, false)
+	f.lockDown(device, true)
+	maintenance(device, false)
+	f.m.sweepLockdownLost(f.ctx)
+	if n := f.lostAlerts(device); n != 0 {
+		t.Errorf("an alert about a lockdown that was released: %q", f.alerts(device, lockdownLostKey))
 	}
 }
 
