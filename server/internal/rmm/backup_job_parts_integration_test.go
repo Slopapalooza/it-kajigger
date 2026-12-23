@@ -303,6 +303,43 @@ func TestBackupJobsFromTwoSenders(t *testing.T) {
 	}
 }
 
+// TestBackupJobsAllBlocked: that the results of all jobs cannot arrive is told in the same way while one job's alert is
+// open.
+func TestBackupJobsAllBlocked(t *testing.T) {
+	l := newBackupLab(t)
+	var online bool
+	mustDo(t, l.m.a.DB.QueryRow(l.ctx, `select online from devices where id = $1`, l.deviceID).Scan(&online))
+	l.exec(`update devices set online = true where id = $1`, l.deviceID)
+	t.Cleanup(func() {
+		l.exec(`delete from snmp_relays where device_id = $1`, l.deviceID)
+		l.exec(`update devices set online = $2 where id = $1`, l.deviceID, online)
+	})
+	id := l.monitor("Relayed", map[string]any{"agent_enabled": false, "agent_device_id": nil, "snmp_enabled": true, "snmp_relay_device_id": l.deviceID,
+		"snmp_source": "10.77.0.5", "create_ticket": true})
+	for _, r := range [][2]string{{"SQL", "Failed"}, {"Files", "Success"}} {
+		if !l.m.backupFromTrap(l.ctx, veeamTrap(r[0], r[1]), "10.77.0.5", trapRelay{DeviceID: l.deviceID, ClientID: l.clientID}) {
+			t.Fatalf("no monitor took the trap for %s", r[0])
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	l.expect("one failure", id, "failed", true, "SQL failed")
+	l.told()
+	l.exec(`insert into snmp_relays(device_id, state) values($1, '{"ports": [{"port": 162, "listening": false, "error": "the port is in use"}]}')
+		on conflict (device_id) do update set state = excluded.state, unsupported_version = null`, l.deviceID)
+	l.m.backupTick(l.ctx)
+	l.expect("the relay cannot listen", id, "failed", true, "cannot listen on UDP 162: the port is in use")
+	if sent := l.told(); len(sent) != 1 || !strings.HasPrefix(sent[0], "Backup results cannot arrive: Relayed") || strings.Contains(sent[0], "SQL") {
+		t.Errorf("notifications: %q", sent)
+	}
+	if n := l.ticketNotes(id, "cannot listen on UDP 162"); n != 1 {
+		t.Errorf("ticket notes: %d", n)
+	}
+	l.m.backupTick(l.ctx)
+	if sent := l.told(); len(sent) != 0 {
+		t.Errorf("told twice: %q", sent)
+	}
+}
+
 // TestBackupJobsAfterTheUpdate: a job from before parts were read goes on as one job. Its last result says which one it
 // is, so another task of its name neither replaces it nor closes its alert.
 func TestBackupJobsAfterTheUpdate(t *testing.T) {
