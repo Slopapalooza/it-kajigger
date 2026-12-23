@@ -192,7 +192,7 @@ heartbeat to the next. The agent leaves out volumes Windows reports as removable
 - `software`: `{ items: [{name, version, publisher, install_date ("YYYY-MM-DD" or null), source ("registry"|"choco"|"appx"), package_id, size_bytes, icon}] }`.
   `icon` is the lowercase hex SHA-256 of the program's icon as a PNG, or null (section 2.4).
   This is the full list; the server replaces what it had.
-- `patches`: `{ scanned_at, missing: [{update_id, kind ("os"|"software"), kb, title, severity ("critical"|"important"|"moderate"|"low"|"unspecified"),
+- `patches`: `{ scanned_at, scans: { os: { state, error }, software: { state, error, not_found[] } }, missing: [{update_id, kind ("os"|"software"), kb, title, severity ("critical"|"important"|"moderate"|"low"|"unspecified"),
   category, size_bytes, released_at, current_version, new_version, reboot_required, optional}], recently_installed: [{update_id, kind, kb, title, installed_at}] }`.
   `category` is one of `security`, `critical`, `definition`, `rollup`, `service_pack`, `feature_pack`, `upgrade`, `driver`,
   `tool`, `update`, `other`, or `software`. `missing` is the full list of updates not yet installed. OS updates come from the Windows Update Agent
@@ -201,6 +201,25 @@ heartbeat to the next. The agent leaves out volumes Windows reports as removable
   next cumulative update; the server keeps these apart from their category (policy setting `patching.approvals.optional`).
   It is false for software updates and when the Windows Update Agent lacks the flag. Agents older than this field leave it
   out, which the server reads as false.
+  `scans` (agent 0.1.44 and later) says how far the device could look, for each kind of update. `state` is `complete`
+  (every source answered, so `missing` holds everything of that kind), `incomplete` (Windows Update or a package source
+  did not answer, Chocolatey is not trusted, or its run did not finish), or `absent` (`software` only: Chocolatey is not
+  installed). `error` is the reason as text, or null. The server treats any other state, and a missing entry, as
+  `incomplete`. An update that a `complete` search no longer lists was installed or superseded: an approved or failed one
+  becomes `installed`, and a pending or rejected one is removed. After an `incomplete` search the server stores what is
+  listed and leaves every other update of that kind as it is, with its decision. Third-party updates have one exception,
+  because the `software` inventory is read on the device itself: an unlisted update is closed when the inventory shows
+  its package at the new version or a later one, and removed when the inventory lists Chocolatey packages but not that one.
+  `not_found` lists the installed packages that no source has, by id, without the pinned ones. A search says nothing about
+  them even when it is `complete`: a source that is a web page for the moment gives no error, only no packages, while
+  another source answers. The server treats their updates as after an `incomplete` search, and the search counts as
+  `complete` for the others, so one package that was installed from a file does not make every search `incomplete`.
+  After `absent` the server removes the device's third-party updates that are pending, approved, or failed, because
+  nothing can install them, and keeps the rejected ones for the day Chocolatey is back. So `absent` means only that:
+  a Chocolatey that is there and not used, or not asked for any other reason, is `incomplete`.
+  A report without `scans` (agents up to 0.1.43, which send the same empty list when nothing is outdated and when no
+  source answered) counts as `complete` for Windows and as `incomplete` for third-party updates.
+  A device's `patch_summary` keeps the time of the last `complete` search of each kind and the latest `scans`.
 - `antivirus`: `{ product: "Microsoft Defender", status: { am_service_enabled, antivirus_enabled, antispyware_enabled,
   realtime_enabled, behavior_monitor_enabled, ioav_enabled, nis_enabled, tamper_protected, running_mode,
   engine_version, product_version, signature_version, signature_updated_at, signature_age_days,
@@ -695,7 +714,51 @@ program that fails this is never run: the next candidate is tried, and when none
 `<path> is not used: <reason>` (for example `... can be changed by Users (S-1-5-32-545), who is not an
 administrator`). A `choco.exe` that fails it also leaves the `software` inventory without Chocolatey packages, and
 the agent does not install Chocolatey into an existing Chocolatey folder that fails it
-(`Chocolatey will not be installed into <folder>: <reason>`). Chocolatey's own installer stops when any `choco`
+(`Chocolatey will not be installed into <folder>: <reason>`). From agent 0.1.44 both also check every file and folder
+directly in the Chocolatey folder, each by its own owner and permissions: an item that was there before the folder was
+closed keeps its own. The agent does not change or remove such an item; an administrator has to look at it. Both messages
+end with what to do about the item they name.
+
+Whoever could change the item may also have put something in it, so the administrator looks at the content first, not only
+at the name: `helpers` and `extensions` hold scripts that run as SYSTEM. An item that belongs to Chocolatey as a whole
+(`lib` after an installation by someone who is no longer an administrator, for example) is given back in a command prompt
+or PowerShell run as administrator:
+
+```
+icacls "C:\ProgramData\chocolatey\lib" /setowner "*S-1-5-32-544" /L
+icacls "C:\ProgramData\chocolatey\lib" /reset /L
+```
+
+If in doubt, the item is removed and Chocolatey installed again. When the message names the Chocolatey folder itself,
+`/reset` would be wrong: until the next command, every user could add files to it and to every folder in it, as in
+`%ProgramData%`, and the agent does not look deeper than the items directly in the folder. So the second command replaces
+all rules with those Chocolatey's setup gives the folder, in one step. It works in Windows PowerShell, run as
+administrator, not in a command prompt:
+
+```
+icacls "C:\ProgramData\chocolatey" /setowner "*S-1-5-32-544" /L
+$a = New-Object Security.AccessControl.DirectorySecurity; $a.SetSecurityDescriptorSddlForm('D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)', 'Access'); (Get-Item -LiteralPath 'C:\ProgramData\chocolatey').SetAccessControl($a)
+```
+
+The commands also work when the account in the message was deleted. They change only the file or folder they name; what is
+inside follows where it inherits. Do not add `/T`: it goes through links to other folders and would change those too. What
+is deeper inside keeps its owner; when that is an account someone still uses, remove the item instead. On `logs`, `/reset`
+also takes away the right of users to write to Chocolatey's log.
+
+**The first installation of Chocolatey.** From agent 0.1.44 Chocolatey's folder is closed from the moment it exists:
+administrators and SYSTEM change it, users read it. Chocolatey's installer makes the folder first and closes it a moment
+later, and it installs nothing when the folder exists beforehand, even an empty one. So the agent makes the folder while
+the installer runs. The installer gets a `TEMP` of its own, a new folder inside the agent's (section 4.4). It makes its
+work folder there, `chocolatey\chocoInstall`, after it looked for an existing installation and before it downloads
+Chocolatey. As soon as that work folder appears, the agent makes the installation folder in one step with its rules, and
+checks it. When something else made the installation folder by then, or the installer uses it without its work folder, the
+agent stops the installer with everything it started, and the job fails with `Chocolatey was not installed: <reason>`. The
+installer also ends when the agent does. The folder the agent made is removed again when the installer left it empty. Any
+other folder without a `choco.exe` stays, an empty one too, and the job fails and says that it is in the way. Jobs run side by
+side, but only one at a time looks for Chocolatey and installs it: a second one waits, then finds Chocolatey, or installs it
+itself when the first did not. The installation folder is the same as before, and an existing installation stays where it is.
+
+Chocolatey's own installer stops when any `choco`
 program is in `PATH` ("An existing Chocolatey installation was detected"), and another product may put its own copy of
 Chocolatey there. From agent 0.1.36 the installer runs with a `PATH` that leaves out the folders holding a `choco`
 program (any `PATHEXT` extension) and every folder not on a fixed local drive (not opened, as above); the job's output
@@ -998,7 +1061,13 @@ The agent checks these once a minute and sends an `event` with `kind: "condition
 - `antivirus` inventory is retried and then withheld while Defender does not answer (during a platform update, for
   example), so good data is not replaced by an empty status.
 - When the online Windows Update scan fails (an isolated or offline device), `patches` inventory reports Windows
-  Update's local results instead of an empty list.
+  Update's local results instead of an empty list, with `scans.os.state` `incomplete` (agent 0.1.44 and later). When the
+  local search fails too, no `patches` inventory is sent.
+- `choco outdated` ends with exit code 0 whether its sources answered or not. The agent (0.1.44 and later) reads its
+  output for sources that did not answer. When it says that not one installed package was found, something answered in the
+  source's place (a sign-in page of a guest network, for example), and the search counts as `incomplete` too. When only
+  some were not found, they are named in `scans.software.not_found` (section 2.3). The reason
+  names the source by its host only.
 - `reboot_pending` comes from the Windows Update and Component Based Servicing markers; pending file rename operations
   alone do not count.
 - With tamper protection on, Defender silently ignores some preference changes (the threat default actions in

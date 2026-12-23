@@ -9,6 +9,7 @@ import { Link } from "react-router";
 import { OnlineDot } from "@/components/bits";
 import { Badge, cx, Meter, Tooltip, type Tone } from "@/components/ui";
 import { fmtDateTime, timeAgo } from "@/lib/format";
+import { patchSeverityTone, UNRATED_COUNTS_AS } from "./patchTerms";
 import type { Device, DeviceType } from "./types";
 
 export const dash = <span className="text-ink-300">—</span>;
@@ -60,6 +61,12 @@ export const threatStatusTone: Record<string, Tone> = { active: "red", failed: "
 export function LabelBadge({ value, tones, labels }: { value: string | null | undefined; tones: Record<string, Tone>; labels?: Record<string, string> }) {
   if (!value) return dash;
   return <Badge tone={tones[value] ?? "gray"} dot>{labels?.[value] ?? sentence(value)}</Badge>;
+}
+
+/** The severity a Windows update counts as; pointing at it says when Microsoft gave none. */
+export function SeverityBadge({ update: u }: { update: { severity: string; rated_severity: string } }) {
+  const badge = <LabelBadge value={u.rated_severity} tones={patchSeverityTone} />;
+  return u.rated_severity === u.severity ? badge : <Tooltip content={`Microsoft gave this update no rating. ${UNRATED_COUNTS_AS}`}><span>{badge}</span></Tooltip>;
 }
 
 function IconBadge({ tone, icon: Icon, children, tip }: { tone: Tone; icon: LucideIcon; children: ReactNode; tip?: ReactNode }) {

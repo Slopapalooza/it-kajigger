@@ -46,6 +46,13 @@ func TestSoftwareFailureReason(t *testing.T) {
 			t.Errorf("%s %s (agent %q): %q, want %q", c.pkg, c.err, c.agent, got, c.want)
 		}
 	}
+	// A refusal ends with the commands that repair the folder: all of them are shown.
+	folder := `C:\Program Files\Package tools\chocolatey`
+	refused := "Chocolatey at " + folder + `\choco.exe is not used: ` + folder + " can be changed by its owner S-1-5-21-1111111111-2222222222-3333333333-1001, who is not an administrator. " +
+		"Have an administrator look at what is in it. If all of it belongs to Chocolatey, run in Windows PowerShell as administrator: icacls \"" + folder + `" /setowner "*S-1-5-32-544" /L, then $a = New-Object Security.AccessControl.DirectorySecurity; $a.SetSecurityDescriptorSddlForm('D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)', 'Access'); (Get-Item -LiteralPath '` + folder + `').SetAccessControl($a). If in doubt, remove it and install Chocolatey again. Then try again`
+	if got := softwareFailureReason("7zip", "failed", refused, "", "0.1.44"); got != refused {
+		t.Errorf("a refusal with its repair: %q", got)
+	}
 	// Two of Chocolatey's packages out of step (a failed Replace with Chocolatey on PTI's BS2, 2026-12-16).
 	outOfStep := "Installing winscp with Chocolatey...\n[NuGet] One or more unresolved package dependency constraints detected in the Chocolatey lib folder.\n" +
 		"Unable to resolve dependency: Unable to resolve dependencies. 'notepadplusplus.install 8.9.7' is not compatible with 'notepadplusplus 8.8.9 constraint: notepadplusplus.install (= 8.8.9)'.\n\n" +

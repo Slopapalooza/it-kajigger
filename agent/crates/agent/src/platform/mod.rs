@@ -5,9 +5,7 @@
 //! platform", so the rest of the agent compiles unchanged.
 
 use std::io;
-#[cfg(not(windows))]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[cfg(windows)]
 pub mod authenticode;
@@ -61,6 +59,49 @@ pub enum DirAcl {
     UserDropbox,
 }
 
+/// Why [`check_trusted_folder`], [`check_folder_entries`], or [`trusted_program_path`] refused something: the file or
+/// folder that someone who is not an administrator can change. It travels inside the [`io::Error`], so whoever words
+/// the refusal can say how to repair it ([`ChangeableBy::of`]).
+#[derive(Debug)]
+pub struct ChangeableBy {
+    pub path: PathBuf,
+    /// The account, as the message names it.
+    pub who: String,
+}
+
+impl ChangeableBy {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn new(path: &Path, who: String) -> ChangeableBy {
+        ChangeableBy {
+            path: path.to_path_buf(),
+            who,
+        }
+    }
+
+    pub fn of(e: &io::Error) -> Option<&ChangeableBy> {
+        e.get_ref()?.downcast_ref()
+    }
+}
+
+impl std::fmt::Display for ChangeableBy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} can be changed by {}, who is not an administrator",
+            self.path.display(),
+            self.who
+        )
+    }
+}
+
+impl std::error::Error for ChangeableBy {}
+
+impl From<ChangeableBy> for io::Error {
+    fn from(e: ChangeableBy) -> io::Error {
+        io::Error::new(io::ErrorKind::PermissionDenied, e)
+    }
+}
+
 pub fn hostname() -> String {
     sysinfo::System::host_name().unwrap_or_else(|| "unknown".to_string())
 }
@@ -83,7 +124,7 @@ pub fn arch() -> &'static str {
 
 #[cfg(windows)]
 pub use win::{
-    check_trusted_folder, delete_on_reboot, ensure_account_folders, file_owner_sid_no_wait, grant_file_to_sid, is_elevated,
+    check_folder_entries, check_trusted_folder, create_dir_with_rules, delete_on_reboot, ensure_account_folders, file_owner_sid_no_wait, grant_file_to_sid, is_elevated,
     is_system, kill_process, kill_process_if, last_user, machine_id, network_totals, on_fixed_drive, protect, read_untrusted_file, read_untrusted_file_owned,
     reboot_pending, restrict_dir, restrict_file_private, time_zone, trusted_program_path, unprotect, user_sessions,
 };
@@ -227,6 +268,12 @@ mod other {
     }
     pub fn check_trusted_folder(_path: &Path) -> io::Result<()> {
         Ok(())
+    }
+    pub fn check_folder_entries(_dir: &Path) -> io::Result<()> {
+        Ok(())
+    }
+    pub fn create_dir_with_rules(path: &Path, _acl: DirAcl) -> io::Result<()> {
+        std::fs::create_dir(path)
     }
     pub fn on_fixed_drive(path: &Path) -> bool {
         path.is_absolute()

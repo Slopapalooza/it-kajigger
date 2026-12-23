@@ -62,7 +62,7 @@ function devicesReport(ctx: Ctx) {
   const rows = [...groups.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([name, ds]) => ({
     name, devices: ds.length, online: ds.filter((d) => d.online).length, offline_7d: 0, unhealthy: ds.filter((d) => d.health === "unhealthy").length,
     attention: ds.filter((d) => d.health === "attention").length,
-    compliance: Math.round((100 * ds.filter((d) => !d.patch_summary.failed).length) / ds.length),
+    compliance: Math.round((100 * ds.filter((d) => !d.patch_summary.failed).length) / ds.length), patch_unknown: 0, // the demo's devices all scanned lately
     patches_failed: ds.reduce((n, d) => n + d.patch_summary.failed, 0), reboot_pending: ds.filter((d) => d.reboot_pending).length, open_alerts: ds.reduce((n, d) => n + d.open_alerts, 0),
   }));
   const sum = (k: keyof (typeof rows)[number]) => rows.reduce((n, r) => n + Number(r[k]), 0);
@@ -72,11 +72,11 @@ function devicesReport(ctx: Ctx) {
     columns: [
       { key: "name", label: group === "os" ? "Operating system" : group === "role" ? "Role" : "Client", kind: "text" }, { key: "devices", label: "Devices", kind: "number" },
       { key: "online", label: "Online", kind: "number" }, { key: "unhealthy", label: "Unhealthy", kind: "number" }, { key: "attention", label: "Needs attention", kind: "number" },
-      { key: "compliance", label: "Patch compliance", kind: "percent" }, { key: "patches_failed", label: "Patches failed", kind: "number" },
+      { key: "compliance", label: "Patch compliance", kind: "percent" }, { key: "patch_unknown", label: "Updates not known", kind: "number" }, { key: "patches_failed", label: "Patches failed", kind: "number" },
       { key: "reboot_pending", label: "Restart pending", kind: "number" }, { key: "open_alerts", label: "Open alerts", kind: "number" },
     ],
     rows,
-    totals: { name: "Total", devices: total, online: sum("online"), unhealthy: sum("unhealthy"), attention: sum("attention"), compliance: total ? Math.round(rows.reduce((n, r) => n + r.compliance * r.devices, 0) / total) : 0, patches_failed: sum("patches_failed"), reboot_pending: sum("reboot_pending"), open_alerts: sum("open_alerts") },
+    totals: { name: "Total", devices: total, online: sum("online"), unhealthy: sum("unhealthy"), attention: sum("attention"), compliance: total ? Math.round(rows.reduce((n, r) => n + r.compliance * r.devices, 0) / total) : 0, patch_unknown: 0, patches_failed: sum("patches_failed"), reboot_pending: sum("reboot_pending"), open_alerts: sum("open_alerts") },
     notes: [],
   };
 }

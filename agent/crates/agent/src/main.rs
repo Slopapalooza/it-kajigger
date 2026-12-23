@@ -6,6 +6,7 @@
 mod backoff;
 mod bitlocker;
 mod choco;
+mod choco_first;
 mod choco_setup;
 mod cli;
 mod conditions;
