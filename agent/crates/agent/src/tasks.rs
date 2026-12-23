@@ -628,6 +628,49 @@ mod tests {
         }
     }
 
+    /// A day of a laptop that is opened for `awake` minutes every hour: at each waking it connects and sends an
+    /// inventory. Returns the antivirus reports with the number of the waking.
+    async fn a_day_in_pieces(source: &FakeSource, awake: i64) -> Vec<(i64, serde_json::Value)> {
+        let core = agent(source, |_| {});
+        let mut reports = Vec::new();
+        for waking in 1..=24 {
+            connect(&core);
+            core.send_inventory(&[Section::Antivirus]).await;
+            minutes(source, awake).await;
+            for message in sent(&core).await {
+                reports.push((waking, only_antivirus(&[message])));
+            }
+            core.set_connected(false);
+            source.sleep((60 - awake) * 60);
+        }
+        stop(&core);
+        reports
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_laptop_opened_for_minutes_at_a_time_reports_a_stopped_defender() {
+        // Opened for a quarter of an hour, for 20 minutes, and for 8.
+        for (awake, latest) in [(15, 2), (20, 2), (8, 4)] {
+            let reports = a_day_in_pieces(&FakeSource::new(&[silent()]), awake).await;
+            let first = reports.first().map(|r| r.0);
+            assert!(first.is_some_and(|w| w <= latest), "{awake} minutes: first reported at waking {first:?}");
+            assert!(reports.iter().all(|(_, report)| report["status"].is_null()));
+            assert_eq!(reports.last().map(|r| r.0), Some(24), "each inventory says so after that");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_defender_that_needs_minutes_after_each_waking_is_not_reported_as_silent() {
+        for awake in [8, 15, 20] {
+            let source = FakeSource::new(&[on()]).busy_after_waking(4 * 60);
+            let reports = a_day_in_pieces(&source, awake).await;
+            assert!(!reports.is_empty(), "{awake} minutes: its answer goes out");
+            for (waking, report) in reports {
+                assert_eq!(report["status"]["realtime_enabled"], true, "{awake} minutes, waking {waking}");
+            }
+        }
+    }
+
     /// A lapse of isolation is reported once, not at every five-minute refresh, and again after it held in between.
     #[test]
     fn a_lapse_of_isolation_is_reported_once() {

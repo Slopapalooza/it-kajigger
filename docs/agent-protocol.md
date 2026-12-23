@@ -927,8 +927,11 @@ takes one from the message only when its own lookup found it or it is the addres
 server's own network therefore keeps working at the server's private address, also after a restart.
 
 Two changes of address leave an isolated device without a way to the server until it can look the name up: one while the
-device is not connected, and one to a new private address. With `allow_dns` off, put DNS servers the devices can use on
-the allow list, or release them before such a change. Agents up to 0.1.43 ignore the message, and they find the server
+device is not connected, and one to a new private address. The same happens to a laptop that was isolated in the office
+at the server's private address and has since reached the server from home at the public one: the private address is
+closed, because it may belong to another computer later, so back in the office the laptop connects only if the public
+address works from inside. With `allow_dns` off, put DNS servers the devices can use in each of these networks on the
+allow list, or release them before such a change. Agents up to 0.1.43 ignore the message, and they find the server
 only by name: they need those DNS servers, or an isolated agent does not come back after its connection ends.
 
 Lockdown state survives reboots: the agent re-applies it at startup before connecting, whatever the firewall shows,
@@ -1032,9 +1035,10 @@ The agent checks these once a minute and sends an `event` with `kind: "condition
   `antivirus` section back, so a short outage does not replace good data. It asks for this section alone once more 20 to
   25 minutes later, whatever `agent.inventory_minutes` is, and sends the answer as it is: with `status: null` and
   `status_error` if Defender still does not answer. The question waits for a connection and survives a restart of the
-  agent; after a start or a sleep of the computer the 20 minutes begin again, because Defender may be starting too. The
-  section is sent at once when another antivirus is on. Agents up to 0.1.43 hold it back for as long as Defender does
-  not answer.
+  agent. Time asleep does not count: after waking, the agent waits for what was left, and at least 5 minutes. After a
+  start of the computer the 20 minutes begin again, because Defender starts too, so a computer that is always shut down
+  sooner never sends this report; the server shows its last one as overdue. The section is sent at once when another
+  antivirus is on. Agents up to 0.1.43 hold it back for as long as Defender does not answer.
 - The server notes when a device last reported its `antivirus` section. The report counts for two inventory intervals
   (`agent.inventory_minutes`) and two hours, four hours by default. After that the server shows the device's protection
   as not known, and the `av_health` condition raises an alert once the device has been connected for two hours: enough

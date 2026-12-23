@@ -2,8 +2,8 @@
 //!
 //! Defender does not answer for some minutes while it starts or updates itself. Such a report is held back: the server
 //! keeps the one it has. The agent asks once more after 20 minutes, whatever the inventory interval is, and what it gets
-//! then goes out as it is. Both answers come from one stretch in which the computer was awake: after a start or a sleep
-//! the 20 minutes begin again, because Defender may be starting again.
+//! then goes out as it is. After a start of the computer the 20 minutes begin again, because Defender starts again too.
+//! After a sleep they go on: a laptop that is opened for a quarter of an hour at a time must reach their end as well.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -18,6 +18,8 @@ const ASK_AGAIN_AFTER: i64 = 20 * 60;
 const SPREAD: i64 = 5 * 60;
 /// [`Silence::tick`] runs twice a minute. A gap of more seconds than this means that the computer slept.
 const ASLEEP: i64 = 5 * 60;
+/// After a sleep the second question comes this many seconds later at the earliest: Defender may be updating itself.
+const AFTER_WAKING: i64 = 5 * 60;
 
 /// An answer to the question about the antivirus.
 #[derive(Debug, Clone)]
@@ -81,11 +83,13 @@ impl Silence {
         silence
     }
 
-    /// Looks at the clock: after a sleep the wait begins again, and a clock that was set back does not make it longer.
+    /// Looks at the clock: the time asleep does not count as waiting, and a clock that was set back does not make the wait
+    /// longer.
     pub fn tick(&mut self, now: i64, again: &mut Option<i64>) {
         if let Some(at) = again {
-            if now.saturating_sub(self.seen) > ASLEEP {
-                *at = (*at).max(again_from(now));
+            let gap = now.saturating_sub(self.seen);
+            if gap > ASLEEP {
+                *at = at.saturating_add(gap).max(now.saturating_add(AFTER_WAKING));
             }
             if at.saturating_sub(now) > ASK_AGAIN_AFTER + SPREAD {
                 *at = again_from(now);
@@ -142,6 +146,9 @@ pub mod fake {
         /// The answers to come; the last one stays.
         answers: VecDeque<Option<Answer>>,
         asked: Vec<i64>,
+        /// When the computer last woke up, and how long Defender gives no answer after that.
+        woke: i64,
+        busy: i64,
     }
 
     /// A made-up computer with a clock of its own. Without answers every question fails.
@@ -168,6 +175,16 @@ pub mod fake {
         pub fn restart(&self, off: i64) {
             self.with(|i| (i.now, i.uptime) = (i.now + off, 60));
         }
+        /// The computer sleeps, and the agent with it.
+        pub fn sleep(&self, seconds: i64) {
+            self.pass(seconds);
+            self.with(|i| i.woke = i.now);
+        }
+        /// Defender gives no answer for the first `seconds` after each waking.
+        pub fn busy_after_waking(self, seconds: i64) -> FakeSource {
+            self.with(|i| (i.woke, i.busy) = (i.now, seconds));
+            self
+        }
         /// When the questions were asked.
         pub fn asked(&self) -> Vec<i64> {
             self.with(|i| i.asked.clone())
@@ -179,6 +196,9 @@ pub mod fake {
             Box::pin(async {
                 self.with(|i| {
                     i.asked.push(i.now);
+                    if i.now < i.woke + i.busy {
+                        return Ok(silent().expect("an answer"));
+                    }
                     let answer = if i.answers.len() > 1 {
                         i.answers.pop_front()
                     } else {
@@ -287,7 +307,7 @@ mod tests {
     }
 
     #[test]
-    fn after_a_start_or_a_sleep_defender_gets_its_time_again() {
+    fn after_a_start_of_the_computer_defender_gets_its_time_again() {
         // The computer was off for a night and has been up for a minute.
         let (_, mut again) = held_back();
         let morning = START + 14 * 60 * MINUTE;
@@ -295,15 +315,21 @@ mod tests {
         let at = again.expect("not lost");
         assert!((19 * MINUTE..=24 * MINUTE).contains(&(at - morning)), "{}", at - morning);
         assert!(silence.silent(morning + MINUTE, &mut again).is_some(), "it may only be starting");
+    }
 
-        // It slept for a night.
-        let (mut silence, mut again) = held_back();
-        awake(&mut silence, &mut again, START, START + 5 * MINUTE);
-        assert!(!silence.due(morning, &mut again));
-        let at = again.expect("not lost");
-        assert!((20 * MINUTE..=25 * MINUTE).contains(&(at - morning)), "{}", at - morning);
-        awake(&mut silence, &mut again, morning, at);
-        assert_eq!(silence.silent(at, &mut again), None);
+    #[test]
+    fn a_sleep_does_not_count_and_does_not_start_the_wait_again() {
+        let morning = START + 14 * 60 * MINUTE;
+        // Awake for 5 minutes, or for 19: the rest is left, but never less than 5 minutes.
+        for (before, least, most) in [(5, 15, 20), (19, 5, 6)] {
+            let (mut silence, mut again) = held_back();
+            awake(&mut silence, &mut again, START, START + before * MINUTE);
+            assert!(!silence.due(morning, &mut again));
+            let at = again.expect("not lost");
+            assert!((least * MINUTE..=most * MINUTE).contains(&(at - morning)), "{before}: {}", at - morning);
+            awake(&mut silence, &mut again, morning, at);
+            assert_eq!(silence.silent(at, &mut again), None);
+        }
     }
 
     #[test]
