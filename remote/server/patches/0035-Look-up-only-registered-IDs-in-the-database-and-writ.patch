@@ -1,0 +1,774 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:01:50 -0500
+Subject: [PATCH 35/37] Look up only registered IDs in the database, and write
+ registrations beside the loop
+
+hbbs looked up every ID it did not have in memory in its database, and
+waited for each new or changed registration to be written, in the one
+loop that serves every device and viewer.
+
+- hbbs reads the registered IDs into memory when it starts (as keyed
+  hashes, at most 1,000,000 of them, some 20 MB) and keeps the list
+  current when it adds or removes one. An ID that is not registered
+  costs no lookup, on UDP, TCP, and WebSocket alike. A registered ID is
+  read once, as before.
+- While the list is not complete (the file could not be read, or it has
+  more IDs than fit), every ID is looked up as before, so a registered
+  device is always found.
+- Once a minute hbbs checks whether another program wrote to the file,
+  and reads the IDs again if so. A removed row is noticed at its next
+  lookup.
+- A registration counts in memory at once. A task beside the loop writes
+  it to the file, each ID once however often it changed. When hbbs is
+  stopped, it takes up to 5 seconds to write what is left.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ docs/environment-variables.md |  10 +
+ src/database.rs               |  39 +++-
+ src/peer.rs                   | 417 ++++++++++++++++++++++++++++++----
+ src/rendezvous_server.rs      |  94 +++++++-
+ 4 files changed, 511 insertions(+), 49 deletions(-)
+
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index 468f03e..346afce 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -130,6 +130,16 @@ directory.
+ > queries; it is **not** read by the running server. Setting `DATABASE_URL` on a
+ > running server has no effect — use `DB_URL`.
+ 
++`hbbs` reads the registered IDs into memory when it starts and looks up only
++those in the file. A device it has read, or that has registered, stays in memory
++until `hbbs` restarts, and changes are written to the file a moment after the
++device got its answer.
++
++When you edit the file while `hbbs` runs, added rows count within a minute, and a
++removed row is noticed the next time its ID is looked up. For a device that
++`hbbs` already has in memory, an edit counts only after a restart. Stop `hbbs`
++before you replace the whole file.
++
+ ---
+ 
+ ## Logging
+diff --git a/src/database.rs b/src/database.rs
+index a4e43f4..4707905 100644
+--- a/src/database.rs
++++ b/src/database.rs
+@@ -33,6 +33,11 @@ impl deadpool::managed::Manager for DbPool {
+ #[derive(Clone)]
+ pub struct Database {
+     pool: Pool,
++    /// ITKJ: how often a registration was looked up and written, for the tests.
++    #[cfg(test)]
++    pub(crate) lookups: std::sync::Arc<std::sync::atomic::AtomicUsize>,
++    #[cfg(test)]
++    pub(crate) writes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+ }
+ 
+ #[derive(Default)]
+@@ -62,7 +67,13 @@ impl Database {
+             n,
+         );
+         let _ = pool.get().await?; // test
+-        let db = Database { pool };
++        let db = Database {
++            pool,
++            #[cfg(test)]
++            lookups: Default::default(),
++            #[cfg(test)]
++            writes: Default::default(),
++        };
+         db.create_tables().await?;
+         Ok(db)
+     }
+@@ -93,6 +104,8 @@ impl Database {
+     }
+ 
+     pub async fn get_peer(&self, id: &str) -> ResultType<Option<Peer>> {
++        #[cfg(test)]
++        self.lookups.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+         Ok(sqlx::query_as!(
+             Peer,
+             "select guid, id, uuid, pk, user, status, info from peer where id = ?",
+@@ -109,6 +122,8 @@ impl Database {
+         pk: &[u8],
+         info: &str,
+     ) -> ResultType<Vec<u8>> {
++        #[cfg(test)]
++        self.writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+         let guid = uuid::Uuid::new_v4().as_bytes().to_vec();
+         sqlx::query!(
+             "insert into peer(guid, id, uuid, pk, info) values(?, ?, ?, ?, ?)",
+@@ -123,6 +138,26 @@ impl Database {
+         Ok(guid)
+     }
+ 
++    /// ITKJ: at most `limit` of the registered IDs, in order, after the ID `after`
++    /// (`PeerMap::refresh_known`).
++    pub async fn ids_after(&self, after: &str, limit: i64) -> ResultType<Vec<String>> {
++        Ok(sqlx::query_scalar!(
++            "select id from peer where id > ? order by id limit ?",
++            after,
++            limit
++        )
++        .fetch_all(self.pool.get().await?.deref_mut())
++        .await?)
++    }
++
++    /// ITKJ: a number that changes when somebody else wrote to the database file: another
++    /// program, or another connection of this one (MAX_DATABASE_CONNECTIONS is 1 by default).
++    pub async fn data_version(&self) -> ResultType<i64> {
++        Ok(sqlx::query_scalar("pragma data_version")
++            .fetch_one(self.pool.get().await?.deref_mut())
++            .await?)
++    }
++
+     /// ITKJ: removes a registration (`PeerMap::prune_unheard`).
+     pub async fn delete_peer(&self, guid: &Vec<u8>) -> ResultType<()> {
+         sqlx::query!("delete from peer where guid = ?", guid)
+@@ -138,6 +173,8 @@ impl Database {
+         pk: &[u8],
+         info: &str,
+     ) -> ResultType<()> {
++        #[cfg(test)]
++        self.writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+         sqlx::query!(
+             "update peer set id=?, pk=?, info=? where guid=?",
+             id,
+diff --git a/src/peer.rs b/src/peer.rs
+index ec2e782..7e51386 100644
+--- a/src/peer.rs
++++ b/src/peer.rs
+@@ -3,12 +3,23 @@ use crate::database;
+ use hbb_common::{
+     bytes::Bytes,
+     log,
+-    rendezvous_proto::*,
+-    tokio::sync::{Mutex, RwLock},
++    tokio::{
++        self,
++        sync::{Mutex, Notify, RwLock},
++    },
+     ResultType,
+ };
+ use serde_derive::{Deserialize, Serialize};
+-use std::{collections::HashMap, collections::HashSet, net::SocketAddr, sync::Arc, time::Instant};
++use std::{
++    collections::hash_map::RandomState,
++    collections::HashMap,
++    collections::HashSet,
++    collections::VecDeque,
++    hash::BuildHasher,
++    net::SocketAddr,
++    sync::Arc,
++    time::{Duration, Instant},
++};
+ 
+ pub(crate) type IpBlockMap = HashMap<String, ((u32, Instant), (HashSet<String>, Instant))>;
+ type UserStatusMap = HashMap<Vec<u8>, Arc<(Option<Vec<u8>>, bool)>>;
+@@ -74,10 +85,113 @@ impl Default for Peer {
+ 
+ pub(crate) type LockPeer = Arc<RwLock<Peer>>;
+ 
++/// ITKJ: the most IDs `KnownIds` holds, in some 20 MB. Beyond it, IDs are looked up in the
++/// database as if there were no list.
++const KNOWN_IDS_MAX: usize = 1_000_000;
++/// ITKJ: IDs read from the database at once, so a registration that needs it never waits long.
++const KNOWN_IDS_PAGE: i64 = 5_000;
++/// ITKJ: how often hbbs checks whether somebody else wrote to the database file.
++const KNOWN_IDS_REFRESH: Duration = Duration::from_secs(60);
++
++/// ITKJ: which IDs may have a row in the database. Upstream looked up every ID it did not have in
++/// memory, in the loop that serves every device and viewer. Now an ID that is not in this list
++/// costs no lookup.
++///
++/// Every ID in the database is in the list. While that is not certain (it could not be read, or
++/// there are more than it holds), it says "maybe" for any ID, so a registered device is always
++/// found. An ID that is in the list without a row costs one lookup, which takes it out. The list
++/// holds a keyed 64-bit hash of each ID.
++struct KnownIds {
++    hasher: RandomState,
++    ids: std::sync::RwLock<KnownIdsState>,
++    max: usize,
++}
++
++#[derive(Default)]
++struct KnownIdsState {
++    ids: HashSet<u64>,
++    /// The whole database was read at least once.
++    loaded: bool,
++    /// An ID did not fit. Stays so until hbbs restarts.
++    overflowed: bool,
++}
++
++impl KnownIds {
++    fn new(max: usize) -> Self {
++        Self {
++            hasher: RandomState::new(),
++            ids: Default::default(),
++            max,
++        }
++    }
++
++    fn may_have(&self, id: &str) -> bool {
++        let state = self.ids.read().unwrap_or_else(|e| e.into_inner());
++        !state.loaded || state.overflowed || state.ids.contains(&self.hasher.hash_one(id))
++    }
++
++    /// Adds an ID, before its row is written. False when the list is full.
++    fn add(&self, id: &str) -> bool {
++        let hash = self.hasher.hash_one(id);
++        let mut state = self.ids.write().unwrap_or_else(|e| e.into_inner());
++        if state.ids.len() >= self.max && !state.ids.contains(&hash) {
++            if !state.overflowed {
++                state.overflowed = true;
++                log::warn!(
++                    "ITKJ more than {} IDs are registered: until hbbs restarts with fewer, it looks up each ID it does not have in memory in the database",
++                    self.max
++                );
++            }
++            return false;
++        }
++        state.ids.insert(hash);
++        true
++    }
++
++    /// Takes an ID out, after its row is gone.
++    fn remove(&self, id: &str) {
++        let hash = self.hasher.hash_one(id);
++        self.ids.write().unwrap_or_else(|e| e.into_inner()).ids.remove(&hash);
++    }
++
++    fn set_loaded(&self) {
++        self.ids.write().unwrap_or_else(|e| e.into_inner()).loaded = true;
++    }
++}
++
++/// ITKJ: IDs whose registration changed in memory and is not in the database yet, oldest first
++/// and each once, so there are never more than registrations in memory.
++#[derive(Default)]
++struct Unsaved {
++    queue: VecDeque<String>,
++    queued: HashSet<String>,
++}
++
++impl Unsaved {
++    fn push(&mut self, id: &str) {
++        if self.queued.insert(id.to_owned()) {
++            self.queue.push_back(id.to_owned());
++        }
++    }
++
++    fn pop(&mut self) -> Option<String> {
++        let id = self.queue.pop_front()?;
++        self.queued.remove(&id);
++        Some(id)
++    }
++}
++
+ #[derive(Clone)]
+ pub(crate) struct PeerMap {
+     map: Arc<RwLock<HashMap<String, LockPeer>>>,
+     pub(crate) db: database::Database,
++    known: Arc<KnownIds>,
++    /// ITKJ: the database's `data_version` when `known` was last read from it.
++    known_version: Arc<Mutex<Option<i64>>>,
++    unsaved: Arc<std::sync::Mutex<Unsaved>>,
++    unsaved_added: Arc<Notify>,
++    /// ITKJ: held while one registration is written or removed.
++    saving: Arc<Mutex<()>>,
+ }
+ 
+ impl PeerMap {
+@@ -97,13 +211,116 @@ impl PeerMap {
+             db
+         });
+         log::info!("DB_URL={}", db);
++        Self::open(&db, KNOWN_IDS_MAX).await
++    }
++
++    pub(crate) async fn open(db: &str, max_known: usize) -> ResultType<Self> {
+         let pm = Self {
+             map: Default::default(),
+-            db: database::Database::new(&db).await?,
++            db: database::Database::new(db).await?,
++            known: Arc::new(KnownIds::new(max_known)),
++            known_version: Default::default(),
++            unsaved: Default::default(),
++            unsaved_added: Default::default(),
++            saving: Default::default(),
+         };
++        pm.refresh_known().await;
+         Ok(pm)
+     }
+ 
++    /// ITKJ: starts the two tasks that work with the database beside the loop: one writes
++    /// changed registrations, one keeps `known` in step with the file.
++    pub(crate) fn spawn_database_tasks(&self) {
++        let pm = self.clone();
++        tokio::spawn(async move {
++            loop {
++                pm.unsaved_added.notified().await;
++                pm.save_changes().await;
++            }
++        });
++        let pm = self.clone();
++        tokio::spawn(async move {
++            loop {
++                tokio::time::sleep(KNOWN_IDS_REFRESH).await;
++                pm.refresh_known().await;
++            }
++        });
++    }
++
++    /// ITKJ: reads the registered IDs into `known`, unless nobody else wrote to the database
++    /// since the last time. It only adds: an ID whose row is gone is taken out by its next lookup.
++    async fn refresh_known(&self) {
++        let mut read_at = self.known_version.lock().await;
++        let read = async {
++            // Before the IDs, so that a change made meanwhile is seen the next time.
++            let version = self.db.data_version().await?;
++            if *read_at == Some(version) {
++                return Ok(());
++            }
++            let mut after = String::new();
++            loop {
++                let ids = self.db.ids_after(&after, KNOWN_IDS_PAGE).await?;
++                if !ids.iter().all(|id| self.known.add(id)) {
++                    break;
++                }
++                match ids.into_iter().last() {
++                    Some(last) => after = last,
++                    None => break,
++                }
++            }
++            self.known.set_loaded();
++            *read_at = Some(version);
++            ResultType::<()>::Ok(())
++        };
++        if let Err(err) = read.await {
++            log::warn!("ITKJ could not read the registered IDs, trying again in a minute: {err}");
++        }
++    }
++
++    /// ITKJ: writes every registration that changed to the database. When it returns, what had
++    /// changed before the call is written.
++    pub(crate) async fn save_changes(&self) {
++        loop {
++            // Before taking an ID: with nothing left, nobody else is still writing one either.
++            let _saving = self.saving.lock().await;
++            let next = self.unsaved.lock().unwrap_or_else(|e| e.into_inner()).pop();
++            let Some(id) = next else {
++                return;
++            };
++            self.save(&id).await;
++        }
++    }
++
++    async fn save(&self, id: &str) {
++        let Some(peer) = self.get_in_memory(id).await else {
++            return;
++        };
++        let (guid, uuid, pk, info) = {
++            let p = peer.read().await;
++            (
++                p.guid.clone(),
++                p.uuid.clone(),
++                p.pk.clone(),
++                serde_json::to_string(&p.info).unwrap_or_default(),
++            )
++        };
++        if guid.is_empty() {
++            self.known.add(id);
++            match self.db.insert_peer(id, &uuid, &pk, &info).await {
++                Err(err) => log::error!("db.insert_peer failed: {}", err),
++                Ok(guid) => peer.write().await.guid = guid,
++            }
++        } else {
++            match self.db.update_pk(&guid, id, &pk, &info).await {
++                Err(err) => log::error!("db.update_pk failed: {}", err),
++                Ok(()) => log::info!("pk updated instead of insert"),
++            }
++        }
++    }
++
++    /// Takes over a device's address, key, and uuid. ITKJ: in memory at once; the database
++    /// follows (`save_changes`), so a registration never waits for the disk in the loop that
++    /// serves every device and viewer.
+     #[inline]
+     pub(crate) async fn update_pk(
+         &mut self,
+@@ -113,7 +330,7 @@ impl PeerMap {
+         uuid: Bytes,
+         pk: Bytes,
+         ip: String,
+-    ) -> register_pk_response::Result {
++    ) {
+         log::info!(
+             "update_pk {} {:?} {} {}",
+             crate::itkj::printable_id(&id),
+@@ -121,36 +338,16 @@ impl PeerMap {
+             crate::itkj::printable_bytes(&uuid),
+             crate::itkj::printable_bytes(&pk)
+         );
+-        let (info_str, guid) = {
++        {
+             let mut w = peer.write().await;
+             w.socket_addr = addr;
+-            w.uuid = uuid.clone();
+-            w.pk = pk.clone();
++            w.uuid = uuid;
++            w.pk = pk;
+             w.last_reg_time = Instant::now();
+             w.info.ip = ip;
+-            (
+-                serde_json::to_string(&w.info).unwrap_or_default(),
+-                w.guid.clone(),
+-            )
+-        };
+-        if guid.is_empty() {
+-            match self.db.insert_peer(&id, &uuid, &pk, &info_str).await {
+-                Err(err) => {
+-                    log::error!("db.insert_peer failed: {}", err);
+-                    return register_pk_response::Result::SERVER_ERROR;
+-                }
+-                Ok(guid) => {
+-                    peer.write().await.guid = guid;
+-                }
+-            }
+-        } else {
+-            if let Err(err) = self.db.update_pk(&guid, &id, &pk, &info_str).await {
+-                log::error!("db.update_pk failed: {}", err);
+-                return register_pk_response::Result::SERVER_ERROR;
+-            }
+-            log::info!("pk updated instead of insert");
+         }
+-        register_pk_response::Result::OK
++        self.unsaved.lock().unwrap_or_else(|e| e.into_inner()).push(&id);
++        self.unsaved_added.notify_one();
+     }
+ 
+     #[inline]
+@@ -158,19 +355,29 @@ impl PeerMap {
+         let p = self.map.read().await.get(id).cloned();
+         if p.is_some() {
+             return p;
+-        } else if let Ok(Some(v)) = self.db.get_peer(id).await {
+-            let peer = Peer {
+-                guid: v.guid,
+-                uuid: v.uuid.into(),
+-                pk: v.pk.into(),
+-                // user: v.user,
+-                info: serde_json::from_str::<PeerInfo>(&v.info).unwrap_or_default(),
+-                // disabled: v.status == Some(0),
+-                ..Default::default()
+-            };
+-            let peer = Arc::new(RwLock::new(peer));
+-            self.map.write().await.insert(id.to_owned(), peer.clone());
+-            return Some(peer);
++        }
++        // ITKJ: no lookup for an ID that has no row (see `KnownIds`).
++        if !self.known.may_have(id) {
++            return None;
++        }
++        match self.db.get_peer(id).await {
++            Ok(Some(v)) => {
++                let peer = Peer {
++                    guid: v.guid,
++                    uuid: v.uuid.into(),
++                    pk: v.pk.into(),
++                    // user: v.user,
++                    info: serde_json::from_str::<PeerInfo>(&v.info).unwrap_or_default(),
++                    // disabled: v.status == Some(0),
++                    ..Default::default()
++                };
++                let peer = Arc::new(RwLock::new(peer));
++                // ITKJ: when somebody else read it at the same time, theirs stays: a change to
++                // it may be waiting to be written.
++                return Some(self.map.write().await.entry(id.to_owned()).or_insert(peer).clone());
++            }
++            Ok(None) => self.known.remove(id),
++            Err(_) => {}
+         }
+         None
+     }
+@@ -212,6 +419,7 @@ impl PeerMap {
+         };
+         let mut removed = 0;
+         for (id, peer) in candidates {
++            let _saving = self.saving.lock().await;
+             let guid = {
+                 let mut map = self.map.write().await;
+                 let Ok(p) = peer.try_read() else {
+@@ -225,8 +433,9 @@ impl PeerMap {
+                 p.guid.clone()
+             };
+             if !guid.is_empty() {
+-                if let Err(err) = self.db.delete_peer(&guid).await {
+-                    log::error!("db.delete_peer failed: {}", err);
++                match self.db.delete_peer(&guid).await {
++                    Err(err) => log::error!("db.delete_peer failed: {}", err),
++                    Ok(()) => self.known.remove(&id),
+                 }
+             }
+             removed += 1;
+@@ -255,7 +464,6 @@ fn is_unheard(p: &Peer, ttl: std::time::Duration, now: Instant) -> bool {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+-    use std::time::Duration;
+ 
+     #[test]
+     fn only_entries_this_run_made_and_never_heard_from_again_go() {
+@@ -274,4 +482,121 @@ mod tests {
+         assert!(!is_unheard(&made(false, false), day, created + day * 2));
+         assert!(MAX_DEVICE_UUID_LEN >= 64);
+     }
++
++    const INFO: &str = r#"{"ip":"198.51.100.1"}"#;
++
++    fn lookups(pm: &PeerMap) -> usize {
++        pm.db.lookups.load(std::sync::atomic::Ordering::SeqCst)
++    }
++
++    fn writes(pm: &PeerMap) -> usize {
++        pm.db.writes.load(std::sync::atomic::Ordering::SeqCst)
++    }
++
++    /// A database file with the devices 100000000 and up, as an earlier run left it.
++    async fn file_with_devices(dir: &tempfile::TempDir, count: usize) -> String {
++        let path = dir.path().join("peers.sqlite3").to_str().unwrap().to_owned();
++        let db = database::Database::new(&path).await.unwrap();
++        for i in 0..count {
++            db.insert_peer(&format!("{}", 100_000_000 + i), b"uuid", &[7u8; 32], INFO).await.unwrap();
++        }
++        path
++    }
++
++    async fn register(pm: &mut PeerMap, id: &str, pk: u8) {
++        let peer = pm.get_or(id).await;
++        let addr = "192.0.2.1:40000".parse().unwrap();
++        pm.update_pk(id.to_owned(), peer, addr, Bytes::from_static(b"uuid"), Bytes::from(vec![pk; 32]), "192.0.2.1".to_owned())
++            .await;
++    }
++
++    #[tokio::test]
++    async fn an_id_nobody_registered_costs_no_lookup() {
++        let dir = tempfile::tempdir().unwrap();
++        let path = file_with_devices(&dir, 3).await;
++        let pm = PeerMap::open(&path, KNOWN_IDS_MAX).await.unwrap();
++        for i in 0..10_000 {
++            assert!(pm.get(&format!("{}", 500_000_000 + i)).await.is_none());
++        }
++        assert_eq!(lookups(&pm), 0);
++        // A registered device: read once, then from memory.
++        for _ in 0..3 {
++            let peer = pm.get("100000001").await.unwrap();
++            assert_eq!(peer.read().await.info.ip, "198.51.100.1");
++        }
++        assert_eq!(lookups(&pm), 1);
++    }
++
++    #[tokio::test]
++    async fn a_registered_id_is_found_without_a_complete_list() {
++        let dir = tempfile::tempdir().unwrap();
++        let path = file_with_devices(&dir, 5).await;
++        // More IDs than the list holds.
++        let pm = PeerMap::open(&path, 2).await.unwrap();
++        for i in 0..5 {
++            assert!(pm.get(&format!("{}", 100_000_000 + i)).await.is_some(), "{i}");
++        }
++        // Never read.
++        assert!(KnownIds::new(2).may_have("100000000"));
++    }
++
++    #[tokio::test]
++    async fn changes_by_another_program_are_noticed() {
++        let dir = tempfile::tempdir().unwrap();
++        let path = file_with_devices(&dir, 1).await;
++        let pm = PeerMap::open(&path, KNOWN_IDS_MAX).await.unwrap();
++        let other = database::Database::new(&path).await.unwrap();
++        let added = other.insert_peer("200000000", b"uuid", &[7u8; 32], INFO).await.unwrap();
++        other.insert_peer("200000001", b"uuid", &[7u8; 32], INFO).await.unwrap();
++        pm.refresh_known().await;
++        assert!(pm.get("200000001").await.is_some());
++        // A row that is gone again: one lookup, then none.
++        other.delete_peer(&added).await.unwrap();
++        let before = lookups(&pm);
++        for _ in 0..3 {
++            assert!(pm.get("200000000").await.is_none());
++        }
++        assert_eq!(lookups(&pm), before + 1);
++    }
++
++    #[tokio::test]
++    async fn registrations_are_written_beside_the_loop() {
++        let dir = tempfile::tempdir().unwrap();
++        let path = file_with_devices(&dir, 0).await;
++        let mut pm = PeerMap::open(&path, KNOWN_IDS_MAX).await.unwrap();
++        // However often it changes, one entry waits, and nothing is written yet.
++        for pk in 0..10 {
++            register(&mut pm, "300000000", pk).await;
++        }
++        assert_eq!((lookups(&pm), writes(&pm)), (0, 0));
++        pm.save_changes().await;
++        assert_eq!(writes(&pm), 1);
++        register(&mut pm, "300000000", 42).await;
++        pm.save_changes().await;
++        assert_eq!(writes(&pm), 2);
++        // The next run finds the last state.
++        let next = PeerMap::open(&path, KNOWN_IDS_MAX).await.unwrap();
++        assert_eq!(next.get("300000000").await.unwrap().read().await.pk, vec![42u8; 32]);
++        // The tasks do the same by themselves.
++        pm.spawn_database_tasks();
++        register(&mut pm, "300000001", 1).await;
++        for _ in 0..500 {
++            if writes(&pm) == 3 {
++                break;
++            }
++            tokio::time::sleep(Duration::from_millis(10)).await;
++        }
++        pm.save_changes().await;
++        assert_eq!(writes(&pm), 3);
++        assert!(pm.db.get_peer("300000001").await.unwrap().is_some());
++        // Removed as never heard from: from the database and the list, and not written again.
++        register(&mut pm, "300000000", 43).await;
++        let later = Instant::now() + UNHEARD_REGISTRATION_TTL;
++        assert_eq!(pm.prune_unheard(UNHEARD_REGISTRATION_TTL, later).await, 2);
++        pm.save_changes().await;
++        let before = lookups(&pm);
++        assert!(pm.get("300000000").await.is_none());
++        assert_eq!(lookups(&pm), before);
++        assert!(pm.db.get_peer("300000000").await.unwrap().is_none());
++    }
+ }
+diff --git a/src/rendezvous_server.rs b/src/rendezvous_server.rs
+index a28c7e5..6ead25d 100644
+--- a/src/rendezvous_server.rs
++++ b/src/rendezvous_server.rs
+@@ -48,6 +48,8 @@ enum Data {
+ }
+ 
+ const REG_TIMEOUT: i64 = 30_000;
++/// ITKJ: how long hbbs takes at most to write changed registrations when it is stopped.
++const SAVE_ON_STOP_MS: u64 = 5_000;
+ type TcpStreamSink = SplitSink<Framed<TcpStream, BytesCodec>, Bytes>;
+ type WsSink = SplitSink<tokio_tungstenite::WebSocketStream<TcpStream>, tungstenite::Message>;
+ enum Sink {
+@@ -239,6 +241,8 @@ impl RendezvousServer {
+         let nat_port = port - 1;
+         let ws_port = port + 2;
+         let pm = PeerMap::new().await?;
++        pm.spawn_database_tasks();
++        let registrations = pm.clone();
+         log::info!("serial={}", serial);
+         let rendezvous_servers = get_servers(&get_arg("rendezvous-servers"), "rendezvous-servers");
+         let mut socket = create_udp_listener(bind_addr, port, rmem).await?;
+@@ -363,10 +367,15 @@ impl RendezvousServer {
+             }
+         };
+         let listen_signal = listen_signal();
+-        tokio::select!(
++        let res = tokio::select!(
+             res = main_task => res,
+             res = listen_signal => res,
+-        )
++        );
++        // ITKJ: registrations are written beside the loop; do not leave the last ones out.
++        if timeout(SAVE_ON_STOP_MS, registrations.save_changes()).await.is_err() {
++            log::warn!("ITKJ stopped before every changed registration was written");
++        }
++        res
+     }
+ 
+     async fn io_loop(
+@@ -2522,6 +2531,87 @@ mod tests {
+         assert!(signed_id_pk(String::new(), pk, &sk).len() > 32 + sign::SIGNATUREBYTES);
+     }
+ 
++    fn server_with(pm: PeerMap) -> RendezvousServer {
++        let (tx, _) = mpsc::unbounded_channel::<Data>();
++        RendezvousServer {
++            tcp_punch: Default::default(),
++            pm,
++            tx,
++            relay_servers: Default::default(),
++            relay_servers0: Default::default(),
++            rendezvous_servers: Default::default(),
++            inner: Arc::new(Inner {
++                serial: 0,
++                version: String::new(),
++                software_url: String::new(),
++                mask: None,
++                local_ip: String::new(),
++                sk: Some(sign::gen_keypair().1),
++            }),
++        }
++    }
++
++    fn register_pk(id: u32) -> BytesMut {
++        let mut msg = RendezvousMessage::new();
++        msg.set_register_pk(RegisterPk {
++            id: id.to_string(),
++            uuid: Bytes::from_static(b"uuid"),
++            pk: Bytes::from(vec![7u8; 32]),
++            ..Default::default()
++        });
++        BytesMut::from(&msg.write_to_bytes().unwrap()[..])
++    }
++
++    #[hbb_common::tokio::test]
++    async fn known_devices_register_among_many_unknown_ids() {
++        const DEVICES: u32 = 50;
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("peers.sqlite3").to_str().unwrap().to_owned();
++        let db = crate::database::Database::new(&path).await.unwrap();
++        for i in 0..DEVICES {
++            // Registered in an earlier run, from another address.
++            let id = (100_000_000 + i).to_string();
++            db.insert_peer(&id, b"uuid", &[7u8; 32], r#"{"ip":"198.51.100.1"}"#).await.unwrap();
++        }
++        let pm = PeerMap::open(&path, 1_000_000).await.unwrap();
++        let counts = pm.db.clone();
++        let mut rs = server_with(pm);
++        let mut socket = create_udp_listener(Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), 0, 0).await.unwrap();
++        // The answers go to two sockets of this test.
++        let device = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
++        device.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
++        let others = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
++        for i in 0..DEVICES {
++            for j in 0..100 {
++                // Each as if from an address of its own.
++                IP_BLOCKER.lock().await.remove("127.0.0.1");
++                rs.handle_udp(&register_pk(500_000_000 + i * 100 + j), others.local_addr().unwrap(), &mut socket, "")
++                    .await
++                    .unwrap();
++            }
++            IP_BLOCKER.lock().await.remove("127.0.0.1");
++            rs.handle_udp(&register_pk(100_000_000 + i), device.local_addr().unwrap(), &mut socket, "")
++                .await
++                .unwrap();
++            let mut buf = [0u8; 1024];
++            let n = device.recv(&mut buf).unwrap();
++            let answer = RendezvousMessage::parse_from_bytes(&buf[..n]).unwrap();
++            assert_eq!(
++                answer.register_pk_response().result.enum_value(),
++                Ok(register_pk_response::Result::OK),
++                "{i}"
++            );
++        }
++        // A device's answer over TCP names its ID too.
++        for i in 0..1_000 {
++            assert!(rs.get_pk("1", (700_000_000 + i).to_string()).await.is_empty());
++        }
++        assert!(!rs.get_pk("1", "100000000".to_owned()).await.is_empty());
++        // Each device was read once, nothing else was, and nothing was written on the way.
++        assert_eq!(counts.lookups.load(Ordering::SeqCst), DEVICES as usize);
++        assert_eq!(counts.writes.load(Ordering::SeqCst), 0);
++    }
++
+     #[hbb_common::tokio::test]
+     async fn udp_listener_uses_bind_address() {
+         let bind_addr = IpAddr::V4(Ipv4Addr::LOCALHOST);
