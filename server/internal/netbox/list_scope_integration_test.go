@@ -85,4 +85,41 @@ func TestClientListRoute(t *testing.T) {
 	if _, he := list(""); he == nil || he.Code != "netbox_other_tenant" {
 		t.Errorf("a record of another tenant: %v, want netbox_other_tenant", he)
 	}
+
+	// The summary counts only what NetBox can limit to the tenant.
+	devices := n.records["dcim/devices"]
+	n.records["dcim/devices"] = devices[:2] // devices are limited in every version
+	n.records["ipam/vlan-groups"] = []map[string]any{{"id": 18, "name": "Floor 1"}, {"id": 98, "name": "Lab"}}
+	n.records["tenancy/tenants"] = []map[string]any{{"id": tenant, "name": "NetBox list test"}}
+	counts := func(version string) map[string]any {
+		n.version = version
+		shared, err := NewClient(ctx, a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		shared.cache.invalidate("status")
+		rc := chi.NewRouteContext()
+		rc.URLParams.Add("id", strconv.FormatInt(clientID, 10))
+		req := httptest.NewRequest(http.MethodGet, "/?refresh=1", nil)
+		req = req.WithContext(context.WithValue(auth.WithUser(req.Context(), limited), chi.RouteCtxKey, rc))
+		rec := httptest.NewRecorder()
+		if err := m.summary(rec, req); err != nil {
+			t.Fatal(err)
+		}
+		var out struct{ Counts map[string]any }
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out.Counts
+	}
+	if got := counts("4.2.9"); got["dcim.devices"] != 2.0 || got["dcim.interfaces"] != nil || got["ipam.vlan-groups"] != nil {
+		t.Errorf("counts of an old NetBox: devices %v, interfaces %v, VLAN groups %v; want 2 and none", got["dcim.devices"], got["dcim.interfaces"],
+			got["ipam.vlan-groups"])
+	}
+	n.deaf = false
+	n.records["dcim/devices"] = devices
+	n.records["ipam/vlan-groups"] = []map[string]any{{"id": 18, "tenant": map[string]any{"id": tenant}}, {"id": 98, "tenant": map[string]any{"id": 9}}}
+	if got := counts("4.5.10"); got["dcim.devices"] != 2.0 || got["dcim.interfaces"] != 1.0 || got["ipam.vlan-groups"] != 1.0 {
+		t.Errorf("counts: devices %v, interfaces %v, VLAN groups %v; want 2, 1, and 1", got["dcim.devices"], got["dcim.interfaces"], got["ipam.vlan-groups"])
+	}
 }

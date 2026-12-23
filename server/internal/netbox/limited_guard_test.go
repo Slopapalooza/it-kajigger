@@ -10,7 +10,7 @@ import (
 )
 
 // fakeNetBox answers the few calls the write guard makes: field metadata for devices, object custom fields,
-// ownership counts for devices (11 is the tenant's), and contact assignments (contact 21 is assigned to tenant 7).
+// ownership of devices (11 is the tenant's), and contact assignments (contact 21 is assigned to tenant 7).
 func fakeNetBox(t *testing.T) *Client {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -39,8 +39,10 @@ func fakeNetBox(t *testing.T) *Client {
 			_, _ = w.Write([]byte(`{"count":2,"results":[
 				{"name":"main_device","type":{"value":"object"},"related_object_type":"dcim.device"},
 				{"name":"note","type":{"value":"text"},"related_object_type":null}]}`))
+		case r.URL.Path == "/api/dcim/devices/" && q.Get("id") == "11" && q.Get("tenant_id") == "7":
+			_, _ = w.Write([]byte(`{"count":1,"results":[{"id":11,"tenant":{"id":7}}]}`))
 		case r.URL.Path == "/api/dcim/devices/":
-			count(q.Get("id") == "11" && q.Get("tenant_id") == "7")
+			count(false)
 		case r.URL.Path == "/api/tenancy/contact-assignments/":
 			count(q.Get("contact_id") == "21" && q.Get("object_id") == "7" && q.Get("object_type") == tenantContentType)
 		default:

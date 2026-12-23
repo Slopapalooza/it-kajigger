@@ -12,24 +12,45 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"kajigger/internal/httpx"
 )
 
-// listNetBox stands in for NetBox's list endpoints. Like NetBox, it adds the values of a saved filter to those
+// listNetBox stands in for NetBox's status, list, and record endpoints. Like NetBox, it adds the values of a saved filter to those
 // already in the request, takes several values of one filter as "any of these", ignores filters it does not know, and
 // picks the fields of the answer from the last "fields", "omit", or "brief" given.
 type listNetBox struct {
+	mu      sync.Mutex                  // the summary asks for several types at once
 	records map[string][]map[string]any // endpoint -> records
 	saved   map[string]url.Values       // saved filters by id and by slug
 	deaf    bool                        // the tenant filter has no effect
+	version string                      // of NetBox; "" when its status cannot be read
 	sent    []url.Values                // the queries received
 }
 
 func (n *listNetBox) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
 	endpoint := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/"), "/")
+	if endpoint == "status" {
+		if n.version == "" {
+			http.Error(w, "{}", http.StatusInternalServerError)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"netbox-version": n.version})
+		return
+	}
 	records, ok := n.records[endpoint]
+	if app, model, id := cutPath(endpoint); !ok && id != "" {
+		for _, rec := range n.records[app+"/"+model] {
+			if jsonText(rec["id"]) == id {
+				_ = json.NewEncoder(w).Encode(rec)
+				return
+			}
+		}
+	}
 	if !ok {
 		http.NotFound(w, r)
 		return
@@ -81,6 +102,14 @@ func (n *listNetBox) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"count": len(results), "results": results})
 }
 
+// cutPath splits the path of one record ("dcim/devices/11"); id is "" for anything else.
+func cutPath(path string) (app, model, id string) {
+	if p := strings.Split(path, "/"); len(p) == 3 {
+		return p[0], p[1], p[2]
+	}
+	return "", "", ""
+}
+
 // shape returns the fields of a record that the request asked for.
 func shape(rec map[string]any, q url.Values) map[string]any {
 	last := func(key string) string {
@@ -126,6 +155,7 @@ func newListNetBox(t *testing.T) (*listNetBox, *Client) {
 	}
 	acme := url.Values{"tenant_id": {"9"}, "device_id": {"91"}, "assigned_object_id": {"91"}}
 	n := &listNetBox{
+		version: "4.5.10",
 		records: map[string][]map[string]any{
 			"dcim/devices":    {device(11, 7), device(12, 7), device(91, 9)},
 			"dcim/interfaces": {{"id": 13, "display": "eth0", "device": ref(11)}, {"id": 93, "display": "eth0", "device": ref(91)}},
@@ -201,7 +231,7 @@ func TestClientListsLeaveOutSavedFilters(t *testing.T) {
 }
 
 // A list of a type with a tenant fails when NetBox answers with a record of another one, whichever fields the caller
-// asked for. Records without a tenant, and types that have none, are listed as before.
+// asked for. A record whose tenant is null passes, and types without a tenant are listed as before.
 func TestRecordOfAnotherTenantFailsTheList(t *testing.T) {
 	n, c := newListNetBox(t)
 	n.deaf = true
@@ -242,9 +272,13 @@ func TestClientListsAskForTheTenant(t *testing.T) {
 		{"dcim/sites", "omit=tenant", "", ""},
 		{"ipam/vlans", "brief=true", "id,url,display,description,vid,name,status,tenant", ""},
 		{"dcim/racks", "brief=true&omit=tenant", "id,url,display,description,name,status,u_height,tenant", ""},
+		// Two devices can have a context of the same name, and two providers a circuit of the same number.
+		{"dcim/virtual-device-contexts", "brief=true", "id,url,display,description,name,device,status,identifier,tenant", ""},
+		{"circuits/circuits", "brief=true", "id,url,display,description,cid,provider,status,commit_rate,tenant", ""},
 	} {
 		n, c := newListNetBox(t)
 		n.records["dcim/sites"], n.records["dcim/racks"] = nil, nil
+		n.records["dcim/virtual-device-contexts"], n.records["circuits/circuits"] = nil, nil
 		if _, err := clientList(c, tc.endpoint, tc.query); err != nil {
 			t.Errorf("%s?%s: %v", tc.endpoint, tc.query, err)
 			continue
@@ -260,11 +294,13 @@ func TestClientListsAskForTheTenant(t *testing.T) {
 // Client-scoped lists take only the parameters named in listparams.go; the pages' own are all among them.
 func TestClientListParameters(t *testing.T) {
 	devices := byEndpoint["dcim/devices"]
-	for _, key := range []string{"export", "format", "saved_filter", "filters", "unknown", "unknown__n", ""} {
+	for _, key := range []string{"export", "format", "saved_filter", "filters", "auth_psk", "unknown", "unknown__n", ""} {
 		_, err := listQuery(url.Values{key: {"1"}}, devices, true)
 		var he *httpx.Error
 		if !errors.As(err, &he) || he.Status != http.StatusBadRequest || he.Code != "invalid" {
 			t.Errorf("%q: %v, want a refusal", key, err)
+		} else if !strings.Contains(he.Message, "parameter "+key+";") || !strings.Contains(he.Message, "docs/api/netbox.md") {
+			t.Errorf("%q: the message does not name it and the document: %s", key, he.Message)
 		}
 		if _, err := listQuery(url.Values{key: {"1"}}, devices, false); err != nil {
 			t.Errorf("%q on the global route: %v", key, err)
@@ -279,6 +315,17 @@ func TestClientListParameters(t *testing.T) {
 	names := []string{"q", "sort", "ordering", "limit", "offset", "brief", "fields", "omit", "site_id", "device_id", "virtual_machine_id",
 		"status", "role", "type", "kind", "protocol", "mode", "action", "term_side", "name__ic", "mask_length__gte", "serial__empty", "cf_contract",
 		"cf_contract__n", "changed_object_type", "changed_object_id", "assigned_object_type", "assigned_object_id"}
+	// Filters of NetBox 4.5.10 that no page uses but scripts may.
+	names = append(names, strings.Fields(`available_power cable_connector circuittermination_id console_port_count console_ports
+		console_server_port_count console_server_ports consoleport_id consoleserverport_id device_bay_count device_bays exporting_l2vpn
+		exporting_l2vpn_id fhrpgroup front_port_count front_port_id frontport_id has_virtual_device_context importing_l2vpn
+		importing_l2vpn_id interface_count interfaces inventory_item_count local_context_data module_bay_count module_bays
+		mounting_depth object_type_id outer_depth outer_height outer_unit outer_width owner_group owner_group_id parent_bay_id
+		pass_through_ports power_outlet_count power_outlets power_port_count power_ports powerfeed_id poweroutlet_id powerport_id
+		primary profile profile_id qinq_svlan_vid rear_port_count rearport_id rf_channel_frequency rf_channel_width termination_z_id
+		unit vc_position vc_priority vdc_identifier virtual_chassis_member_or_master virtual_chassis_member_or_master_id
+		virtual_circuit_termination_id virtual_disk_count vlan_translation_policy vlan_translation_policy_id wireless_lan_id
+		wireless_link_id`)...)
 	// The filters of the related-record tabs on detail pages.
 	src, err := os.ReadFile("../../../web/src/pages/netbox/related.ts")
 	if err != nil {

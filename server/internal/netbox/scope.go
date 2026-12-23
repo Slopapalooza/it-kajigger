@@ -138,7 +138,22 @@ func (s *scope) tenantStr() string { return strconv.FormatInt(s.tenant, 10) }
 // owns reports whether record id of type t belongs to the scope's tenant.
 func (s *scope) owns(ctx context.Context, t *ObjectType, id int64) (bool, error) {
 	switch t.Scope {
-	case ScopeTenant, ScopeTenantFilter:
+	case ScopeTenant:
+		// The answer's own tenant decides: a NetBox that does not know the tenant filter of this type ignores it.
+		items, _, err := s.c.List(ctx, t.Endpoint, url.Values{"id": {strconv.FormatInt(id, 10)}, "tenant_id": {s.tenantStr()},
+			"fields": {"id,tenant"}, "limit": {"1"}})
+		if err != nil || len(items) == 0 {
+			return false, err
+		}
+		obj, err := decodeObject(items[0])
+		if err != nil {
+			return false, err
+		}
+		return s.ownTenant(ctx, obj)
+	case ScopeTenantFilter:
+		if err := s.c.needComponentTenants(ctx); err != nil {
+			return false, err
+		}
 		n, err := s.c.Count(ctx, t.Endpoint, url.Values{"id": {strconv.FormatInt(id, 10)}, "tenant_id": {s.tenantStr()}})
 		return n > 0, err
 	case ScopeParent, ScopeSpecial:
@@ -158,11 +173,20 @@ func (s *scope) owns(ctx context.Context, t *ObjectType, id int64) (bool, error)
 	return false, nil // shared catalog records belong to no tenant
 }
 
+// ownTenant reports whether a record of a type with a tenant belongs to the scope's tenant. A record without the
+// tenant field comes from a NetBox that is too old to have it.
+func (s *scope) ownTenant(ctx context.Context, obj map[string]any) (bool, error) {
+	if _, ok := obj["tenant"]; !ok {
+		return false, s.c.tenantMissing(ctx)
+	}
+	return refID(obj, "tenant") == s.tenant, nil
+}
+
 // ownsObject is owns for a record that was already fetched in full.
 func (s *scope) ownsObject(ctx context.Context, t *ObjectType, id int64, obj map[string]any) (bool, error) {
 	switch t.Scope {
 	case ScopeTenant:
-		return refID(obj, "tenant") == s.tenant, nil
+		return s.ownTenant(ctx, obj)
 	case ScopeTenantFilter:
 		return s.owns(ctx, t, id)
 	case ScopeParent:
@@ -456,7 +480,7 @@ func (s *scope) guardRef(ctx context.Context, field, contentType string, id int6
 		if err != nil {
 			return err
 		}
-		if obj["tenant"] == nil {
+		if tenant, ok := obj["tenant"]; ok && tenant == nil {
 			return nil
 		}
 	}
@@ -752,14 +776,19 @@ var errOtherTenant = &httpx.Error{Status: http.StatusBadGateway, Code: "netbox_o
 
 // checkTenant fails a client's list when it holds a record of another tenant. The list was limited to the tenant, so
 // such a record means the limit did not work: leaving out only that record would hide it and make the total wrong. A
-// record without a tenant belongs to nobody else and passes.
-func (s *scope) checkTenant(t *ObjectType, items []json.RawMessage) error {
+// record whose tenant is null belongs to nobody else and passes. One without the field fails the list: NetBox is then
+// too old to limit this type to a tenant.
+func (s *scope) checkTenant(ctx context.Context, t *ObjectType, items []json.RawMessage) error {
 	for _, raw := range items {
 		obj, err := decodeObject(raw)
 		if err != nil {
 			return httpErr(&ConnError{Reason: "NetBox sent an unexpected response"})
 		}
-		if obj["tenant"] == nil || refID(obj, "tenant") == s.tenant {
+		own, err := s.ownTenant(ctx, obj)
+		if err != nil {
+			return err
+		}
+		if own || obj["tenant"] == nil {
 			continue
 		}
 		slog.Error("netbox: a client's list held a record of another tenant", "client_id", s.clientID, "tenant_id", s.tenant,
@@ -800,12 +829,15 @@ func (s *scope) list(ctx context.Context, t *ObjectType, q url.Values) (*listRes
 		if err != nil {
 			return nil, err
 		}
-		if err := s.checkTenant(t, res.Items); err != nil {
+		if err := s.checkTenant(ctx, t, res.Items); err != nil {
 			return nil, err
 		}
 		return res, nil
 
 	case ScopeTenantFilter:
+		if err := s.c.needComponentTenants(ctx); err != nil {
+			return nil, httpErr(err)
+		}
 		q.Set("tenant_id", s.tenantStr())
 		return one(false)
 
