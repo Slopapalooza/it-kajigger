@@ -17,7 +17,8 @@ import (
 	"kajigger/internal/compliance"
 )
 
-// session connects the device over the agent's own endpoint and returns how to end the connection.
+// session connects the device over the agent's own endpoint and returns how to end the connection. A connection that the
+// server no longer knows about (a restart) ends with the test.
 func (r *avReportRig) session() (hangUp func()) {
 	r.t.Helper()
 	key := fmt.Sprintf("kjd_%d_test", r.id)
@@ -32,6 +33,7 @@ func (r *avReportRig) session() (hangUp func()) {
 	_, _, err = ws.Read(r.ctx) // welcome: the connection is noted
 	mustDo(r.t, err)
 	r.conn = r.m.hub.get(r.id)
+	r.t.Cleanup(func() { _ = ws.CloseNow(); srv.Close() })
 	return func() {
 		r.t.Helper()
 		_ = ws.CloseNow()
@@ -39,7 +41,6 @@ func (r *avReportRig) session() (hangUp func()) {
 		for until := time.Now().Add(10 * time.Second); online && time.Now().Before(until); time.Sleep(20 * time.Millisecond) {
 			mustDo(r.t, r.m.a.DB.QueryRow(r.ctx, `select online from devices where id = $1`, r.id).Scan(&online))
 		}
-		srv.Close()
 		if online {
 			r.t.Fatal("the device still counts as online after its connection ended")
 		}
@@ -73,22 +74,26 @@ func (r *avReportRig) says(when, state, detail, report string, ago time.Duration
 	}
 }
 
+const (
+	was  = "Protected when last online, LAST"
+	none = "There is no current antivirus report"
+	good = "Microsoft Defender is on"
+)
+
 // A device that is switched off keeps the answer of a report that still counted at its last contact, until its first report
 // after it comes back is due. The times are the ones the server notes when a device connects and sends a heartbeat.
 func TestAntivirusAnswerWhileOffline(t *testing.T) {
 	r := newAvReportRig(t, "away", fmt.Sprintf(avConditionOnly, ""))
-	const was = "Protected when last online, LAST"
-	const none = "There is no current antivirus report"
 	hangUp := r.session()
 	r.report(avGood)
 	r.heartbeat()
-	r.says("online", "pass", "Microsoft Defender is on", "current", 0)
+	r.says("online", "pass", good, "current", 0)
 	hangUp()
 	r.says("just switched off", "pass", was, "current", 0)
 	r.later(15 * time.Hour)
 	r.says("the next morning", "pass", was, "kept", 15*time.Hour)
 
-	// It comes back: the answer and its date stay until the first report is due, also when the connection drops.
+	// It comes back: the answer and its date stay until the first report is due, also when it goes away again before that.
 	hangUp = r.session()
 	r.heartbeat()
 	r.says("back", "pass", was, "kept", 15*time.Hour)
@@ -97,12 +102,15 @@ func TestAntivirusAnswerWhileOffline(t *testing.T) {
 	}
 	r.later(30 * time.Minute)
 	hangUp()
-	r.says("switched off again without a report", "unknown", none, "waiting", 0)
+	r.says("switched off again without a report", "pass", was, "kept", 15*time.Hour+30*time.Minute)
+	r.later(8 * time.Hour)
 	hangUp = r.session()
 	r.heartbeat()
-	r.says("back again within the two hours", "pass", was, "kept", 15*time.Hour+30*time.Minute)
-	r.later(91 * time.Minute)
-	r.says("two hours after it first came back", "unknown", none, "waiting", 0)
+	r.says("back again", "pass", was, "kept", 23*time.Hour+30*time.Minute)
+	r.later(89 * time.Minute)
+	r.says("connected for almost two hours in all", "pass", was, "kept", 24*time.Hour+59*time.Minute)
+	r.later(2 * time.Minute)
+	r.says("connected for two hours in all", "unknown", none, "waiting", 0)
 	hangUp()
 	r.later(time.Hour)
 	r.says("switched off after that", "unknown", none, "waiting", 0)
@@ -112,7 +120,7 @@ func TestAntivirusAnswerWhileOffline(t *testing.T) {
 
 	// The next report settles it.
 	r.report(avGood)
-	r.says("after a report", "pass", "Microsoft Defender is on", "current", 0)
+	r.says("after a report", "pass", good, "current", 0)
 
 	// A report that is overdue while the device is online is not known, and stays so when the device is switched off.
 	r.later(5 * time.Hour)
@@ -142,4 +150,184 @@ func TestAntivirusAnswerWhileOffline(t *testing.T) {
 	r.says("29 days later", "fail", "When last online, LAST: Real-time protection is off", "kept", 29*24*time.Hour+15*time.Hour)
 	r.later(10 * time.Hour)
 	r.says("30 days later", "unknown", none, "waiting", 0)
+}
+
+// wake connects the device for d, with a heartbeat at the start, and ends the connection without a report.
+func (r *avReportRig) wake(d time.Duration) {
+	r.t.Helper()
+	hangUp := r.session()
+	r.heartbeat()
+	r.later(d)
+	hangUp()
+}
+
+// A laptop that wakes for a minute now and then during the night is still protected in the morning, as of the evening.
+func TestAntivirusAnswerWhileComputerWakes(t *testing.T) {
+	r := newAvReportRig(t, "wakes", fmt.Sprintf(avConditionOnly, ""))
+	hangUp := r.session()
+	r.report(avGood)
+	r.heartbeat()
+	hangUp()
+	r.later(5 * time.Hour)
+	away := 5 * time.Hour
+	for i := range 6 {
+		r.wake(time.Minute)
+		away += time.Minute
+		r.says(fmt.Sprintf("after wake-up %d", i+1), "pass", was, "kept", away)
+		r.later(90 * time.Minute)
+		away += 90 * time.Minute
+	}
+	r.says("in the morning", "pass", was, "kept", away)
+	hangUp = r.session()
+	r.heartbeat()
+	r.says("switched on", "pass", was, "kept", away)
+	if r.alert() != "" || r.health() != "healthy" {
+		t.Fatalf("switched on: alert %q, health %s", r.alert(), r.health())
+	}
+	r.report(avGood)
+	r.says("after its report", "pass", good, "current", 0)
+	hangUp()
+
+	// A report that arrives while it is awake for a moment is the new answer, with the date of that moment.
+	r.later(5 * time.Hour)
+	hangUp = r.session()
+	r.report(strings.Replace(avGood, `"realtime_enabled":true`, `"realtime_enabled":false`, 1))
+	r.later(time.Minute)
+	hangUp()
+	r.later(5 * time.Hour)
+	r.wake(time.Minute)
+	r.says("a report came during a wake-up", "fail", "When last online, LAST: Real-time protection is off", "kept", 5*time.Hour+2*time.Minute)
+
+	// The wake-ups do not move the 30 days either.
+	r.later(29 * 24 * time.Hour)
+	r.wake(time.Minute)
+	r.says("29 days later", "fail", "When last online, LAST: Real-time protection is off", "kept", 29*24*time.Hour+5*time.Hour+3*time.Minute)
+	r.later(19 * time.Hour)
+	r.wake(time.Minute)
+	r.says("30 days later", "unknown", none, "waiting", 0)
+}
+
+// The two hours for the first report are connected time, added up: many connections without a report use them up.
+func TestAntivirusAnswerEndsWithConnectedTime(t *testing.T) {
+	r := newAvReportRig(t, "sessions", fmt.Sprintf(avConditionOnly, ""))
+	evening := func() {
+		t.Helper()
+		hangUp := r.session()
+		r.report(avGood)
+		r.heartbeat()
+		hangUp()
+		r.later(15 * time.Hour)
+	}
+	evening()
+	r.wake(50 * time.Minute)
+	r.says("after the first 50 minutes", "pass", was, "kept", 15*time.Hour+50*time.Minute)
+	r.later(time.Hour)
+	r.wake(50 * time.Minute)
+	r.says("after the second 50 minutes", "pass", was, "kept", 17*time.Hour+40*time.Minute)
+	r.later(time.Hour)
+	hangUp := r.session()
+	r.heartbeat()
+	r.says("the third session begins", "pass", was, "kept", 18*time.Hour+40*time.Minute)
+	r.later(50 * time.Minute)
+	r.heartbeat()
+	r.says("in the third session", "unknown", none, "waiting", 0)
+	hangUp()
+	r.says("after the third session", "unknown", none, "waiting", 0)
+	r.later(10 * time.Hour)
+	r.wake(time.Minute)
+	r.says("after a wake-up", "unknown", none, "waiting", 0)
+	hangUp = r.session()
+	r.says("back once more", "unknown", none, "waiting", 0)
+	r.report(avGood)
+	r.says("after a report", "pass", good, "current", 0)
+	hangUp()
+
+	// Connections that end before a heartbeat count too: a policy can set the heartbeat to once an hour.
+	evening()
+	for i := range 13 {
+		hangUp := r.session()
+		r.later(10 * time.Minute)
+		hangUp()
+		if i == 10 {
+			r.says("connected for 110 minutes without a heartbeat", "pass", was, "kept", 16*time.Hour+50*time.Minute)
+		}
+	}
+	r.says("connected for 130 minutes without a heartbeat", "unknown", none, "waiting", 0)
+
+	// A restart of the server ends every connection without a word, and all devices connect again.
+	evening()
+	hangUp = r.session()
+	for i := range 3 {
+		r.later(50 * time.Minute)
+		r.heartbeat()
+		r.set(`online = false`)
+		hangUp = r.session()
+		state, detail, report, ago := "pass", was, "kept", 15*time.Hour+time.Duration(i+1)*50*time.Minute
+		if i == 2 {
+			state, detail, report = "unknown", none, "waiting"
+		}
+		r.says(fmt.Sprintf("restart %d", i+1), state, detail, report, ago)
+	}
+	hangUp()
+}
+
+// What was noted before does not carry over to where it does not belong.
+func TestAntivirusAnswerStartsAnew(t *testing.T) {
+	r := newAvReportRig(t, "anew", fmt.Sprintf(avConditionOnly, ""))
+
+	// A new device has no answer to keep.
+	r.set(`last_seen_at = null, online = false`)
+	r.wake(time.Minute)
+	r.later(5 * time.Hour)
+	r.says("a new device", "unknown", none, "waiting", 0)
+	r.wake(time.Minute)
+	r.says("a new device, back", "unknown", none, "waiting", 0)
+
+	// Back from an absence, it reports and then stops: the absence before that report no longer counts.
+	hangUp := r.session()
+	r.report(avGood)
+	r.heartbeat()
+	hangUp()
+	r.later(15 * time.Hour)
+	hangUp = r.session()
+	r.heartbeat()
+	r.later(10 * time.Minute)
+	r.report(avGood)
+	r.later(4*time.Hour + time.Minute)
+	r.heartbeat()
+	r.says("reported after it was back, and then no more", "unknown", none, "waiting", 0)
+	hangUp()
+	r.says("switched off after that", "unknown", none, "waiting", 0)
+	hangUp = r.session()
+	r.says("back after that", "unknown", none, "waiting", 0)
+
+	// Another computer is accepted as this device: it does not get the answer of the one before it.
+	r.report(avGood)
+	r.heartbeat()
+	hangUp()
+	r.later(15 * time.Hour)
+	r.wake(time.Minute)
+	r.says("before the other computer", "pass", was, "kept", 15*time.Hour+time.Minute)
+	r.set(`av = '{}', av_reported_at = null, av_report_due_at = now()`)
+	r.says("accepted", "unknown", none, "waiting", 0)
+	r.later(time.Minute)
+	hangUp = r.session()
+	r.heartbeat()
+	r.says("the other computer is connected", "unknown", none, "waiting", 0)
+	hangUp()
+	r.says("the other computer is away", "unknown", none, "waiting", 0)
+
+	// A last contact noted before the return does not add time.
+	hangUp = r.session()
+	r.report(avGood)
+	r.heartbeat()
+	hangUp()
+	r.later(15 * time.Hour)
+	r.wake(time.Minute)
+	r.set(`last_seen_at = av_back_at - interval '30 minutes'`)
+	r.says("away", "pass", was, "kept", 15*time.Hour+time.Minute)
+	hangUp = r.session()
+	r.later(121 * time.Minute)
+	r.says("two hours after that", "unknown", none, "waiting", 0)
+	hangUp()
 }

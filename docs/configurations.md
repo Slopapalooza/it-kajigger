@@ -194,18 +194,20 @@ antivirus is still on, so the device is **Not known**, never compliant, whatever
 A device that is switched off keeps the answer from when it was last online, with the date: "Protected when last online,
 Dec 22, 6:10 PM", or what was wrong then.
 
-- The report must still have counted when the device was last online. One that was overdue by then stays Not known.
+- The report must still have counted when the device was switched off. When it became overdue while the device was online,
+  the device stays Not known.
 - The answer stays for up to 30 days. When **Requirements** give a device less time offline, compliance stops counting it
   sooner.
-- When the device is back, the answer stays until its first report is due, two hours after it connects. A short connection
-  without a report never makes the answer last longer.
+- When the device is back, the answer and its date stay until its first report is due: after two hours of connected time.
+  A computer that wakes for a minute at night and sleeps again keeps its answer. These minutes add up, so two hours in all
+  without a report make the device Not known, until it reports.
 
 The **Antivirus** page, the device's **Antivirus** tab, and the compliance report say the same.
 
 | What the check says | What to do |
 |---|---|
 | Not known yet | Nothing: a device that has just enrolled, or whose antivirus does not answer yet, sends its first report within two hours of connecting. |
-| No current report, device offline | Nothing: the device reports when it is online again. Its last report was overdue already when it was last online, or that was more than 30 days ago. |
+| No current report, device offline | Nothing: the device reports when it is online again. It was online for two hours or more without one, or last sent one more than 30 days ago. |
 | No current report, device online | Look at the agent's log on the device. |
 | This version of the agent does not report it | Update the agent. Agents up to 0.1.43 do not report while Microsoft Defender is off, as it is beside another product. |
 | A product is installed, but Windows Server does not say whether it is on | Check it on the server, then excuse the device from the check. |

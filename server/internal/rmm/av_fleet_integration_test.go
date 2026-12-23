@@ -33,7 +33,7 @@ type avFleetCase struct {
 		Due       float64  // minutes from now
 		Seen      float64  // minutes since its last contact
 		Counted   *float64 // minutes since its last contact before it came back, at which the report counted
-		Back      *float64 // minutes since it came back from that
+		Back      *float64 // minutes since it came back from that, without the time it was away again
 		AV        json.RawMessage
 		Software  *string // the antivirus product in its software list
 		// SoftwareSeen is how many minutes ago that list came.

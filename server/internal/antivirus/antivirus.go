@@ -15,9 +15,10 @@ import (
 	"kajigger/internal/patching"
 )
 
-// FirstReport is how long a device may take to report after it connects. A device that was switched off comes back with an
-// overdue report, which says nothing about its antivirus until this has passed. When Defender does not answer yet, the
-// agent holds the first report back and asks again 20 to 25 minutes later, whatever the inventory interval is.
+// FirstReport is how long a device may take to report after it connects, in connected time. A device that was switched off
+// comes back with an overdue report, which says nothing about its antivirus until this has passed. When Defender does not
+// answer yet, the agent holds the first report back and asks again 20 to 25 minutes later, whatever the inventory interval
+// is.
 const FirstReport = 2 * time.Hour
 
 // What an overdue antivirus report means (OverdueSQL), as av_report_state in the API. docs/agent-protocol.md section 4.4.
@@ -80,15 +81,18 @@ const (
 )
 
 var (
-	// LastOnlineSQL is when the device was last online, if the answer is the one from then; null when the device is online
-	// and reports, and when the answer is not kept. It is kept for patching.KnownDays days when the report still counted at
-	// the device's last contact, and after the device came back until its first report is due. The server noted both times
-	// itself. A connection without a report never extends the answer: at that contact the report was overdue, and only the
-	// first return starts the time for the first report (NoteConnectedSQL).
+	// LastOnlineSQL is when the device was last online with a report that counted, if the answer is the one from then; null
+	// when the device is online and reports, and when the answer is not kept. The server noted all of these times itself.
+	//
+	// The answer is kept for patching.KnownDays days when the report still counted at the device's last contact. After the
+	// device came back it stays, with the same date, until the device has been connected for FirstReport in all, whether it is
+	// online or away again: computers wake for a minute at night, too short for a report. av_back_at is the time from which
+	// that is counted (NoteConnectedSQL). Connections without a report use it up and never extend the answer. A report makes
+	// it void: the next one is due later than FirstReport after it, so once that is overdue, the time has passed.
 	LastOnlineSQL = fmt.Sprintf(`(case when d.av_reported_at is null then null
-		when not d.online then case when d.last_seen_at <= d.av_report_due_at and d.last_seen_at > now() - interval '%[1]d days' then d.last_seen_at end
-		when d.av_report_due_at < now() and d.av_back_at > now() - interval '%[2]d seconds' and d.av_counted_at > now() - interval '%[1]d days'
-			then d.av_counted_at end)`, patching.KnownDays, int(FirstReport.Seconds()))
+		when not d.online and d.last_seen_at <= d.av_report_due_at then case when d.last_seen_at > now() - interval '%[1]d days' then d.last_seen_at end
+		when d.av_report_due_at < now() and case when d.online then now() else d.last_seen_at end < d.av_back_at + %[2]s
+			and d.av_counted_at > now() - interval '%[1]d days' then d.av_counted_at end)`, patching.KnownDays, firstReportSQL)
 
 	// AnswerStateSQL is StateSQL for the pages and compliance: Kept while the answer from the last contact stays.
 	AnswerStateSQL = `(case when d.av_report_due_at < now() and ` + LastOnlineSQL + ` is not null then '` + Kept + `' else ` + StateSQL + ` end)`
@@ -107,10 +111,18 @@ var (
 // thenSQL is an expression about now as of when the device was last online.
 func thenSQL(sql string) string { return strings.ReplaceAll(sql, "now()", LastOnlineSQL) }
 
+var firstReportSQL = fmt.Sprintf("interval '%d seconds'", int(FirstReport.Seconds()))
+
 // NoteConnectedSQL are the assignments that note, when a device connects, whether its report still counted at its last
-// contact. They read the row from before the connection, so they belong in the update that sets last_seen_at.
-const NoteConnectedSQL = `av_counted_at = case when last_seen_at <= av_report_due_at then last_seen_at else av_counted_at end,
-	av_back_at = case when last_seen_at <= av_report_due_at then now() else av_back_at end`
+// contact: then the time for its first report starts. While that time is not used up, a later connection goes on where the
+// last contact left it. They read the row from before the connection, so they belong in the update that sets last_seen_at.
+var NoteConnectedSQL = `av_counted_at = case when last_seen_at <= av_report_due_at then last_seen_at else av_counted_at end,
+	av_back_at = case when last_seen_at <= av_report_due_at then now()
+		when last_seen_at < av_back_at + ` + firstReportSQL + ` then now() - greatest(last_seen_at - av_back_at, interval '0') else av_back_at end`
+
+// NoteDisconnectedSQL is the assignment that adds the end of a connection to the connected time: from the last heartbeat,
+// which can be up to an hour old, to the last frame of any kind, $2 seconds ago.
+const NoteDisconnectedSQL = `av_back_at = av_back_at - greatest(now() - make_interval(secs => $2) - last_seen_at, interval '0')`
 
 // LastOnline writes when a device was last online, in the business time zone: "Dec 22, 6:10 PM". It is at most
 // patching.KnownDays days ago, so it needs no year.

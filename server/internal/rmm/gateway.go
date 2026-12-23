@@ -499,6 +499,7 @@ func (m *module) agentSocket(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	// Reader.
+	heard := time.Now()
 	for {
 		rctx, rcancel := context.WithTimeout(ctx, 3*heartbeatDefault+30*time.Second)
 		_, raw, err := ws.Read(rctx)
@@ -506,6 +507,7 @@ func (m *module) agentSocket(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			break
 		}
+		heard = time.Now()
 		jit.AgentFrame(c.deviceID) // the JIT in-use alert counts the time the agent was demonstrably connected
 		m.handleFrame(ctx, c, raw)
 	}
@@ -513,7 +515,7 @@ func (m *module) agentSocket(w http.ResponseWriter, r *http.Request) {
 	if m.hub.remove(c) {
 		// Use a fresh context: ctx is being canceled.
 		bg, bcancel := context.WithTimeout(context.Background(), 10*time.Second)
-		_, _ = m.a.DB.Exec(bg, `update devices set online = false where id = $1`, dev.ID)
+		_, _ = m.a.DB.Exec(bg, `update devices set online = false, `+antivirus.NoteDisconnectedSQL+` where id = $1`, dev.ID, time.Since(heard).Seconds())
 		m.ghostOffline(bg, dev.ID)
 		m.recomputeHealth(bg, dev.ID)
 		bcancel()
