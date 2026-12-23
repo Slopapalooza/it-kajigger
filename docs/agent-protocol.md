@@ -730,19 +730,20 @@ icacls "C:\ProgramData\chocolatey\lib" /reset /L
 ```
 
 If in doubt, the item is removed and Chocolatey installed again. When the message names the Chocolatey folder itself,
-`/reset` leaves it with the rules of `%ProgramData%`, where every user may add files, so a third command follows at once
-and gives it the rules Chocolatey's setup would:
+`/reset` would be wrong: until the next command, every user could add files to it and to every folder in it, as in
+`%ProgramData%`, and the agent does not look deeper than the items directly in the folder. So the second command replaces
+all rules with those Chocolatey's setup gives the folder, in one step. It works in Windows PowerShell, run as
+administrator, not in a command prompt:
 
 ```
 icacls "C:\ProgramData\chocolatey" /setowner "*S-1-5-32-544" /L
-icacls "C:\ProgramData\chocolatey" /reset /L
-icacls "C:\ProgramData\chocolatey" /inheritance:r /grant:r "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" /L
+$a = New-Object Security.AccessControl.DirectorySecurity; $a.SetSecurityDescriptorSddlForm('D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)', 'Access'); (Get-Item -LiteralPath 'C:\ProgramData\chocolatey').SetAccessControl($a)
 ```
 
-The commands also work when the account in the message was deleted. They change only the file or folder they name; what is inside follows where it inherits. Do not
-add `/T`: it goes through links to other folders and would change those too. What is deeper inside keeps its owner; when
-that is an account someone still uses, remove the item instead. On `logs`, `/reset` also takes away the right of users to
-write to Chocolatey's log.
+The commands also work when the account in the message was deleted. They change only the file or folder they name; what is
+inside follows where it inherits. Do not add `/T`: it goes through links to other folders and would change those too. What
+is deeper inside keeps its owner; when that is an account someone still uses, remove the item instead. On `logs`, `/reset`
+also takes away the right of users to write to Chocolatey's log.
 
 **The first installation of Chocolatey.** From agent 0.1.44 Chocolatey's folder is closed from the moment it exists:
 administrators and SYSTEM change it, users read it. Chocolatey's installer makes the folder first and closes it a moment

@@ -49,8 +49,7 @@ func TestSoftwareFailureReason(t *testing.T) {
 	// A refusal ends with the commands that repair the folder: all of them are shown.
 	folder := `C:\Program Files\Package tools\chocolatey`
 	refused := "Chocolatey at " + folder + `\choco.exe is not used: ` + folder + " can be changed by its owner S-1-5-21-1111111111-2222222222-3333333333-1001, who is not an administrator. " +
-		"Have an administrator look at what is in it. If all of it belongs to Chocolatey, run as administrator: icacls \"" + folder + `" /setowner "*S-1-5-32-544" /L, then icacls "` + folder + `" /reset /L, then at once icacls "` + folder +
-		`" /inheritance:r /grant:r "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" /L. If in doubt, remove it and install Chocolatey again. Then try again`
+		"Have an administrator look at what is in it. If all of it belongs to Chocolatey, run in Windows PowerShell as administrator: icacls \"" + folder + `" /setowner "*S-1-5-32-544" /L, then $a = New-Object Security.AccessControl.DirectorySecurity; $a.SetSecurityDescriptorSddlForm('D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)', 'Access'); (Get-Item -LiteralPath '` + folder + `').SetAccessControl($a). If in doubt, remove it and install Chocolatey again. Then try again`
 	if got := softwareFailureReason("7zip", "failed", refused, "", "0.1.44"); got != refused {
 		t.Errorf("a refusal with its repair: %q", got)
 	}

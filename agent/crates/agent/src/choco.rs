@@ -60,12 +60,14 @@ fn first_trusted(
 /// itself: what someone else could change has to be looked at first.
 ///
 /// An item in the folder gets the folder's own rules (`/reset`). The folder itself gets the rules Chocolatey's setup gives
-/// it, because the one above it lets every user add to it. Its old rules go first, also with `/reset`: naming the
-/// account to take away does not work once the account was deleted.
+/// it, all in one step. `/reset` would first give it, and every folder in it, the rules of the one above, which lets every
+/// user add files; what is added deeper inside in that moment would stay, and the agent judges only the items directly
+/// in the folder. No command names the account to take away: that does not work once the account was deleted.
 ///
-/// The commands change the one file or folder they name, never what is in it: whoever could change the item may have put
-/// a link to another folder there, and `/T` would go through it. `/L` is for an item that is a link itself. They work in
-/// a command prompt and in PowerShell, run as administrator.
+/// The commands change the one file or folder they name and what inherits from it: whoever could change the item may
+/// have put a link to another folder there, and `/T` would go through it. `/L` is for an item that is a link itself; the
+/// step for the folder does not go through links either. The commands for an item work in a command prompt and in
+/// PowerShell, the one for the folder only in Windows PowerShell. All need an administrator.
 fn repair_hint(root: &Path, e: &std::io::Error) -> String {
     let lower = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
     let Some(found) = ChangeableBy::of(e).filter(|c| lower(&c.path).starts_with(lower(root))) else {
@@ -73,15 +75,24 @@ fn repair_hint(root: &Path, e: &std::io::Error) -> String {
     };
     let item = found.path.display();
     let owner = format!(r#"icacls "{item}" /setowner "*S-1-5-32-544" /L"#);
-    let reset = format!(r#"icacls "{item}" /reset /L"#);
-    let commands = if lower(&found.path) == lower(root) {
-        let rules = r#""*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX""#;
-        format!(r#"{owner}, then {reset}, then at once icacls "{item}" /inheritance:r /grant:r {rules} /L"#)
+    let (place, commands) = if lower(&found.path) == lower(root) {
+        // In single quotes PowerShell takes everything as it is, except the quote itself.
+        let folder = item.to_string().replace('\'', "''");
+        let close = format!(
+            "$a = New-Object Security.AccessControl.DirectorySecurity; $a.SetSecurityDescriptorSddlForm('D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)', 'Access'); (Get-Item -LiteralPath '{folder}').SetAccessControl($a)"
+        );
+        (
+            "in Windows PowerShell as administrator",
+            format!("{owner}, then {close}"),
+        )
     } else {
-        format!("{owner}, then {reset}")
+        (
+            "as administrator",
+            format!(r#"{owner}, then icacls "{item}" /reset /L"#),
+        )
     };
     format!(
-        "Have an administrator look at what is in it. If all of it belongs to Chocolatey, run as administrator: {commands}. If in doubt, remove it and install Chocolatey again. Then try again"
+        "Have an administrator look at what is in it. If all of it belongs to Chocolatey, run {place}: {commands}. If in doubt, remove it and install Chocolatey again. Then try again"
     )
 }
 
@@ -1342,13 +1353,20 @@ mod tests {
             assert!(text.contains(&commands), "{text}");
             assert!(text.contains("If in doubt, remove it"), "{text}");
         }
-        // Not the folder itself: the one above it may let every user add files, so it gets its own rules after that.
-        let text = repair_hint(&dir, &ChangeableBy::new(&dir, owner.to_string()).into());
+        // Not the folder itself: the one above it may let every user add files, so it gets its own rules in one step.
+        let named = dir.join("the user's");
+        let text = repair_hint(&named, &ChangeableBy::new(&named, owner.to_string()).into());
+        let commands = format!(
+            r#"run in Windows PowerShell as administrator: icacls "{}" /setowner "*S-1-5-32-544" /L, then $a = New-Object "#,
+            named.display()
+        );
+        assert!(text.contains(&commands), "{text}");
         let close = format!(
-            r#"icacls "{0}" /reset /L, then at once icacls "{0}" /inheritance:r /grant:r "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" /L. "#,
-            dir.display()
+            "(Get-Item -LiteralPath '{}').SetAccessControl($a). If in doubt",
+            named.display().to_string().replace("the user's", "the user''s")
         );
         assert!(text.contains(&close), "{text}");
+        assert!(!text.contains("/reset"), "{text}");
         // Something above the folder, or another reason: no command for that.
         let above = ChangeableBy::new(dir.parent().expect("parent"), "Users (S-1-5-32-545)".to_string());
         for e in [above.into(), std::io::Error::other("is a link or junction")] {
@@ -1360,29 +1378,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Runs the commands of a repair text as they are. The first one needs an elevated prompt, which a test may not have.
+    /// Runs the commands of a repair text as they are, and calls `after` after each. `/setowner` needs an elevated prompt,
+    /// which a test may not have.
     #[cfg(windows)]
-    fn run_repair(text: &str) {
+    fn run_repair(text: &str, mut after: impl FnMut(&str)) {
         use std::os::windows::process::CommandExt;
-        let commands: Vec<String> = text
-            .match_indices("icacls ")
-            .map(|(at, _)| {
-                let rest = &text[at..];
-                let end = [", then ", ". If in doubt"].iter().filter_map(|e| rest.find(e)).min();
-                rest[..end.expect("the end of the command")].to_string()
-            })
-            .collect();
+        let (_, rest) = text.split_once(" as administrator: ").expect("the commands");
+        let (commands, _) = rest.split_once(". If in doubt").expect("the end of the commands");
+        let commands: Vec<&str> = commands.split(", then ").collect();
         assert!(commands.len() >= 2, "{text}");
         for command in commands {
-            let out = std::process::Command::new(crate::platform::system_program("cmd.exe"))
-                .raw_arg(format!("/d /s /c \"{command}\""))
-                .output()
-                .expect("icacls");
+            let run = if command.starts_with("icacls ") {
+                std::process::Command::new(crate::platform::system_program("cmd.exe"))
+                    .raw_arg(format!("/d /s /c \"{command}\""))
+                    .output()
+            } else {
+                std::process::Command::new(crate::platform::powershell_path())
+                    .args(["-NoProfile", "-NonInteractive", "-Command"])
+                    .arg(format!("$ErrorActionPreference = 'Stop'; {command}"))
+                    .output()
+            };
+            let out = run.expect("run");
             let said = String::from_utf8_lossy(&out.stderr);
             assert!(
                 out.status.success() || command.contains("/setowner"),
                 "{command}: {said}"
             );
+            after(command);
         }
     }
 
@@ -1432,14 +1454,17 @@ mod tests {
         link(&dir.join("extensions"), &closed);
         let someone = || "its owner S-1-5-21-1-2-3-1001".to_string();
         for item in ["helpers", "lib", "extensions"] {
-            run_repair(&repair_hint(
-                &dir,
-                &ChangeableBy::new(&dir.join(item), someone()).into(),
-            ));
+            let text = repair_hint(&dir, &ChangeableBy::new(&dir.join(item), someone()).into());
+            run_repair(&text, |_| {});
         }
-        // The folder itself: here `helpers` plays its part, because the two others are in the made-up one.
+        // The folder itself: here `helpers` plays its part, because the two others are in the made-up one. Then a link does.
         let root = dir.join("helpers");
-        run_repair(&repair_hint(&root, &ChangeableBy::new(&root, someone()).into()));
+        for folder in [&root, &dir.join("extensions")] {
+            run_repair(
+                &repair_hint(folder, &ChangeableBy::new(folder, someone()).into()),
+                |_| {},
+            );
+        }
         let after: Vec<String> = folders.iter().map(|f| rules_of(f)).collect();
         assert_eq!(after, before, "the rules of a folder behind a link");
         for made in [&root, &closed] {
@@ -1473,7 +1498,10 @@ mod tests {
         for folder in [&dir, &dir.join("lib")] {
             set_folder_rules(folder, &with_gone).expect("rules");
             assert!(rules_of(folder).contains(gone));
-            run_repair(&repair_hint(&dir, &ChangeableBy::new(folder, gone.to_string()).into()));
+            run_repair(
+                &repair_hint(&dir, &ChangeableBy::new(folder, gone.to_string()).into()),
+                |_| {},
+            );
             let now = rules_of(folder);
             assert!(!now.contains(gone), "{now}");
             if folder == &dir {
@@ -1484,6 +1512,35 @@ mod tests {
         }
         set_folder_rules(&dir, "D:P(A;OICI;FA;;;WD)").expect("rules");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_repair_of_the_folder_opens_nothing_in_between() {
+        use crate::platform::win::set_folder_rules;
+        // The folder above lets everyone add files and passes that down, as `%ProgramData%` does.
+        let everyone = "D:P(A;OICI;FA;;;WD)";
+        let above = made_up_folder();
+        set_folder_rules(&above, everyone).expect("rules");
+        let root = above.join("the user's chocolatey");
+        let folders = [root.clone(), root.join("extensions"), root.join("extensions").join("x")];
+        std::fs::create_dir_all(&folders[2]).expect("mkdir");
+        let open = |folder: &PathBuf| rules_of(folder).contains(";;;WD)");
+        assert!(folders.iter().all(open), "open at first");
+        let someone = "its owner S-1-5-21-1-2-3-1001".to_string();
+        let text = repair_hint(&root, &ChangeableBy::new(&root, someone).into());
+        run_repair(&text, |_| {});
+        assert!(!folders.iter().any(open), "closed, with what is inside");
+        // The same again on the closed folder: no command opens anything on its way.
+        run_repair(&text, |command| {
+            for folder in &folders {
+                assert!(!open(folder), "{} is open after {command}", folder.display());
+            }
+        });
+        for made in &folders {
+            set_folder_rules(made, everyone).expect("rules");
+        }
+        let _ = std::fs::remove_dir_all(&above);
     }
 
     #[test]
