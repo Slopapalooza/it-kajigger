@@ -10,15 +10,14 @@ import { DevicePickerDialog, deviceLabel, type PickedDevice } from "@/pages/auto
 import { Ago } from "@/pages/rmm/parts";
 import { BUILT_IN_DEFAULTS, useBackupSettings, type BackupSettings } from "./Settings";
 import {
-  browserZone, CHANNEL, monitorInput, SEVERITIES, TimeZoneSelect, useSources, type BackupMonitor, type BackupSource, type Channel, type DeviceBackupJobs,
-  type Schedule,
+  browserZone, CHANNEL, monitorInput, OnePer, SEVERITIES, TimeZoneSelect, useSources, type BackupMonitor, type BackupSource, type Channel, type DeviceBackupJobs,
+  type Schedule, WEEKDAYS,
 } from "./shared";
 
 type Form = ReturnType<typeof monitorInput> & { client_id: number | null; snmp_community?: string };
 type DeviceRef = { id: number; name: string };
 
 const PLATFORMS = ["Windows", "Linux", "Appliance", "Cloud", "Any"];
-const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
 /** A new monitor, with the alert defaults from Administration > Backup monitoring. */
 function blank(clientId: number | null, settings?: BackupSettings): Form {
@@ -220,10 +219,14 @@ export function MonitorForm({ open, onClose, monitor, prefill, unmatchedId, onSa
               <Input value={form.name} maxLength={200} required onChange={(e) => set({ name: e.target.value })} placeholder="File server nightly" />
             </Field>
             <Field label={src?.job_label ?? "Job"} hint={src?.job_hint ?? "The job as the product names it."}
-              help="Empty watches every job. * stands for any text, as in Nightly*. Case does not matter.">
+              help="Empty watches every job. * stands for any text, as in Nightly*. Case does not matter. With several jobs, the monitor is as healthy as its worst one.">
               <Input value={form.job_match} maxLength={200} onChange={(e) => set({ job_match: e.target.value })} placeholder="Every job" />
             </Field>
           </div>
+          {/* Only the preset's rules have a known gap; a monitor's own rules say their part on the Rules tab. */}
+          {(["email", "webhook", "snmp"] as const).map((c) => (
+            <OnePer key={c} text={form[`${c}_enabled`] && supports(c) && !form.rules?.[c] ? src?.one_per?.[c] : undefined} />
+          ))}
         </Section>
 
         {src && (
@@ -320,7 +323,7 @@ export function MonitorForm({ open, onClose, monitor, prefill, unmatchedId, onSa
           </Section>
         )}
 
-        <Section title="When a result is due" help="A due result that does not arrive counts as missed.">
+        <Section title="When a result is due" help="A due result that does not arrive counts as missed. With several jobs, a result of any of them will do; a job can have a due time of its own on the monitor's Overview.">
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
             <Field label="Expect results">
               <Select value={schedule.type} onChange={(e) => {

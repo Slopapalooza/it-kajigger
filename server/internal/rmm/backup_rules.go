@@ -47,6 +47,11 @@ type backupRuleSet struct {
 	JobField     string       `json:"job_field,omitempty"`     // fields separated by | : the first that is set
 	JobPattern   string       `json:"job_pattern,omitempty"`   // optional; group 1 (or the whole match) is the job
 	MessageField string       `json:"message_field,omitempty"` // fields separated by |
+	// PartField and PartPattern read what tells jobs with one name apart: the task, plan, or computer the message names.
+	// In PartField a comma joins fields that all count; the groups of PartPattern are joined as well. The job match does
+	// not look at it. PartField null: not set, so the preset's counts while the job is read as in the preset.
+	PartField   *string `json:"part_field,omitempty"`
+	PartPattern string  `json:"part_pattern,omitempty"`
 }
 
 var backupRuleOps = map[string]bool{"contains": true, "not_contains": true, "equals": true, "matches": true, "present": true, "absent": true}
@@ -194,6 +199,14 @@ func (rs *backupRuleSet) validate() error {
 			return fmt.Errorf("the job pattern is not a valid regular expression")
 		}
 	}
+	if rs.PartPattern != "" {
+		if _, err := ruleRegex(rs.PartPattern); err != nil {
+			return fmt.Errorf("the pattern that tells jobs with one name apart is not a valid regular expression")
+		}
+	}
+	if rs.PartField != nil && len(*rs.PartField) > 200 {
+		return fmt.Errorf("the fields that tell jobs with one name apart are at most 200 characters")
+	}
 	return nil
 }
 
@@ -203,13 +216,17 @@ type backupOutcome struct {
 	Ignored bool   `json:"ignored"`
 	Reason  string `json:"reason"` // which rule decided, in words
 	Job     string `json:"job"`
+	Part    string `json:"part"` // what tells the job apart from others with its name; "" when the message has nothing
 	Message string `json:"message"`
 	// Explicit is true when a rule (not Otherwise) gave the status.
 	Explicit bool `json:"explicit"`
 }
 
+// unread says that no rule recognized the message, so it counts as a warning although it does not say how a backup went.
+func (o *backupOutcome) unread() bool { return o.Status == "warning" && !o.Explicit }
+
 func (rs *backupRuleSet) evaluate(in *backupInput) backupOutcome {
-	out := backupOutcome{Job: rs.job(in), Message: trimRunes(strings.TrimSpace(firstLine(in.get(rs.MessageField))), 1000)}
+	out := backupOutcome{Job: rs.job(in), Part: rs.part(in), Message: trimRunes(strings.TrimSpace(firstLine(in.get(rs.MessageField))), 1000)}
 	for _, r := range rs.Only {
 		if !r.match(in) {
 			out.Ignored, out.Reason = true, "Not a backup result: needs "+r.String()
@@ -259,6 +276,57 @@ func (rs *backupRuleSet) job(in *backupInput) string {
 		}
 	}
 	return trimRunes(strings.TrimSpace(firstLine(v)), 200)
+}
+
+// part is what tells the message's job apart from others with its name; "" when the message has nothing for it.
+func (rs *backupRuleSet) part(in *backupInput) string {
+	if rs.PartField == nil {
+		return ""
+	}
+	var values []string
+	for _, f := range strings.Split(*rs.PartField, ",") {
+		if v := in.get(f); v != "" {
+			if rs.PartPattern == "" {
+				v = firstLine(v)
+			}
+			values = append(values, strings.TrimSpace(v))
+		}
+	}
+	part := strings.Join(values, ", ")
+	if rs.PartPattern != "" {
+		re, err := ruleRegex(rs.PartPattern)
+		if err != nil {
+			return ""
+		}
+		m := re.FindStringSubmatch(part)
+		if len(m) == 1 {
+			part = m[0]
+		} else {
+			var groups []string
+			for i := 1; i < len(m); i++ {
+				if g := strings.TrimSpace(m[i]); g != "" {
+					groups = append(groups, g)
+				}
+			}
+			part = strings.Join(groups, " ")
+		}
+	}
+	part = trimRunes(strings.TrimSpace(firstLine(part)), 200)
+	if strings.EqualFold(part, rs.job(in)) {
+		return ""
+	}
+	return part
+}
+
+// withPreset gives rules that were saved without a word on what tells jobs apart what the preset uses for it, as long
+// as they read the job the way the preset does.
+func (rs *backupRuleSet) withPreset(preset *backupRuleSet) *backupRuleSet {
+	if rs == nil || preset == nil || rs.PartField != nil || rs.JobField != preset.JobField || rs.JobPattern != preset.JobPattern {
+		return rs
+	}
+	c := *rs
+	c.PartField, c.PartPattern = preset.PartField, preset.PartPattern
+	return &c
 }
 
 // jobMatches compares a reported job with a monitor's job match: "" matches anything, * is a wildcard, and case is
@@ -544,6 +612,12 @@ func textTrapInput(text, source string) *backupInput {
 		k, v = strings.TrimPrefix(strings.TrimSpace(k), "."), strings.TrimSpace(v)
 		if k == oidTrap || strings.EqualFold(k, "trap") {
 			b.set("trap", strings.TrimPrefix(v, "."))
+			continue
+		}
+		if strings.EqualFold(k, "source") {
+			if b.get("source") == "" {
+				b.set("source", v)
+			}
 			continue
 		}
 		b.set(k, v)
