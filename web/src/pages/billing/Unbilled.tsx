@@ -205,7 +205,7 @@ function ClientSection({ rollup, tickets, materials, currency, canWrite, resolve
                     <td className="max-w-0 px-3 py-2.5">
                       <Link to={href} className={cx("block truncate hover:text-brand-700", on ? "text-ink-900" : "text-ink-400")}>{t.subject}</Link>
                       {t.work_types.length > 1 || (t.work_types[0] && Number(t.work_types[0].rate) !== Number(t.rate)) ? <span className="block truncate text-[12px] text-ink-500">{types}</span> : null}
-                      {t.bill_by_hand && <span className="block text-[12px] text-amber-700">An agreement covered this labor after its end. Automatic billing leaves it out; bill it here if the client owes it.</span>}
+                      {t.bill_by_hand && <span className="block text-[12px] text-amber-700">An agreement covered or may include this labor. Automatic billing leaves it out; bill it here if the client owes it.</span>}
                     </td>
                     <td className="px-3 py-2.5">{t.status ? <StatusBadge value={t.status} tones={ticketStatusTone} /> : null}</td>
                     <td className="px-3 py-2.5 text-right whitespace-nowrap tabular-nums">{fmtMinutes(t.minutes)}</td>

@@ -453,6 +453,7 @@ function agreementRow(a: Row): Row {
     ...rest, client_name: clientName(a.client_id), starts_on: D(a.starts_on), ends_on: D(a.ends_on), next_bill_on: D(a.next_bill_on), last_billed_on: D(a.last_billed_on),
     device_count: devices.filter((d) => d.client_id === a.client_id).length, contact_count: contacts.filter((c) => c.client_id === a.client_id && !c.archived_at).length,
     period_amount: money(periodCents(a)), invoice_count: invoices.filter((i) => i.agreement_id === a.id).length,
+    invoiced_through: a.last_billed_on ? D(addDays(a.next_bill_on, -1)) : null,
     still_covering: a.status === "ended" && a.covers_time && !!a.ends_on && a.ends_on > today() && (a.next_bill_on ?? a.starts_on) <= a.ends_on,
   };
 }

@@ -22,6 +22,7 @@ type Agreement = {
   frequency: "monthly" | "quarterly" | "annual"; next_bill_on: string | null; last_billed_on: string | null; auto_send: boolean; autopay: boolean;
   covers_time: boolean; covered_work_type_ids: number[]; included_minutes: number | null; notes: string | null;
   device_count: number; contact_count: number; period_amount: number; invoice_count: number;
+  invoiced_through: string | null; // the last day that an invoice covers
   still_covering: boolean; // ended early with a later end date: not billed, but covers labor until then
   items?: (Omit<Item, "quantity" | "unit_price"> & { quantity: number; unit_price: number })[];
   usage?: { period_start: string; period_end: string; included_minutes: number | null; covered_minutes: number; billable_minutes: number };
@@ -68,9 +69,9 @@ function AgreementEditor({ open, onClose, agreement, clientId, onSaved }: { open
   const savedMethod = client.data?.autopay_method ?? null;
   const mailReady = useBillingSettings().data?.mail_configured;
   const set = (p: Partial<Form>) => setForm({ ...form, ...p });
-  const saved = agreement && { status: agreement.status, ends_on: agreement.ends_on ? dateInput(agreement.ends_on) : "" };
+  const saved = agreement && { status: agreement.status, ends_on: agreement.ends_on ? dateInput(agreement.ends_on) : "", invoiced_through: agreement.invoiced_through ? dateInput(agreement.invoiced_through) : "" };
   const setStatus = (status: Form["status"]) => set({ status, ends_on: endDateFor(status, saved, form, todayInput()) });
-  const ending = endNote(saved, form, todayInput());
+  const ending = endNote(saved, form, todayInput(), fmtDay);
   const setItem = (i: number, p: Partial<Item>) => set({ items: form.items.map((it, j) => (j === i ? { ...it, ...p } : it)) });
   const submit = async (e: FormEvent) => {
     e.preventDefault();
