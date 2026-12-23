@@ -103,7 +103,8 @@ func TestComplianceAndDeviceReportAgreeOnUpdates(t *testing.T) {
 				q(`insert into device_patches(device_id, update_id, kind, title, severity, category, status, detected_at, missing_since)
 					values($1, 'u', 'os', 'An update', $2, $3, $4, now() - interval '60 days', now() - interval '60 days')`, deviceID, c.severity, c.category, c.status)
 			}
-			tot := run("devices")["totals"].(map[string]any)
+			health := run("devices")
+			tot := health["totals"].(map[string]any)
 			device := map[bool]string{true: "Yes", false: "No"}[tot["patch_compliance_pct"] == 100.0]
 			if tot["patch_unknown"] == 1.0 {
 				device = "Not known"
@@ -112,6 +113,10 @@ func TestComplianceAndDeviceReportAgreeOnUpdates(t *testing.T) {
 			got := report["rows"].([]any)[0].(map[string]any)["updates"]
 			if got != c.want || device != c.want {
 				t.Errorf("%s, %d days offline allowed: compliance says %v, the device report %s, want %s", c.name, offlineDays, got, device, c.want)
+			}
+			blockedNow := map[bool]int{true: 1}[c.status == "rejected"]
+			if notes := fmt.Sprint(health["notes"]); !strings.Contains(notes, fmt.Sprintf("Blocked updates do not count (blocked now: %d).", blockedNow)) {
+				t.Errorf("%s: the notes of the device report say %s", c.name, notes)
 			}
 			notes := fmt.Sprint(report["notes"])
 			if says := strings.Contains(notes, "Blocked updates do not count (blocked now: 1 on 1 of the devices)."); says != (c.status == "rejected") {

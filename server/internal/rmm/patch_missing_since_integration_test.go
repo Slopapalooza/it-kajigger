@@ -61,6 +61,14 @@ func TestMissingSinceAcrossReplacedUpdates(t *testing.T) {
 			t.Errorf("%s: %s (%s), want %s (%s)", when, r.State, r.Detail, state, detail)
 		}
 	}
+	// An optional preview of the next month's update, as Windows Update lists it: without a rating.
+	preview := func(id, month string) update {
+		return update{id, month + " Cumulative Update Preview for Windows 11 Version 24H2 for x64-based Systems (KB507000" + id[len(id)-1:] + ") (26100.710" + id[len(id)-1:] + ")", "unspecified", "updates"}
+	}
+	status := func(status string) {
+		t.Helper()
+		mustExec(t, ctx, a.DB, `update device_patches set status = $2 where device_id = $1 and status <> 'installed'`, deviceID, status)
+	}
 	oct, nov, dec := monthly("month-1", "2026-10"), monthly("month-2", "2026-11"), monthly("month-3", "2026-12")
 	for _, c := range []struct {
 		name string
@@ -109,6 +117,37 @@ func TestMissingSinceAcrossReplacedUpdates(t *testing.T) {
 			report("complete", nil, nov)
 			later(3)
 			expect("after 16 days", compliance.Fail, "1 critical or important update has been missing for 16 days")
+		}},
+		{"a preview is listed between the monthly updates", func() {
+			report("complete", nil, oct)
+			later(10)
+			report("complete", nil, preview("preview-1", "2026-10"))
+			expect("nothing that counts is listed", compliance.Pass, "")
+			later(10)
+			status("rejected") // as a policy that blocks optional updates does
+			report("complete", nil, nov)
+			expect("after 20 days", compliance.Fail, "1 critical or important update has been missing for 20 days")
+			later(10)
+			report("complete", nil, preview("preview-2", "2026-11"))
+			later(10)
+			report("complete", nil, dec)
+			expect("after 40 days", compliance.Fail, "missing for 40 days")
+		}},
+		{"a preview that was installed", func() {
+			report("complete", nil, oct)
+			later(10)
+			report("complete", nil, preview("preview-3", "2026-10"))
+			later(5)
+			report("complete", []update{preview("preview-3", "2026-10")}, nov)
+			later(10)
+			expect("after 25 days", compliance.Pass, "")
+		}},
+		{"a preview that replaced nothing", func() {
+			report("complete", nil, preview("preview-4", "2026-10"))
+			later(20)
+			report("complete", nil, nov)
+			later(10)
+			expect("after 30 days", compliance.Pass, "")
 		}},
 		{"a search that is not complete", func() {
 			report("complete", nil, oct)

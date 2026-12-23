@@ -694,14 +694,14 @@ func runDevices(ctx context.Context, a *app.App, p *params) (*Result, error) {
 			count(*) filter (where d.health = 'attention') as attention,
 			count(*) filter (where pt.missing = 0 and `+searched+`) as patched,
 			count(*) filter (where pt.missing = 0 and not `+searched+`) as patch_unknown,
-			count(*) filter (where pt.failed > 0) as patch_failed,
+			count(*) filter (where pt.failed > 0) as patch_failed, sum(pt.blocked)::bigint as patch_blocked,
 			count(*) filter (where d.reboot_pending) as reboot_pending,
 			count(*) filter (where bk.jobs > 0) as backed_up,
 			count(*) filter (where bk.bad > 0) as backup_problems,
 			coalesce(sum(al.n), 0)::bigint as open_alerts
 		from devices d
 		left join clients c on c.id = d.client_id
-		left join lateral (select count(*) filter (where `+patching.MissingSQL("x")+`) as missing,
+		left join lateral (select count(*) filter (where `+patching.MissingSQL("x")+`) as missing, count(*) filter (where `+patching.BlockedSQL("x")+`) as blocked,
 				count(*) filter (where x.status = 'failed') as failed
 			from device_patches x where x.device_id = d.id) pt on true
 		left join lateral (select count(*) as jobs, count(*) filter (where b.health in ('failed', 'blocked', 'missed')) as bad
@@ -723,7 +723,7 @@ func runDevices(ctx context.Context, a *app.App, p *params) (*Result, error) {
 	for _, r := range rows {
 		r["patch_compliance_pct"] = compliance(r)
 	}
-	keys := []string{"devices", "online", "offline_7d", "unhealthy", "attention", "patched", "patch_unknown", "patch_failed", "reboot_pending", "backed_up", "backup_problems", "open_alerts"}
+	keys := []string{"devices", "online", "offline_7d", "unhealthy", "attention", "patched", "patch_unknown", "patch_blocked", "patch_failed", "reboot_pending", "backed_up", "backup_problems", "open_alerts"}
 	tot := sumRows(rows, keys...)
 	tot["name"] = "Total"
 	tot["patch_compliance_pct"] = compliance(tot)
@@ -732,7 +732,7 @@ func runDevices(ctx context.Context, a *app.App, p *params) (*Result, error) {
 		{"unhealthy", "Unhealthy", "number"}, {"attention", "Need attention", "number"}, {"patch_compliance_pct", "Patch compliance", "percent"},
 		{"patch_unknown", "Updates not known", "number"}, {"patch_failed", "Patches failed", "number"}, {"reboot_pending", "Restart pending", "number"}, {"backed_up", "Backed up", "number"},
 		{"backup_problems", "Backup problems", "number"}, {"open_alerts", "Open alerts", "number"}},
-		Notes: []string{fmt.Sprintf("Patch compliance: the share of devices known to have no missing or failed critical or important Windows update. A security update Microsoft gave no rating counts as important, a critical update as critical. Blocked updates do not count. Updates not known: devices that have not completed a search for Windows updates in the last %d days; they do not count as patched.", patching.KnownDays),
+		Notes: []string{fmt.Sprintf("Patch compliance: the share of devices known to have no missing or failed critical or important Windows update. A security update Microsoft gave no rating counts as important, a critical update as critical. Blocked updates do not count (blocked now: %.0f). Updates not known: devices that have not completed a search for Windows updates in the last %d days; they do not count as patched.", num(tot["patch_blocked"]), patching.KnownDays),
 			"Backed up: a backup monitor protects or collects on the device. Backup problems: one of those monitors failed or missed a backup."}}, nil
 }
 

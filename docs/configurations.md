@@ -176,7 +176,8 @@ Compliance uses the same rule as the Patching page and **Reports › Device heal
   critical update. Most monthly updates come without a rating.
 - **Blocked updates do not count.** The check and the report say how many there are.
 - The days start when the device first reported the update. When a new monthly update replaces one that was never
-  installed, the days go on: a device that installs none fails after 14 days and stays that way.
+  installed, the days go on, also across an optional preview in between: a device that installs none fails after 14 days
+  and stays that way.
 - A device whose last complete search for updates is more than 30 days old is **Not known**, unless an update it is
   known to lack is late already.
 
