@@ -1794,9 +1794,11 @@ impl Pass<'_> {
         if self.sys.domain_controller() {
             return (ItemState::NotApplicable, "a domain controller is never renamed here".into(), None);
         }
-        let fresh = self.ledger.device_name.as_ref().is_none_or(|r| r.owner != item.id || r.revision != item.revision);
-        if fresh {
-            let random4 = {
+        // One that could not be worked out is tried again at every check: the client may have an abbreviation by now, or
+        // the device an asset tag. `{random4}` stays what it was.
+        let known = self.ledger.device_name.clone().filter(|r| r.owner == item.id && r.revision == item.revision);
+        if known.as_ref().is_none_or(|r| !r.error.is_empty()) {
+            let random4 = known.as_ref().map(|r| r.random4.clone()).filter(|r| r.len() == 4).unwrap_or_else(|| {
                 use ring::rand::SecureRandom;
                 const SET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ23456789";
                 let mut out = String::new();
@@ -1812,15 +1814,18 @@ impl Pass<'_> {
                     }
                 }
                 out
-            };
+            });
             let (serial, asset) = self.sys.name_inputs().unwrap_or_default();
-            let inputs = kajigger_common::configs::NameInputs { serial, asset, random4 };
+            let inputs = kajigger_common::configs::NameInputs { serial, asset, random4: random4.clone() };
             let (name, error) = match d.expand(&inputs) {
                 Ok(n) => (n, String::new()),
                 Err(e) => (String::new(), e),
             };
-            self.ledger.device_name = Some(NameRecord { owner: item.id, revision: item.revision, name, error, ..Default::default() });
-            let _ = self.save();
+            let rec = NameRecord { owner: item.id, revision: item.revision, name, error, random4, ..Default::default() };
+            if known.as_ref() != Some(&rec) {
+                self.ledger.device_name = Some(rec);
+                let _ = self.save();
+            }
         }
         let rec = self.ledger.device_name.clone().expect("just set");
         if !rec.error.is_empty() {

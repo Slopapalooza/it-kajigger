@@ -675,6 +675,35 @@ fn the_device_is_named_at_the_next_restart_and_a_joined_one_needs_its_join_part(
     assert_eq!(rig.fake.s3.borrow().renames[0].0, "PC-7890");
 }
 
+#[test]
+fn a_name_that_could_not_be_worked_out_is_tried_again_and_keeps_its_random_part() {
+    let mut rig = Rig::new(machine());
+    let named = |revision: i64, client: Option<&str>| {
+        let mut settings = json!({ "pattern": "{client}-{random4}" });
+        if let Some(c) = client {
+            settings["client_code"] = json!(c);
+        }
+        items(json!([part(1, revision, "device_name", settings)]))
+    };
+    let o = rig.pass_with(&named(1, None), &Live::new());
+    assert_eq!(report(&o, 1).state, ItemState::Failed);
+    assert!(report(&o, 1).detail.contains("no abbreviation"), "{}", report(&o, 1).detail);
+    let random = rig.ledger.device_name.clone().expect("a record").random4;
+    assert_eq!(random.len(), 4);
+    // Still none: the same answer, not a new name each time.
+    let o = rig.pass_with(&named(1, None), &Live::new());
+    assert_eq!(report(&o, 1).state, ItemState::Failed);
+
+    // The client got one: the same revision is enough.
+    let o = rig.pass_with(&named(1, Some("ACME")), &Live::new());
+    assert_eq!(report(&o, 1).state, ItemState::WaitingRestart, "{:?}", report(&o, 1));
+    assert_eq!(rig.fake.s3.borrow().computer.1, format!("ACME-{random}"));
+    // A name that was worked out stays for its revision, whatever the client is called later.
+    let o = rig.pass_with(&named(1, Some("OTHER")), &Live::new());
+    assert_eq!(report(&o, 1).state, ItemState::WaitingRestart, "{:?}", report(&o, 1));
+    assert_eq!(rig.fake.s3.borrow().computer.1, format!("ACME-{random}"));
+}
+
 // ------------------------------------------------------------------------------------------------------- VPN
 
 #[test]

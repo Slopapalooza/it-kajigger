@@ -355,6 +355,9 @@ pub struct NameRecord {
     pub name: String,
     #[serde(default)]
     pub error: String,
+    /// The text of `{random4}` for this revision.
+    #[serde(default)]
+    pub random4: String,
     /// The boot the name was set in: `waiting_restart` until the active name is the new one.
     #[serde(default)]
     pub set_boot: Option<i64>,
