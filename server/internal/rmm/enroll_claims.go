@@ -676,6 +676,12 @@ func (m *module) acceptClaim(ctx context.Context, dev *deviceBrief, claimID int6
 			from enrollment_claims c where c.id = $2 and c.device_id = d.id and d.id = $1`, dev.ID, claimID); err != nil {
 			return err
 		}
+		// A pilot this device failed waits again: without the failure it would be released at once.
+		if _, err = tx.Exec(ctx, `update configurations c set pilot_started_at = now(), pilot_hold = '' where c.rollout_stage = 'pilot' and exists
+				(select 1 from device_configurations dc where dc.configuration_id = c.id and dc.device_id = $1 and dc.pilot and dc.state = 'failed'
+					and not (dc.type = any($2)))`, dev.ID, cfgServerTypes()); err != nil {
+			return err
+		}
 		// The parts this server judges itself (BitLocker) stay: the next encryption report settles them.
 		if _, err = tx.Exec(ctx, `delete from device_configurations where device_id = $1 and not (type = any($2))`, dev.ID, cfgServerTypes()); err != nil {
 			return err

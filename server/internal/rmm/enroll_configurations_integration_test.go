@@ -106,6 +106,37 @@ func TestEnrollClaimAcceptStartsOver(t *testing.T) {
 	}
 }
 
+// A pilot that this device's failure held is not released because its results were cleared: the wait starts over, and so
+// the accepted computer has time to report.
+func TestEnrollClaimAcceptKeepsThePilot(t *testing.T) {
+	f := newEnrollFixture(t)
+	db := f.m.a.DB
+	cfg := newCfgFixture(t, f.ctx, f.m, f.stamp, f.clientID, map[string]string{"taskbar": `{}`})
+	failed, applied := f.must("pilot-failed", "PILOT-1", nil), f.must("pilot-applied", "PILOT-2", nil)
+	f.online(failed.Key)
+	mustExec(t, f.ctx, db, `update configurations set rollout_stage = 'pilot', pilot_percent = 50, pilot_release_hours = 24,
+		pilot_started_at = now() - interval '2 days' where id = $1`, cfg.id)
+	for id, state := range map[int64]string{failed.DeviceID: "failed", applied.DeviceID: "applied"} {
+		mustExec(t, f.ctx, db, `insert into device_configurations(device_id, part_id, configuration_id, type, state, pilot, revision)
+			select $1, $2, id, 'taskbar', $4, true, revision from configurations where id = $3`, id, cfg.parts["taskbar"], cfg.id, state)
+	}
+	expect := func(when, stage, hold string) {
+		t.Helper()
+		f.m.releaseDuePilots(f.ctx)
+		var gotStage, gotHold string
+		mustDo(t, db.QueryRow(f.ctx, `select rollout_stage, pilot_hold from configurations where id = $1`, cfg.id).Scan(&gotStage, &gotHold))
+		if gotStage != stage || gotHold != hold {
+			t.Errorf("%s: %q, held %q; want %q, %q", when, gotStage, gotHold, stage, hold)
+		}
+	}
+	expect("after the failure", "pilot", "1 pilot device failed")
+	f.must("pilot-failed", "PILOT-1", nil)
+	mustDo(t, f.decide("accept", failed.DeviceID, f.oneClaim(failed.DeviceID).ID))
+	expect("after the decision", "pilot", "")
+	mustExec(t, f.ctx, db, `update configurations set pilot_started_at = now() - interval '2 days' where id = $1`, cfg.id)
+	expect("after another wait without a failure", "all", "")
+}
+
 // A device that reports a password it set and this server does not hold is asked for a new one, once: not while the
 // password is held, on its way, or only seems older because the device's clock is wrong.
 func TestMissingAdminPasswordIsRequested(t *testing.T) {
