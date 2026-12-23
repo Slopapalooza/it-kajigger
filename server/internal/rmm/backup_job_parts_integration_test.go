@@ -215,7 +215,6 @@ func TestBackupJobsWithOneName(t *testing.T) {
 		{"sql_server", "Full", message{subject: `SQL Server Job System: 'Full' completed on \\SQL01`, body: "STATUS: \tFailed"},
 			message{subject: `SQL Server Job System: 'Full' completed on \\SQL02\SALES`, body: "STATUS: \tSucceeded"},
 			message{subject: `SQL Server Job System: 'Full' completed on \\SQL01`, body: "STATUS: \tSucceeded"}, "Full (SQL01)"},
-		{"datto", "FS01", mail("Unable to back up FS01"), mail("Screenshot verification succeeded for FS01"), mail("Backup succeeded: backup of FS01"), "FS01"},
 		{"windows_server_backup", "Scheduled backup", hook("status", "failed", "job", "Scheduled backup", "host", "SRV1"),
 			hook("status", "success", "job", "Scheduled backup", "host", "SRV2"), hook("status", "success", "job", "Scheduled backup", "host", "SRV1"), "Scheduled backup (SRV1)"},
 	} {
@@ -416,17 +415,97 @@ func TestBackupJobsRulesChanged(t *testing.T) {
 	}
 }
 
-// TestBackupJobsTwoWaysIn: the agent and a script can report one job; only the script names the computer.
+// TestBackupJobsTwoWaysIn: the agent and a script on the collecting device report one job, whichever comes first; only
+// the script names the computer, as Windows cuts it or with its domain.
 func TestBackupJobsTwoWaysIn(t *testing.T) {
 	l := newBackupLab(t)
-	id := l.monitor("Two ways", map[string]any{"webhook_enabled": true})
-	l.report(veeam, "Nightly", "failed", 6*time.Hour)
-	l.hook(id, map[string]any{"status": "success", "job": "Nightly", "host": "VEEAM1"}, 5*time.Hour)
-	l.report(veeam, "Nightly", "failed", 4*time.Hour)
-	l.hook(id, map[string]any{"status": "success", "job": "Nightly", "host": "VEEAM1"}, 3*time.Hour)
-	l.expect("one job", id, "ok", false, "Nightly (VEEAM1) succeeded")
-	if got := l.parts(id); got != "Nightly/VEEAM1 ok" {
-		t.Errorf("jobs: %s", got)
+	l.exec(`update devices set hostname = 'bkj-accounting-server' where id = $1`, l.deviceID)
+	for _, host := range []string{"BKJ-ACCOUNTING-", "bkj-accounting-server", "bkj-accounting-server.client.test"} {
+		for _, agentFirst := range []bool{true, false} {
+			what := fmt.Sprintf("%s, agent first %v", host, agentFirst)
+			id := l.monitor("Two ways", map[string]any{"webhook_enabled": true})
+			script := func(status string, ago time.Duration) {
+				t.Helper()
+				l.hook(id, map[string]any{"status": status, "job": "Nightly", "host": host}, ago)
+			}
+			if !agentFirst {
+				script("failed", 7*time.Hour)
+			}
+			l.report(veeam, "Nightly", "failed", 6*time.Hour)
+			script("success", 5*time.Hour)
+			l.expect(what+": the script's success", id, "ok", false, "Nightly ("+host+") succeeded")
+			script("failed", 4*time.Hour)
+			l.report(veeam, "Nightly", "success", 3*time.Hour)
+			l.expect(what+": the agent's success", id, "ok", false, "Nightly ("+host+") succeeded")
+			if got := l.parts(id); got != "Nightly/"+host+" ok" {
+				t.Errorf("%s: %s", what, got)
+			}
+			l.exec(`delete from backup_monitors where id = $1`, id)
+		}
+	}
+}
+
+// TestBackupJobsAgentAndAnotherServer: a monitor can take the agent's results from one server and a script's from
+// another. Neither's success counts for the other, and a failure names the server it is from.
+func TestBackupJobsAgentAndAnotherServer(t *testing.T) {
+	l := newBackupLab(t)
+	const wsb, job = "Windows Server Backup", "Scheduled backup"
+	for _, match := range []string{"", job} {
+		id := l.monitor("Agent and script", map[string]any{"webhook_enabled": true, "source": "windows_server_backup", "job_match": match})
+		script := func(host, status string, ago time.Duration) {
+			t.Helper()
+			l.hook(id, map[string]any{"status": status, "job": job, "host": host}, ago)
+		}
+		script("OTHER-SERVER", "failed", 9*time.Hour)
+		l.report(wsb, job, "success", 8*time.Hour)
+		l.expect("this server succeeded", id, "failed", true, job+" (OTHER-SERVER) failed")
+		script("OTHER-SERVER", "success", 7*time.Hour)
+		l.expect("both succeeded", id, "ok", false, "")
+		l.report(wsb, job, "failed", 6*time.Hour)
+		script("OTHER-SERVER", "success", 5*time.Hour)
+		l.expect("the other server succeeded", id, "failed", true, job+" failed")
+		if _, r := l.state(id); strings.Contains(r, "OTHER") {
+			t.Errorf("the reason names the wrong server: %s", r)
+		}
+		script("THIRD-SERVER", "success", 4*time.Hour)
+		l.expect("a third server succeeded", id, "failed", true, job+" failed")
+		l.report(wsb, job, "success", 3*time.Hour)
+		l.expect("this server succeeded again", id, "ok", false, "")
+		if got := l.parts(id); got != job+"/ ok; "+job+"/OTHER-SERVER ok; "+job+"/THIRD-SERVER ok" {
+			t.Errorf("job match %q: %s", match, got)
+		}
+		l.exec(`delete from backup_monitors where id = $1`, id)
+	}
+
+	// The agent names a SQL Server instance in the job, so its "Full" is the default instance's.
+	l.exec(`update devices set hostname = 'BKJ-SQL01' where id = $1`, l.deviceID)
+	id := l.monitor("Instances", map[string]any{"source": "sql_server", "email_enabled": true})
+	l.report("SQL Server", "Full", "failed", 5*time.Hour)
+	l.email(id, `SQL Server Job System: 'Full' completed on \\BKJ-SQL01\SALES`, "STATUS: \tSucceeded", 4*time.Hour)
+	l.expect("another instance succeeded", id, "failed", true, "Full failed")
+	l.email(id, `SQL Server Job System: 'Full' completed on \\BKJ-SQL01`, "STATUS: \tSucceeded", 3*time.Hour)
+	l.expect("the default instance succeeded", id, "ok", false, "")
+}
+
+// TestBackupJobsSuccessEndsTheFailure: a success ends its job's failure however the two are worded, also when the
+// failure is from before parts were read.
+func TestBackupJobsSuccessEndsTheFailure(t *testing.T) {
+	l := newBackupLab(t)
+	for _, w := range backupWordings {
+		for _, before := range []bool{false, true} {
+			id := l.monitor("Wording", byEmail(w.source))
+			l.email(id, w.failure, w.failureBody, 5*time.Hour)
+			l.expect(w.failure, id, "failed", true, "")
+			if before {
+				l.exec(`update backup_monitor_jobs set part = null, channel = '' where monitor_id = $1`, id)
+				l.exec(`update backup_runs set part = null where monitor_id = $1`, id)
+			}
+			l.email(id, w.success, w.successBody, 4*time.Hour)
+			l.expect(fmt.Sprintf("%s, then %s (from before %v)", w.failure, w.success, before), id, "ok", false, "")
+			if n := len(l.jobs(id)); n != 1 {
+				t.Errorf("%s: %s", w.source, l.parts(id))
+			}
+		}
 	}
 }
 

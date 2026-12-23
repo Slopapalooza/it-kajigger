@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"regexp"
 	"slices"
 	"strings"
@@ -366,9 +367,9 @@ type backupJobKey struct {
 // findBackupJob finds the job a result counts for on a monitor with the given job match: the one with its name and
 // part. tx holds the monitor's row.
 //
-// Channels say different things about one job (Veeam's agent report has no computer, its script has): a result without
-// a part counts for the only job of its name when another channel named that one, and a job without a part takes the
-// part that another channel gives it. Within one channel, with and without a part are two jobs.
+// The agent and a script on one server say different things about one job: only the script names the computer. The two
+// are one job when that is the device that collects for the monitor. Otherwise, with and without a part are two jobs: the
+// result may be from another server.
 func findBackupJob(ctx context.Context, tx pgx.Tx, mon *backupMonitor, match string, res *backupResult) (backupJobKey, error) {
 	key := backupJobKey{Job: stateJob(match, res.Job), Part: res.Part}
 	type row struct {
@@ -415,13 +416,22 @@ func findBackupJob(ctx context.Context, tx pgx.Tx, mon *backupMonitor, match str
 		known = append(known, r)
 	}
 	found := slices.IndexFunc(known, func(r row) bool { return strings.EqualFold(*r.Part, key.Part) })
-	if found < 0 && key.Part == "" && len(known) == 1 && known[0].Channel != res.Channel {
-		found, key.Part = 0, *known[0].Part
+	if key.Part == "" && res.Computer != "" {
+		if own := slices.IndexFunc(known, func(r row) bool { return namesComputer(*r.Part, res.Computer) }); own >= 0 {
+			found, key.Part = own, *known[own].Part
+		}
 	}
-	if found < 0 && key.Part != "" {
-		if found = slices.IndexFunc(known, func(r row) bool { return *r.Part == "" && r.Channel != res.Channel }); found >= 0 {
-			if _, err := tx.Exec(ctx, `update backup_monitor_jobs set part = $2, channel = $3 where id = $1`, known[found].ID, key.Part, res.Channel); err != nil {
+	if found < 0 && key.Part != "" && mon.AgentDeviceID != nil {
+		if own := slices.IndexFunc(known, func(r row) bool { return *r.Part == "" && r.Channel == "agent" }); own >= 0 {
+			var computer string
+			if err := tx.QueryRow(ctx, `select hostname from devices where id = $1`, *mon.AgentDeviceID).Scan(&computer); err != nil {
 				return key, err
+			}
+			if namesComputer(key.Part, computer) {
+				if _, err := tx.Exec(ctx, `update backup_monitor_jobs set part = $2, channel = $3 where id = $1`, known[own].ID, key.Part, res.Channel); err != nil {
+					return key, err
+				}
+				found = own
 			}
 		}
 	}
@@ -429,6 +439,27 @@ func findBackupJob(ctx context.Context, tx pgx.Tx, mon *backupMonitor, match str
 		key.ID, key.Removed = known[found].ID, known[found].Removed
 	}
 	return key, nil
+}
+
+// namesComputer says whether a job's part is a computer's name. Windows cuts COMPUTERNAME at 15 characters, and some
+// senders add the domain. A SQL Server instance ("SQL01\SALES") is not the computer: the agent puts it in the job's name.
+func namesComputer(part, computer string) bool {
+	if part == "" || computer == "" {
+		return false
+	}
+	if strings.EqualFold(part, computer) {
+		return true
+	}
+	if net.ParseIP(part) != nil || strings.Contains(part, `\`) {
+		return false
+	}
+	part, _, _ = strings.Cut(part, ".")
+	computer, _, _ = strings.Cut(computer, ".")
+	short, long := []rune(part), []rune(computer)
+	if len(short) > len(long) {
+		short, long = long, short
+	}
+	return strings.EqualFold(part, computer) || len(short) == 15 && strings.EqualFold(string(short), string(long[:15]))
 }
 
 // lastBackupPart reads the part of a job from its last result, with the rules of today; ok is false when that result

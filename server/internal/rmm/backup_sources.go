@@ -133,11 +133,10 @@ const (
 	// "Verify Datastore 'store1' successful": the kind of job (a sync with its remote), and the job's ID when the body
 	// has it.
 	proxmoxTask = `\A(.+?)(?:\s+datastore)?\s+'[^']+'\s+(?:successful|failed)\b(?:[\s\S]*?^\s*Job ID:\s*(\S+))?`
-	// A good screenshot of an older backup says nothing about the backup that failed.
-	dattoCheck = `\b(verification)\s+(?:failed|succeeded)\b`
-	// Synology's messages name the NAS only in some wordings ("Backup task Office on NAS01 has completed").
-	synologyNAS    = `(?:backup task|task)\s+\[?[^\]\n]+?\]?\s+on\s+\[?([^\s\],]+)\]?\s+(?:has|was|is|failed|completed)\b`
-	synologyOnePer = "Synology's messages do not always name the NAS. Use one monitor per NAS."
+	// Synology does not document its wording, so nothing but the task's name is read from it, and the name ends before the
+	// words that say how the task went: a success has to find the task that failed.
+	synologyTask   = `(?:backup task|task)\s+\[?([^\]\n]+?)\]?\s+(?:on\s|has\s|was\s|is\s|could not\s|cannot\s|did not\s|(?:\w+ly\s+)?(?:failed|completed))`
+	synologyOnePer = "Synology does not document its messages, so a task's name may not be read and several tasks can count as one. Use one monitor per task on each NAS, and test its rules with a real message."
 )
 
 var backupSources = []*backupSource{
@@ -371,21 +370,17 @@ EXEC msdb.dbo.sp_update_job @job_name = N'{{JOB}}', @notify_level_email = 3, @no
 		Key: "synology", Name: "Synology Active Backup / Hyper Backup", Platform: "Appliance",
 		Summary:  "Backup tasks on a Synology NAS: from its email notifications or a custom webhook. Synology does not document the message wording, so test with a real message.",
 		Channels: []string{"email", "webhook"},
-		JobLabel: "Task name", JobHint: "The backup task's name. Leave it empty to take every task on the NAS.",
+		JobLabel: "Task name", JobHint: "The backup task's name, as the message has it. Use one monitor per task.",
 		OnePer:   map[string]string{"email": synologyOnePer, "webhook": synologyOnePer},
 		Schedule: daily,
 		Email: func() *backupRuleSet {
 			k := keywords("any")
-			k.JobField = "any"
-			k.JobPattern = `(?:backup task|task)\s+\[?([^\]\n]+?)\]?\s+(?:on\s|has\s|was\s|failed|completed|is\s)`
-			k.PartField, k.PartPattern = partOf("any"), synologyNAS
+			k.JobField, k.JobPattern = "any", synologyTask
 			return k
 		}(),
 		Webhook: func() *backupRuleSet {
 			k := keywords("any")
-			k.JobField = "any"
-			k.JobPattern = `(?:backup task|task)\s+\[?([^\]\n]+?)\]?\s+(?:on\s|has\s|was\s|failed|completed|is\s)`
-			k.PartField, k.PartPattern = partOf("any"), synologyNAS
+			k.JobField, k.JobPattern = "any", synologyTask
 			k.MessageField = "text|any"
 			return k
 		}(),
@@ -430,6 +425,7 @@ EXEC msdb.dbo.sp_update_job @job_name = N'{{JOB}}', @notify_level_email = 3, @no
 		Summary:  "Datto SIRIS, ALTO, and Endpoint Backup alert email. Datto sends problems (and screenshot results), not every successful backup, so a problem clears itself after a quiet period.",
 		Channels: []string{"email"},
 		JobLabel: "Protected machine", JobHint: "The protected machine (agent) name as Datto shows it. Leave it empty for every machine on the appliance.",
+		OnePer:   map[string]string{"email": "A machine's backup alerts and screenshot alerts count as one, so a good screenshot can hide a backup that failed. Use one monitor for each of the two, with its own address."},
 		Schedule: problemOnly,
 		Email: &backupRuleSet{
 			Only:         []backupRule{bkRule("subject", "not_contains", "weekly backup report"), bkRule("subject", "not_contains", "log digest")},
@@ -439,14 +435,12 @@ EXEC msdb.dbo.sp_update_job @job_name = N'{{JOB}}', @notify_level_email = 3, @no
 			Otherwise:    "ignore",
 			JobField:     "any",
 			JobPattern:   `(?:unable to back ?up|verification (?:failed|succeeded) for|backup of|Host:)\s*\[?([^\s\].,]+)`,
-			PartField:    partOf("any"),
-			PartPattern:  dattoCheck,
 			MessageField: "subject",
 		},
 		EmailDetect: []backupRule{bkRule("from", "matches", `datto\.com$`)},
 		Setup: map[string][]backupStep{
 			"email": {
-				{Text: "On the appliance (Reporting & Alerting) or in the Partner Portal, add {{EMAIL}} to Backup Warnings, Critical Errors, and Screenshot alerts. Weekly reports and log digests are skipped. Datto emails Endpoint Backup alerts from noreply@datto.com."},
+				{Text: "On the appliance (Reporting & Alerting) or in the Partner Portal, add {{EMAIL}} to Backup Warnings and Critical Errors. Send Screenshot alerts to a second monitor's address. Weekly reports and log digests are skipped. Datto emails Endpoint Backup alerts from noreply@datto.com."},
 			},
 		},
 	},

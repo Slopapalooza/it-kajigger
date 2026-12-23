@@ -593,14 +593,17 @@ per name. The presets read:
 | `macrium`, `veeam_agent_windows` | the computer in the subject |
 | `acronis` | the plan |
 | `sql_server` | the server in the job's email |
-| `datto` | whether it is a backup or its verification |
-| `synology` | the NAS, where the message names it |
 | SNMP (Veeam, generic) | the sender's address, unless `snmp_source` is a single address |
 | webhooks with the sample scripts | `host` |
 | agent, for a monitor without a collecting device | the device |
 
-Where a product's messages name none of these, `one_per` says what needs a monitor of its own. Reports through the API
-have no part.
+Where a product's messages name none of these, or its wording is not documented (`synology`, `datto`), `one_per` says
+what needs a monitor of its own. Reports through the API have no part.
+
+The agent on the collecting device and a script or email that names that device report the same job. The names are
+compared without case and domain, and by the first 15 characters where one is cut there, as Windows does. A result that
+names another computer, or a SQL Server instance (`SQL01\SALES`; the agent has the instance in the job's name), is
+another job. Results that name no computer share the state of the agent's.
 
 A database that SQL Server has no backup of on record ("Database <name>") alerts at once, whatever
 `failures_to_alert` says. The system databases `master`, `model`, and `msdb` are the exception on a monitor that takes

@@ -30,9 +30,9 @@ func TestBackupPresetParts(t *testing.T) {
 		{"veeam_agent_windows", "email", mail("[Success] PC-01: Backup Job 1", ""), "Backup Job 1", "PC-01"},
 		{"veeam_agent_windows", "email", mail("[Success] Backup Job 1", ""), "Backup Job 1", ""},
 		{"sql_server", "email", mail(`SQL Server Job System: 'Full' completed on \\SQL01\SALES`, "STATUS: Succeeded"), "Full", `SQL01\SALES`},
-		{"synology", "email", mail("Backup task Office on NAS01 has completed", ""), "Office", "NAS01"},
+		{"synology", "email", mail("Backup task Office on NAS01 has completed", ""), "Office", ""},
 		{"synology", "webhook", hook(`{"text":"[NAS01] Backup task Office has been completed."}`), "Office", ""},
-		{"datto", "email", mail("Backup alert", "Screenshot verification failed for SERVER01"), "SERVER01", "verification"},
+		{"datto", "email", mail("Backup alert", "Screenshot verification failed for SERVER01"), "SERVER01", ""},
 		{"datto", "email", mail("Backup alert", "We were unable to backup SERVER01 from your account."), "SERVER01", ""},
 		{"veeam_br", "email", mail("[Success] Daily Backup (3 machines)", ""), "Daily Backup", ""},
 		{"veeam_br", "snmp", trap("1.3.6.1.4.1.31023.1.1.102 = Daily\n1.3.6.1.4.1.31023.1.1.103 = Success"), "Daily", "10.0.0.5"},
@@ -42,6 +42,68 @@ func TestBackupPresetParts(t *testing.T) {
 	} {
 		if out := backupSourceByKey[c.source].rules(c.channel).evaluate(c.in); out.Ignored || out.Job != c.job || out.Part != c.part {
 			t.Errorf("%s by %s: job %q part %q (ignored %v), want %q %q", c.source, c.channel, out.Job, out.Part, out.Ignored, c.job, c.part)
+		}
+	}
+}
+
+// backupWordings are a failure and a success of one job, as each source words them in an email.
+var backupWordings = []struct{ source, failure, failureBody, success, successBody string }{
+	{"veeam_br", "[Failed] Nightly (3 objects) 1 failed", "", "[Success] Nightly (3 objects)", ""},
+	{"veeam_agent_windows", "[Failed] PC01: Job 1", "", "[Success] PC01: Job 1", ""},
+	{"sql_server", `SQL Server Job System: 'Full' completed on \\SQL01`, "STATUS: \tFailed", `SQL Server Job System: 'Full' completed on \\SQL01`, "STATUS: \tSucceeded"},
+	{"proxmox_ve", "vzdump backup status (pve1.example): backup failed", "", "vzdump backup status (pve1.example): backup successful", ""},
+	{"proxmox_bs", "Verify Datastore 'store1' failed", "Job ID:    v-1\nDatastore: store1\n\nVerification failed on these snapshots/groups:\n\n\tvm/100",
+		"Verify Datastore 'store1' successful", "Job ID:    v-1\nDatastore: store1\n\nVerification successful."},
+	{"proxmox_bs", "Garbage Collect Datastore 'store1' failed", "Datastore: store1\n\nGarbage collection failed: no space", "Garbage Collect Datastore 'store1' successful",
+		"Datastore: store1\nTask ID:   UPID:pbs"},
+	{"acronis", "[Backup did not start] Device: PC-07 Plan: Servers", "", "[Backup succeeded] Device: PC-07 Plan: Servers", ""},
+	{"datto", "Backup alert", "We were unable to backup SERVER01 from your account. The last screenshot verification succeeded for SERVER01.", "Backup alert", "Backup succeeded: backup of SERVER01"},
+	{"macrium", "Macrium Reflect Failure - PC01 - Daily", "", "Macrium Reflect Success - PC01 - Daily", ""},
+	{"synology", "Failed to run backup task Office on NAS01.", "", "Backup task Office on NAS01 has completed", ""},
+	{"synology", "Backup task Office on NAS01 partially failed", "", "Backup task Office on NAS01 has completed successfully", ""},
+	{"synology", "NAS01: backup task Office failed", "", "Backup task Office on NAS01 completed successfully", ""},
+	{"synology", "Backup task Office could not be completed", "", "Backup task Office successfully completed", ""},
+	{"synology", "Data backup task on NAS01 failed", "", "Data backup task on NAS01 successfully completed", ""},
+}
+
+// TestBackupSuccessFindsTheFailure: what a preset reads as the job does not change with the words for how it went.
+func TestBackupSuccessFindsTheFailure(t *testing.T) {
+	seen := map[string]bool{}
+	for _, w := range backupWordings {
+		rs := backupSourceByKey[w.source].Email
+		bad, good := rs.evaluate(email(w.failure, "", w.failureBody)), rs.evaluate(email(w.success, "", w.successBody))
+		if bad.Status != "failed" || good.Status != "success" || bad.Job == "" || bad.Job != good.Job || bad.Part != good.Part {
+			t.Errorf("%s: %q is %s of %q (%q), %q is %s of %q (%q)", w.source, w.failure, bad.Status, bad.Job, bad.Part, w.success, good.Status, good.Job, good.Part)
+		}
+		seen[w.source] = true
+	}
+	for _, s := range backupSources {
+		if s.Email != nil && s.Email.JobField != "" && !seen[s.Key] {
+			t.Errorf("%s reads a job from its emails: add a failure and a success", s.Key)
+		}
+	}
+}
+
+func TestNamesComputer(t *testing.T) {
+	for _, c := range []struct {
+		part, computer string
+		want           bool
+	}{
+		{"SRV1", "srv1", true},
+		{"SRV1", "SRV2", false},
+		{"SRV1", "SRV10", false},
+		{"ACCOUNTING-SERV", "accounting-server-1", true}, // COMPUTERNAME has 15 characters
+		{"accounting-server-1", "ACCOUNTING-SERV", true},
+		{"ACCOUNTING-SER", "accounting-server-1", false},
+		{"accounting-server-2", "accounting-server-1", false},
+		{"srv1.client.test", "SRV1", true},
+		{"10.0.0.5", "10", false},
+		{`SRV1\SALES`, "SRV1", false},
+		{"", "SRV1", false},
+		{"SRV1", "", false},
+	} {
+		if got := namesComputer(c.part, c.computer); got != c.want {
+			t.Errorf("%q names %q: %v", c.part, c.computer, got)
 		}
 	}
 }

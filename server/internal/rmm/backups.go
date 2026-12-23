@@ -326,6 +326,7 @@ type backupResult struct {
 	Channel         string     `json:"channel"`
 	Job             string     `json:"job"`
 	Part            string     `json:"part,omitempty"` // what tells the job apart from others with its name
+	Computer        string     `json:"-"`              // the monitor's collecting device, when it reports: known, but not part of the job
 	Status          string     `json:"status"`
 	Message         string     `json:"message"`
 	StartedAt       *time.Time `json:"started_at"`
@@ -960,6 +961,8 @@ func (m *module) backupFromDevice(ctx context.Context, deviceID int64, rep backu
 			r := res
 			if mon.AgentDeviceID == nil {
 				r.Part = computer
+			} else {
+				r.Computer = computer
 			}
 			return r
 		}
