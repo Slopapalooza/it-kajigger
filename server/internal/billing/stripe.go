@@ -497,9 +497,9 @@ func (m *module) refundPayment(w http.ResponseWriter, r *http.Request) error {
 	}
 	// Refunds of an invoice's payments take turns: two at once would both see the same remaining amount.
 	var out map[string]any
-	if err := m.withPaymentLock(ctx, invoiceID, func() error {
+	if err := m.withPaymentLock(ctx, invoiceID, func(ctx context.Context) error {
 		var err error
-		out, err = m.refundLocked(r, id, in.Amount)
+		out, err = m.refundLocked(r.WithContext(ctx), id, in.Amount)
 		return err
 	}); err != nil {
 		return err
@@ -583,7 +583,7 @@ func (m *module) chargeSaved(ctx context.Context, invoiceID int64, source string
 	if userID == 0 {
 		wait = workerPayWait
 	}
-	err = m.withPaymentLockWait(ctx, wait, invoiceID, func() error {
+	err = m.withPaymentLockWait(ctx, wait, invoiceID, func(ctx context.Context) error {
 		var e error
 		out, e = m.chargeSavedLocked(ctx, invoiceID, source, userID)
 		return e
@@ -607,6 +607,15 @@ func (m *module) chargeSavedLocked(ctx context.Context, invoiceID int64, source 
 	}
 	sc, s, err := m.stripeClient(ctx)
 	if err != nil {
+		return nil, err
+	}
+	if err := m.recordLost(ctx, sc, p); err != nil {
+		return nil, err
+	}
+	if p, err = m.loadPayable(ctx, "i.id = $1", invoiceID); err != nil {
+		return nil, err
+	}
+	if err := m.checkPayable(ctx, p); err != nil {
 		return nil, err
 	}
 	pm, err := sc.V1PaymentMethods.Retrieve(ctx, *p.AutopayMethod, nil)

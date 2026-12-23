@@ -120,9 +120,11 @@ reference, note, paid_at, method_detail ({brand, last4, funding} or {bank_name, 
 
 ACH payments stay `pending` for a few business days and then become `succeeded` or `failed` (Stripe webhook). The billing
 worker also asks Stripe about payments that have been pending for more than an hour, at most once an hour each, in
-case a webhook never arrived. A charge of the saved payment method that a technician starts (`charge`, a sweep, an
-agreement, or a recurring invoice run) records them in `created_by_name` and in the audit log; the worker's charges have
-no technician.
+case a webhook never arrived. Before a payment is made, online or with the saved method, Stripe is asked for the client's
+payments since the invoice was made: one for this invoice that is not recorded here (its answer was lost) is recorded
+instead of charging again. When Stripe does not answer, nothing is charged. A charge of the saved payment method that a
+technician starts (`charge`, a sweep, an agreement, or a recurring invoice run) records them in `created_by_name` and in
+the audit log; the worker's charges have no technician.
 
 ## Ticket materials (part orders)
 
@@ -262,12 +264,14 @@ The client opens `public_url` = `/pay/{key}`. Used by the page:
 - `POST /public/invoices/{key}/pay` `{confirmation_token, expected_total_cents, save}` -> `{status: succeeded|processing|requires_action|failed,
   client_secret?, message?, total_cents, fee_cents}`. 409 code `amount_changed` (with a fresh `quote`) when the total differs from
   what the payer saw; 409 `payment_pending` when a payment is processing, or when another request for this invoice did not finish
-  within 10 seconds; 503 `payments_busy` when too many payments run at once; 402 `payment_failed` with Stripe's message.
+  within 10 seconds; 503 `payments_busy` when too many payments run at once; 402 `payment_failed` with Stripe's message. A
+  payment that has started goes on, and is recorded, when the payer closes or reloads the page.
 - `POST /public/invoices/{key}/sync`: refresh in-flight payments for this invoice from Stripe (call it after the payer returns
   from card or bank verification, then reload the invoice). Attempts abandoned mid-verification are canceled after 15 minutes.
 - `quote`, `pay`, and `sync` together answer 30 requests per invoice and 150 per address in 10 minutes, then 429
-  `too_many_requests` with `Retry-After`. The address is the client's as the server sees it, so a reverse proxy must pass it on
-  (`KAJIGGER_TRUSTED_PROXIES`).
+  `too_many_requests` with `Retry-After`. Links that belong to no invoice return 404 and are counted apart (30 per address in
+  10 minutes, then 429), and refused requests are not counted, so neither keeps others behind the same address from paying.
+  The address is the client's as the server sees it, so a reverse proxy must pass it on (`KAJIGGER_TRUSTED_PROXIES`).
 - `POST /stripe/webhook`: Stripe's endpoint (signature verified). Register `payment_intent.succeeded`, `payment_intent.processing`,
   `payment_intent.payment_failed`, `payment_intent.canceled`, `charge.refunded`, and `charge.dispute.created`. Each event
   is recorded as processed only once it was handled: when handling fails or the server stops midway, Stripe's retry is

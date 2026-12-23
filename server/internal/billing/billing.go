@@ -173,7 +173,7 @@ func Mount(pub, priv chi.Router, a *app.App) {
 
 	m.mountPublicQuotes(pubMSP)
 	pubMSP.Get("/public/invoices/{key}", h(m.publicInvoice))
-	paying := pubMSP.With(limitPayments)
+	paying := pubMSP.With(limitPayments(m.linkedInvoice))
 	paying.Post("/public/invoices/{key}/quote", h(m.publicQuote))
 	paying.Post("/public/invoices/{key}/pay", h(m.publicPay))
 	paying.Post("/public/invoices/{key}/sync", h(m.publicSync))

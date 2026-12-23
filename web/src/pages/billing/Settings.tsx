@@ -379,7 +379,7 @@ function BillingSettingsPage({ side }: { side: "ar" | "ap" }) {
               <ul className="mt-1.5 flex flex-wrap gap-1.5">
                 {WEBHOOK_EVENTS.map((e) => <li key={e} className="rounded border border-ink-200 bg-white px-1.5 py-0.5 font-mono text-[12px] text-ink-800">{e}</li>)}
               </ul>
-              <p className="mt-2 text-[12.5px] text-ink-500">The webhook is how bank payments, refunds made in Stripe, and disputes reach IT-Kajigger. Card payments work without it, but set it up before accepting bank payments.</p>
+              <p className="mt-2 text-[12.5px] text-ink-500">The webhook is how bank payments, refunds made in Stripe, and disputes reach IT-Kajigger, and card payments whose confirmation was lost on the way. Set it up before you accept payments.</p>
             </div>
             <div className="flex flex-wrap items-center gap-3 border-t border-ink-100 pt-3.5">
               <Button icon={PlugZap} loading={testing} disabled={keysDirty} onClick={() => void runTest()}>Test connection</Button>

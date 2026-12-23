@@ -26,6 +26,8 @@ const (
 	payLockRetry = 100 * time.Millisecond
 	// workerPayWait is how long the billing worker waits for its turn. Nobody is watching it, and it charges once.
 	workerPayWait = 2 * time.Minute
+	// payWorkTime is how long the work under the lock may take. Stripe answers within seconds.
+	payWorkTime = time.Minute
 	// eventWait is how long a Stripe event waits for a slot; after that Stripe delivers it again later.
 	eventWait = 8 * time.Second
 )
@@ -106,11 +108,14 @@ func (g *payGate) turn(ctx context.Context, invoiceID int64) (func(), error) {
 // payer and autopay) would otherwise both pass the "nothing in flight" check and charge twice; the second waits for the
 // first and then finds its payment. When the turn does not come within payLockWait, fn does not run and the caller is
 // told to try again (409 payment_pending). fn must not take a payment lock itself.
-func (m *module) withPaymentLock(ctx context.Context, invoiceID int64, fn func() error) error {
+//
+// fn gets a context that goes on when the caller leaves (a closed or reloaded page): Stripe may have the charge already,
+// and it must be recorded before the next attempt gets its turn.
+func (m *module) withPaymentLock(ctx context.Context, invoiceID int64, fn func(ctx context.Context) error) error {
 	return m.withPaymentLockWait(ctx, payLockWait, invoiceID, fn)
 }
 
-func (m *module) withPaymentLockWait(ctx context.Context, max time.Duration, invoiceID int64, fn func() error) error {
+func (m *module) withPaymentLockWait(ctx context.Context, max time.Duration, invoiceID int64, fn func(ctx context.Context) error) error {
 	wait, cancel := context.WithTimeout(ctx, max)
 	defer cancel()
 	g := m.payGate()
@@ -145,7 +150,7 @@ func (m *module) withPaymentLockWait(ctx context.Context, max time.Duration, inv
 
 // tryPaymentLock runs fn if no other server holds the invoice's lock (a transaction-level advisory lock). It reports
 // whether fn ran, and never waits for the lock: the connection goes back to the pool when the lock is taken.
-func (m *module) tryPaymentLock(ctx, wait context.Context, invoiceID int64, fn func() error) (bool, error) {
+func (m *module) tryPaymentLock(ctx, wait context.Context, invoiceID int64, fn func(ctx context.Context) error) (bool, error) {
 	tx, err := m.a.DB.Begin(wait)
 	if err != nil {
 		return false, err
@@ -155,7 +160,9 @@ func (m *module) tryPaymentLock(ctx, wait context.Context, invoiceID int64, fn f
 	if err := tx.QueryRow(wait, `select pg_try_advisory_xact_lock(727275, ($1 % 2147483647)::int)`, invoiceID).Scan(&got); err != nil || !got {
 		return false, err
 	}
-	return true, fn()
+	work, cancel := context.WithTimeout(context.WithoutCancel(ctx), payWorkTime)
+	defer cancel()
+	return true, fn(work)
 }
 
 // stillPaying is the answer when the invoice's turn did not come, or ctx's own error when the caller left.

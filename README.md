@@ -376,8 +376,8 @@ A reverse proxy must allow WebSocket upgrades on `/agent/v1/ws`, pass `/remote/v
 access is used, and keep `itkj-remote-viewer:` in `frame-src` if it sets its own Content-Security-Policy. A proxy on
 the same host that uses port 443 needs `KAJIGGER_HTTPS_PORT=127.0.0.1:8443` in `.env`, or the server cannot start.
 
-The server takes the client's address (sign-in limits, the audit log) and whether the request came over https from
-the proxy's forwarding headers, and only from the addresses in `KAJIGGER_TRUSTED_PROXIES`:
+The server takes the client's address (limits for sign-in and online payment, the audit log) and whether the request
+came over https from the proxy's forwarding headers, and only from the addresses in `KAJIGGER_TRUSTED_PROXIES`:
 
 - The proxy must set or append `X-Forwarded-For` and set `X-Forwarded-Proto`. A proxy that sets only `X-Real-IP`
   passes a client's own `X-Forwarded-For` along, which lets the client choose its address: for one like that, set

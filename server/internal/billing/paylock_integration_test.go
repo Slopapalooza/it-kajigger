@@ -5,7 +5,6 @@ package billing
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,7 +33,9 @@ type fakeStripe struct {
 	byKey   map[string][]byte
 	n       int
 	stamp   string
-	during  func() // runs while a charge is being made
+	during  func()           // runs while a charge is being made
+	intents []map[string]any // every charge, for the list
+	lose    bool             // charges are made, but their answers are lost, also when they are asked for again
 }
 
 func (s *fakeStripe) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -47,6 +48,18 @@ func (s *fakeStripe) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, `{"id":"cus_%s","object":"customer"}`, s.stamp)
 	case strings.HasPrefix(r.URL.Path, "/v1/payment_methods/"):
 		fmt.Fprintf(w, `{"id":%q,"object":"payment_method","type":"card","card":{"brand":"visa","last4":"4242","funding":"debit"}}`, id)
+	case r.URL.Path == "/v1/payment_intents" && r.Method == "GET":
+		_ = r.ParseForm()
+		since, _ := strconv.ParseInt(r.Form.Get("created[gte]"), 10, 64)
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		found := []map[string]any{}
+		for _, pi := range s.intents {
+			if pi["customer"] == r.Form.Get("customer") && pi["created"].(int64) >= since {
+				found = append(found, pi)
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": found, "has_more": false, "url": "/v1/payment_intents"})
 	case r.URL.Path == "/v1/payment_intents":
 		_ = r.ParseForm()
 		time.Sleep(50 * time.Millisecond)
@@ -65,11 +78,17 @@ func (s *fakeStripe) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			s.charges[md["kajigger_invoice_id"]]++
 			amount, _ := strconv.Atoi(r.PostForm.Get("amount"))
-			body, _ = json.Marshal(map[string]any{"id": fmt.Sprintf("pi_%s_%d", s.stamp, s.n), "object": "payment_intent", "status": "succeeded",
-				"amount": amount, "currency": "usd", "created": time.Now().Unix(), "metadata": md})
+			pi := map[string]any{"id": fmt.Sprintf("pi_%s_%d", s.stamp, s.n), "object": "payment_intent", "status": "succeeded",
+				"amount": amount, "currency": "usd", "created": time.Now().Unix(), "customer": r.PostForm.Get("customer"), "metadata": md}
+			s.intents = append(s.intents, pi)
+			body, _ = json.Marshal(pi)
 			s.byKey[r.Header.Get("Idempotency-Key")] = body
 		}
+		lose := s.lose
 		s.mu.Unlock()
+		if lose {
+			panic(http.ErrAbortHandler) // the connection breaks
+		}
 		_, _ = w.Write(body)
 	default:
 		w.WriteHeader(http.StatusNotFound)
@@ -259,7 +278,7 @@ func TestPaymentsOnTwoServers(t *testing.T) {
 	release, held := make(chan struct{}), make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
-		done <- other.withPaymentLock(f.ctx, inv, func() error { close(held); <-release; return nil })
+		done <- other.withPaymentLock(f.ctx, inv, func(context.Context) error { close(held); <-release; return nil })
 	}()
 	<-held
 	answers := make(chan string, 10)
@@ -349,30 +368,129 @@ func TestManyStripeEventsAtOnce(t *testing.T) {
 	}
 }
 
-// The limits are in place on each public payment route, and not on reading the invoice.
+// The payer closes or reloads the page while the charge is being made. The payment is recorded before the next attempt
+// gets its turn, so the invoice is charged once.
+func TestPayerLeavesDuringTheCharge(t *testing.T) {
+	f := newMoneyFixture(t, "Payer leaves")
+	s := newFakeStripe(f)
+	inv := f.invoice("sent", "100")
+	var key string
+	f.must(f.m.a.DB.QueryRow(f.ctx, `select public_key from invoices where id = $1`, inv).Scan(&key))
+	ctx, cancel := context.WithCancel(f.ctx)
+	s.during = cancel
+	b, _ := json.Marshal(map[string]any{"confirmation_token": "ctoken_first" + s.stamp, "expected_total_cents": 10000})
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("key", key)
+	r := httptest.NewRequest("POST", "/", bytes.NewReader(b))
+	_ = f.m.publicPay(httptest.NewRecorder(), r.WithContext(context.WithValue(ctx, chi.RouteCtxKey, rctx))) // nobody reads the answer
+	if ctx.Err() == nil {
+		t.Fatal("the payer did not leave during the charge")
+	}
+	if st, paid := f.invoiceState(inv); st != "paid" || paid != "100.00" {
+		t.Errorf("after the payer left, the invoice is %s with %s paid", st, paid)
+	}
+	if c, _ := f.pay(f.m, inv, "ctoken_second"+s.stamp, 10000); c != http.StatusConflict {
+		t.Errorf("the second attempt: %d, want 409", c)
+	}
+	if n := s.made(inv); n != 1 {
+		t.Errorf("the invoice was charged %d times", n)
+	}
+}
+
+// Stripe makes a charge, but its answer never arrives and no webhook tells of it. The next attempt, by the client or by
+// automatic billing, finds the payment instead of making another one.
+func TestPaymentWithLostAnswer(t *testing.T) {
+	f := newMoneyFixture(t, "Lost answer")
+	s := newFakeStripe(f)
+	lose := func(on bool) {
+		s.mu.Lock()
+		s.lose = on
+		s.mu.Unlock()
+	}
+	lost := func() int64 {
+		t.Helper()
+		inv := f.invoice("sent", "100")
+		lose(true)
+		defer lose(false)
+		if c, _ := f.pay(f.m, inv, fmt.Sprintf("ctoken_%s_%d_lost", s.stamp, inv), 10000); c == http.StatusOK || s.made(inv) != 1 {
+			t.Fatalf("the answer was not lost: %d, %d charges", c, s.made(inv))
+		}
+		if st, _ := f.invoiceState(inv); st != "sent" {
+			t.Fatalf("the invoice is %s before the next attempt", st)
+		}
+		return inv
+	}
+	check := func(who string, inv int64) {
+		t.Helper()
+		if n := s.made(inv); n != 1 {
+			t.Errorf("%s: the invoice was charged %d times", who, n)
+		}
+		if st, paid := f.invoiceState(inv); st != "paid" || paid != "100.00" {
+			t.Errorf("%s: the invoice is %s with %s paid", who, st, paid)
+		}
+	}
+	inv := lost()
+	if c, _ := f.pay(f.m, inv, fmt.Sprintf("ctoken_%s_%d_again", s.stamp, inv), 10000); c != http.StatusConflict {
+		t.Errorf("paying again: %d, want 409", c)
+	}
+	check("the client", inv)
+
+	inv = lost()
+	_, err := f.m.a.DB.Exec(f.ctx, `update clients set autopay_method_id = 'pm_standin' where id = $1`, f.clientID)
+	f.must(err)
+	if _, err := f.m.chargeSaved(f.ctx, inv, "autopay", 0); err == nil {
+		t.Error("automatic billing charged an invoice that was paid")
+	}
+	check("automatic billing", inv)
+
+	// A payment from before the invoice was made belongs to another invoice with the same ID, from before a restore.
+	inv = f.invoice("sent", "100")
+	s.mu.Lock()
+	s.intents = append(s.intents, map[string]any{"id": "pi_older_" + s.stamp, "object": "payment_intent", "status": "succeeded", "amount": 10000, "currency": "usd",
+		"created": time.Now().Add(-24 * time.Hour).Unix(), "customer": "cus_" + s.stamp, "metadata": map[string]string{
+			"kajigger_invoice_id": strconv.FormatInt(inv, 10), "kajigger_client_id": strconv.FormatInt(f.clientID, 10), "base_cents": "10000", "method": "card"}})
+	s.mu.Unlock()
+	if c, code := f.pay(f.m, inv, fmt.Sprintf("ctoken_%s_%d", s.stamp, inv), 10000); c != http.StatusOK {
+		t.Errorf("an invoice with an older payment of the same ID: %d %s", c, code)
+	}
+	check("the newer invoice", inv)
+}
+
+// The limits are in place on each public payment route, and not on reading the invoice. Requests with links that belong to
+// no invoice do not keep a client behind the same address from paying.
 func TestPublicPaymentRoutesAreLimited(t *testing.T) {
-	a := testApp(t)
-	saved := payRequests
-	defer func() { payRequests = saved }()
+	f := newMoneyFixture(t, "Limits")
+	savedPay, savedLost := payRequests, lostLinks
+	defer func() { payRequests, lostLinks = savedPay, savedLost }()
 	r := chi.NewRouter()
-	Mount(r, chi.NewRouter(), a)
-	call := func(method, path string) int {
+	Mount(r, chi.NewRouter(), f.m.a)
+	var real, draft string
+	f.must(f.m.a.DB.QueryRow(f.ctx, `select public_key from invoices where id = $1`, f.invoice("sent", "10")).Scan(&real))
+	f.must(f.m.a.DB.QueryRow(f.ctx, `select public_key from invoices where id = $1`, f.invoice("draft", "10")).Scan(&draft))
+	call := func(method, link, path string) int {
 		w := httptest.NewRecorder()
-		r.ServeHTTP(w, httptest.NewRequest(method, "/public/invoices/no-such-invoice"+path, strings.NewReader(`{"confirmation_token":"ctoken_x"}`)))
+		r.ServeHTTP(w, httptest.NewRequest(method, "/public/invoices/"+link+path, strings.NewReader(`{"confirmation_token":"nonsense"}`)))
 		return w.Code
 	}
-	for _, path := range []string{"/quote", "/pay", "/sync"} {
-		payRequests = &requestCounter{hits: map[[sha256.Size]byte][]time.Time{}}
-		for i := range payPerInvoice {
-			if c := call("POST", path); c != http.StatusNotFound {
-				t.Fatalf("%s, request %d: %d, want 404", path, i+1, c)
+	for path, answer := range map[string]int{"/quote": http.StatusBadRequest, "/pay": http.StatusBadRequest, "/sync": http.StatusOK} {
+		payRequests, lostLinks = newRequestCounter(), newRequestCounter()
+		for i, link := range []string{strings.Repeat("x", 43), "short", draft, strings.Repeat("%20", 40)} {
+			for range payPerAddress {
+				if c := call("POST", link, path); c != http.StatusNotFound && c != http.StatusTooManyRequests {
+					t.Fatalf("%s with link %d of no invoice: %d", path, i, c)
+				}
 			}
 		}
-		if c := call("POST", path); c != http.StatusTooManyRequests {
+		for i := range payPerInvoice {
+			if c := call("POST", real, path); c != answer {
+				t.Fatalf("%s, request %d: %d, want %d", path, i+1, c, answer)
+			}
+		}
+		if c := call("POST", real, path); c != http.StatusTooManyRequests {
 			t.Errorf("%s, request %d: %d, want 429", path, payPerInvoice+1, c)
 		}
-		if c := call("GET", ""); c != http.StatusNotFound {
-			t.Errorf("reading the invoice after that: %d, want 404", c)
+		if c := call("GET", real, ""); c != http.StatusOK {
+			t.Errorf("reading the invoice after that: %d, want 200", c)
 		}
 	}
 }
