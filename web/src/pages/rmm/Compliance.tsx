@@ -68,7 +68,7 @@ function Missing({ d, check, checks }: { d: ComplianceDevice; check: string; che
             {r.state === "fail" && tab
               ? <Link to={`/c/${d.client_id}/devices/${d.device_id}?tab=${tab.id}`} className="font-medium text-red-700 hover:underline">{c.label}</Link>
               : <span className={cx("font-medium", r.state === "fail" ? "text-red-700" : "text-ink-600")}>{c.label}</span>}
-            <span className="text-ink-600">: {r.detail}</span>
+            <span className="text-ink-600">: {r.detail}{r.state === "unknown" && r.fix ? `. ${r.fix}` : ""}</span>
             {x && r.state === "excepted" && <span className="block text-[12.5px] text-ink-500">Excused{x.until ? ` until ${fmtDate(x.until)}` : ""}: {x.reason}</span>}
           </li>
         );

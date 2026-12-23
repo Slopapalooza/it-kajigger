@@ -79,6 +79,7 @@ export function ComplianceCard() {
           const tab = CHECK_TAB[c.id];
           // What passes or does not apply needs one line; the rest says what is wrong and what to do about it.
           const quiet = c.state === "pass" || c.state === "not_applicable";
+          const open = c.state === "fail" || (c.state === "unknown" && !!c.fix);
           return (
             <li key={c.id} className="flex items-start gap-2.5 px-4 py-2">
               <Icon className={cx("mt-0.5 size-4 shrink-0", color)} role="img" aria-label={CHECK_STATE[c.state].label} />
@@ -86,16 +87,16 @@ export function ComplianceCard() {
                 <p className={cx("font-medium", quiet ? "text-ink-700" : "text-ink-900")}>
                   {c.label}{!c.counted && <span className="ml-1.5 font-normal text-ink-400">not counted</span>}
                 </p>
-                <p className="text-[12.5px] text-ink-500">{c.detail}{c.state === "fail" && c.fix ? `. ${c.fix}` : ""}</p>
+                <p className="text-[12.5px] text-ink-500">{c.detail}{open && c.fix ? `. ${c.fix}` : ""}</p>
                 {c.exception && (
                   <p className="text-[12.5px] text-ink-600">
                     Excused{c.exception.created_by_name ? ` by ${c.exception.created_by_name}` : ""}{c.exception.until ? ` until ${fmtDate(c.exception.until)}` : ""}: {c.exception.reason}
                   </p>
                 )}
-                {(c.state === "fail" || c.exception) && (
+                {(open || c.exception) && (
                   <p className="mt-0.5 flex flex-wrap gap-x-3">
-                    {c.state === "fail" && tab && <button type="button" className={link} onClick={() => goToTab(tab.id)}>Open {tab.label}</button>}
-                    {canManage && c.state === "fail" && !c.exception && <button type="button" className={link} onClick={() => setExcusing(c)}>Excuse…</button>}
+                    {open && tab && <button type="button" className={link} onClick={() => goToTab(tab.id)}>Open {tab.label}</button>}
+                    {canManage && open && !c.exception && <button type="button" className={link} onClick={() => setExcusing(c)}>Excuse…</button>}
                     {canManage && c.exception && <button type="button" className={link} onClick={() => setExcusing(c)}>Change</button>}
                     {canManage && c.exception && <button type="button" className={link} onClick={() => void end(c)}>End exception</button>}
                   </p>

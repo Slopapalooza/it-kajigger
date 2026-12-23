@@ -8,19 +8,58 @@
  */
 export type ReportState = "current" | "waiting" | "overdue" | "other_product" | "agent_outdated";
 
+/** The parts of Microsoft Defender's status that decide whether it protects the device. */
+export type DefenderStatus = {
+  antivirus_enabled?: boolean | null; am_service_enabled?: boolean | null; realtime_enabled?: boolean | null; tamper_protected?: boolean | null;
+  running_mode?: string | null; signature_age_days?: number | null;
+};
+
 /** The parts of an antivirus row that decide its state. */
 export type ReportRow = {
   /** null when Microsoft Defender gave no status. */
-  status: unknown; status_error?: string | null; other_products: { enabled?: boolean }[] | null; active_threats: number;
+  status: DefenderStatus | null; status_error?: string | null; active_threats: number;
+  other_products: { name: string; enabled?: boolean; up_to_date?: boolean }[] | null;
+  /** The device's policy manages Defender. */
+  defender_managed?: boolean;
   /** The next report should have arrived long ago: what the device reported then may no longer be so. */
   av_report_overdue?: boolean;
   /** The other antivirus product the server knows of where the report cannot name it. */
   av_known_product?: string | null;
 };
 
+/** Whether Defender only watches beside another antivirus. */
+export const passive = (status: DefenderStatus) => /passive|edr block/i.test(status.running_mode ?? "");
+
+/**
+ * Whether to show Microsoft Defender's settings and actions (protections, scans, attack surface reduction rules) for
+ * a device: its policy manages Defender, or Defender is a working antivirus there (real-time protection on, not in
+ * passive mode), with or without another product installed. Devices protected only by another product see that
+ * product instead. Other antivirus and EDR products get their own checks here as they are supported.
+ */
+export function showDefender(status: DefenderStatus | null | undefined, managedByPolicy: boolean): boolean {
+  if (managedByPolicy) return true;
+  if (!status || passive(status)) return false;
+  return status.antivirus_enabled !== false && status.realtime_enabled === true;
+}
+
+/** Shown when the agent reports that Microsoft Defender is installed but gives no answer, and nothing else is active. */
+export const DEFENDER_SILENT = "Microsoft Defender does not answer";
+
+/** Problems with the antivirus products other than Defender, for devices that do not use Defender. */
+export function otherProductProblems(others: { name: string; enabled?: boolean; up_to_date?: boolean }[] | null | undefined): string[] {
+  const list = others ?? [];
+  if (!list.some((o) => o.enabled !== false)) return ["No active antivirus"];
+  // A disabled product beside an enabled one is usually a leftover; only the working ones matter.
+  return list.filter((o) => o.enabled !== false && o.up_to_date === false).map((o) => `${o.name} is out of date`);
+}
+
 /** Whether Defender gave no answer while no other product is active. */
 export const defenderSilent = (statusError: string | null | undefined, others: { enabled?: boolean }[] | null | undefined): boolean =>
   !!statusError && !(others ?? []).some((o) => o.enabled !== false);
+
+/** Whether Defender's status says that it is on or off. */
+const defenderTold = (s: DefenderStatus | null): boolean =>
+  !!s && (s.realtime_enabled != null || s.antivirus_enabled === false || passive(s) || /^\s*not running/i.test(s.running_mode ?? ""));
 
 /**
  * A row's state, given whether anything is wrong with it. A report that is overdue never reads as protected. "other" is a
@@ -30,8 +69,30 @@ export function protectionState(r: ReportRow, hasProblems: boolean): "protected"
   if (r.active_threats > 0) return "problem";
   if (r.av_known_product) return "other";
   if (r.av_report_overdue) return "unknown";
-  if (!r.status && !defenderSilent(r.status_error, r.other_products)) return "unknown";
+  if (!defenderTold(r.status) && !r.status_error && !r.other_products?.length) return "unknown";
   return hasProblems ? "problem" : "protected";
+}
+
+/**
+ * What is wrong with a device's protection, most serious first; empty when everything is fine. `old` is why its report no
+ * longer counts, or null. While another product is on, Windows turns Defender off, whatever a policy sets for it.
+ */
+export function protectionProblems(r: ReportRow, old: string | null): string[] {
+  const s = r.status;
+  const others = r.other_products ?? [];
+  const out: string[] = [];
+  if (r.active_threats > 0) out.push(`${r.active_threats} active ${r.active_threats === 1 ? "threat" : "threats"}`);
+  if (r.av_known_product) return out;
+  if (old) return [...out, old];
+  if (!s && defenderSilent(r.status_error, others)) return [...out, DEFENDER_SILENT];
+  if (!s && !others.length) return [...out, "No status reported"];
+  if (!s || !showDefender(s, !!r.defender_managed && !others.some((o) => o.enabled !== false))) return [...out, ...otherProductProblems(others)];
+  if (s.realtime_enabled === false) out.push("Real-time protection is off");
+  if (s.antivirus_enabled === false) out.push("Antivirus is disabled");
+  if (s.am_service_enabled === false) out.push("Antimalware service is stopped");
+  if ((s.signature_age_days ?? 0) > 7) out.push("Definitions are out of date");
+  if (s.tamper_protected === false) out.push("Tamper protection is off");
+  return out;
 }
 
 /**

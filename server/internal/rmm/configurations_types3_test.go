@@ -7,11 +7,11 @@ import (
 	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	_ "embed"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"math/big"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -591,17 +591,16 @@ func TestCertificateAlgorithms(t *testing.T) {
 	}
 }
 
+//go:embed testdata/dhcp_rules.json
+var dhcpRules []byte
+
 // The agent and the form in the browser refuse the same rules: they read these cases too.
 func TestRulesThatBlockDHCP(t *testing.T) {
-	raw, err := os.ReadFile("testdata/dhcp_rules.json")
-	if err != nil {
-		t.Fatal(err)
-	}
 	var cases []struct {
 		Blocks bool
 		Rule   json.RawMessage
 	}
-	if err := json.Unmarshal(raw, &cases); err != nil || len(cases) < 20 {
+	if err := json.Unmarshal(dhcpRules, &cases); err != nil || len(cases) < 20 {
 		t.Fatalf("%d cases: %v", len(cases), err)
 	}
 	for _, c := range cases {

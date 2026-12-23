@@ -1147,7 +1147,7 @@ The agent checks these once a minute and sends an `event` with `kind: "condition
   antivirus is on. Agents up to 0.1.43 hold it back for as long as Defender does not answer.
 - The server notes when a device last reported its `antivirus` section. The report counts for two inventory intervals
   (`agent.inventory_minutes`) and two hours, four hours by default. After that the server shows the device's protection
-  as not known, and the `av_health` condition raises an alert once the device has been connected for two hours: enough
+  as not known, the compliance check no longer passes, and the `av_health` condition raises an alert once the device has been connected for two hours: enough
   for a scan for updates and a first report that was held back. When the interval becomes shorter, the device has the new
   limit from that moment, or what was left of the old one if that is less. A longer interval does not make an overdue
   report current again; only the next report does.

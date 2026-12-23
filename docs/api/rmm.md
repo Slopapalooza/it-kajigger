@@ -887,6 +887,11 @@ has been missing for more than `update_days`. Rejected ones do not count; `detai
 replaces one the device never installed goes on counting from the day the first was reported. Without a late update, a device
 whose last complete search is more than 30 days old, or that has none, is `unknown`.
 
+`antivirus` passes only by a current report. It is `unknown` while `av_report_overdue` is true (any `av_report_state` but
+`current`), before the first report, while only `av_known_product` is known, and when the report says nothing about an antivirus. It
+fails when the report says that none is on, or that Microsoft Defender does not answer. `fix` says what to do, also for
+`unknown`.
+
 | Method | Path | Notes |
 |---|---|---|
 | GET | `/rmm/compliance/summary` | `client_id` -> `{ devices: { total, pass, fail, unknown }, checks: [{ id, label, requirement, counted, pass, fail, unknown, excepted, not_applicable }], settings }`. |

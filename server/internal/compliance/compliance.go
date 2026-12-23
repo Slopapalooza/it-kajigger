@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"kajigger/internal/antivirus"
 	"kajigger/internal/app"
 	"kajigger/internal/devices"
 	"kajigger/internal/httpx"
@@ -163,7 +164,11 @@ type facts struct {
 	device                       Device
 	osVersion, osBuild           string
 	encryption, firewall, av     []byte
+	avStatusError                string
 	otherProducts                []byte
+	avReported                   bool       // the device has sent an antivirus report
+	avReportedAt                 *time.Time // when; nil for one from before the server noted the time
+	avState, avStandIn           string     // antivirus.StateSQL and StandInSQL
 	encryptionAt, lastScanAt     *time.Time
 	overdue                      int
 	oldest                       *time.Time
@@ -178,7 +183,8 @@ func Load(ctx context.Context, a *app.App, s Settings, where string, args []any)
 	args = append(slices.Clone(args), s.UpdateDays)
 	rows, err := a.DB.Query(ctx, `select d.id, coalesce(d.display_name, d.hostname), d.client_id, c.name, `+devices.TypeSQL+`, d.role, d.os_name, d.online,
 			d.last_seen_at, coalesce(d.os_version, ''), coalesce(d.os_build, ''), d.encryption, d.encryption_at,
-			d.inventory -> 'system' -> 'firewall', d.av -> 'status', d.av -> 'other_products',
+			d.inventory -> 'system' -> 'firewall', d.av -> 'status', coalesce(d.av ->> 'status_error', ''), d.av -> 'other_products',
+			d.av <> '{}' and d.av_report_due_at is not null, d.av_reported_at, `+antivirus.StateSQL+`, coalesce(`+antivirus.StandInSQL+`, ''),
 			`+patching.LastSearchSQL("d")+`,
 			pt.n, pt.oldest, pt.blocked, cf.n, cf.failed, cf.differ,
 			(select jsonb_object_agg(x.check_id, jsonb_build_object('reason', x.reason, 'until', x.until, 'created_at', x.created_at,
@@ -207,8 +213,8 @@ func Load(ctx context.Context, a *app.App, s Settings, where string, args []any)
 		var exceptions []byte
 		d := &f.device
 		if err := rows.Scan(&d.ID, &d.Name, &d.ClientID, &d.ClientName, &d.Type, &d.Role, &d.OSName, &d.Online, &d.LastSeenAt, &f.osVersion, &f.osBuild,
-			&f.encryption, &f.encryptionAt, &f.firewall, &f.av, &f.otherProducts, &f.lastScanAt, &f.overdue, &f.oldest, &d.BlockedUpdates, &f.configs, &f.configsFailed,
-			&f.configsDiffer, &exceptions); err != nil {
+			&f.encryption, &f.encryptionAt, &f.firewall, &f.av, &f.avStatusError, &f.otherProducts, &f.avReported, &f.avReportedAt, &f.avState, &f.avStandIn,
+			&f.lastScanAt, &f.overdue, &f.oldest, &d.BlockedUpdates, &f.configs, &f.configsFailed, &f.configsDiffer, &exceptions); err != nil {
 			return nil, err
 		}
 		d.Exceptions = map[string]Exception{}
@@ -241,7 +247,7 @@ func evaluate(f *facts, s Settings, now time.Time) {
 			case "firewall":
 				r = firewall(f)
 			case "antivirus":
-				r = antivirus(f, s)
+				r = antivirusOn(f, s, now)
 			case "updates":
 				r = updates(f, s, now)
 			case "windows":
@@ -372,10 +378,36 @@ func join(s []string) string {
 	return strings.Join(s[:len(s)-1], ", ") + ", and " + s[len(s)-1]
 }
 
-// passiveMode matches Defender's running modes beside another antivirus ("Passive Mode", "EDR Block Mode").
-var passiveMode = regexp.MustCompile(`(?i)passive|edr block`)
+var (
+	// passiveMode matches Defender's running modes beside another antivirus ("Passive Mode", "EDR Block Mode").
+	passiveMode = regexp.MustCompile(`(?i)passive|edr block`)
+	// notRunning matches the running mode of a Defender that is stopped or that Windows turned off ("Not running").
+	notRunning = regexp.MustCompile(`(?i)^\s*not running`)
+)
 
-func antivirus(f *facts, s Settings) Result {
+// antivirusOn is the antivirus check. Only a current report says that an antivirus is on: without one the state is not
+// known, whatever the last report said (internal/antivirus).
+func antivirusOn(f *facts, s Settings, now time.Time) Result {
+	unknown := func(detail, fix string) Result { return Result{State: Unknown, Detail: detail, Fix: fix} }
+	const update = "Update the agent to see it."
+	switch f.avState {
+	case antivirus.Other:
+		return unknown(f.avStandIn+" is installed, but this version of the agent does not report whether it is on", update)
+	case antivirus.OldAgent:
+		return unknown("This version of the agent does not report while Microsoft Defender is off or does not answer", update)
+	case antivirus.Overdue:
+		detail := "There is no current antivirus report"
+		if f.avReportedAt != nil {
+			detail += ": the last one came " + ago(now.Sub(*f.avReportedAt))
+		}
+		if !f.device.Online {
+			return unknown(detail, "The device sends one when it is online again.")
+		}
+		return unknown(detail, "One comes within two hours of connecting. If not, look at the agent's log.")
+	}
+	if !f.avReported {
+		return unknown("Not known yet: the device has not sent its first antivirus report", "It comes within two hours of connecting.")
+	}
 	var other []struct {
 		Name    string `json:"name"`
 		Enabled *bool  `json:"enabled"`
@@ -386,29 +418,56 @@ func antivirus(f *facts, s Settings) Result {
 			return Result{State: Pass, Detail: strings.TrimSpace(p.Name) + " is on"}
 		}
 	}
+	const excuse = "excuse the device from this check."
+	if f.avStandIn != "" {
+		return unknown(f.avStandIn+" is installed, but Windows Server does not say whether it is on", "Check it on the server. If it is on, "+excuse)
+	}
 	var st *struct {
 		RealtimeEnabled  *bool    `json:"realtime_enabled"`
 		AntivirusEnabled *bool    `json:"antivirus_enabled"`
 		SignatureAgeDays *float64 `json:"signature_age_days"`
 		RunningMode      string   `json:"running_mode"`
 	}
-	if len(f.av) == 0 || json.Unmarshal(f.av, &st) != nil || st == nil {
-		return Result{State: Unknown, Detail: "The device has not reported its antivirus"}
-	}
 	const fix = "Open the device's Antivirus tab, or set Microsoft Defender in its policy."
+	if len(f.av) == 0 || json.Unmarshal(f.av, &st) != nil || st == nil {
+		switch {
+		case f.avStatusError != "":
+			return Result{State: Fail, Detail: "Microsoft Defender does not answer, and no other antivirus is on",
+				Fix: "Check on the device that the Microsoft Defender Antivirus service is running."}
+		case len(other) > 0:
+			return Result{State: Fail, Detail: strings.TrimSpace(other[0].Name) + " is off, and Microsoft Defender reports no status", Fix: "Turn it on on the device."}
+		}
+		return unknown("The device reports no antivirus that Windows knows of", "Check on the device which one it has. If one is on, "+excuse)
+	}
 	switch {
+	case notRunning.MatchString(st.RunningMode):
+		return Result{State: Fail, Detail: "Microsoft Defender is not running, and no other antivirus is on", Fix: fix}
 	case st.AntivirusEnabled != nil && !*st.AntivirusEnabled:
 		return Result{State: Fail, Detail: "Microsoft Defender is off, and no other antivirus is on", Fix: fix}
 	case passiveMode.MatchString(st.RunningMode):
 		return Result{State: Fail, Detail: "Microsoft Defender is in passive mode, and no other antivirus is on", Fix: fix}
-	case st.RealtimeEnabled != nil && !*st.RealtimeEnabled:
+	case st.RealtimeEnabled == nil:
+		return unknown("Microsoft Defender did not say whether it is on", "Open the device's Antivirus tab.")
+	case !*st.RealtimeEnabled:
 		return Result{State: Fail, Detail: "Real-time protection is off", Fix: fix}
 	case st.SignatureAgeDays != nil && *st.SignatureAgeDays > float64(s.SignatureDays):
 		return Result{State: Fail, Detail: fmt.Sprintf("Microsoft Defender's definitions are %.0f days old", *st.SignatureAgeDays), Fix: fix}
-	case st.AntivirusEnabled == nil && st.RealtimeEnabled == nil:
-		return Result{State: Unknown, Detail: "Microsoft Defender's state could not be read"}
 	}
 	return Result{State: Pass, Detail: "Microsoft Defender is on"}
+}
+
+// ago is a time in the past in words: hours for the first two days, then days.
+func ago(d time.Duration) string {
+	switch h := int(d.Hours()); {
+	case h < 1:
+		return "less than an hour ago"
+	case h == 1:
+		return "1 hour ago"
+	case h < 48:
+		return fmt.Sprintf("%d hours ago", h)
+	default:
+		return days(h/24) + " ago"
+	}
 }
 
 func updates(f *facts, s Settings, now time.Time) Result {

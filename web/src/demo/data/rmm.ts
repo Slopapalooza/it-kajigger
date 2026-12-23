@@ -1362,7 +1362,7 @@ function avInfo(d: DemoDevice) {
   };
 }
 /** When the device last reported its antivirus: with the hourly inventory while it was online. */
-const avReport = (d: DemoDevice) => ({
+export const avReport = (d: DemoDevice) => ({
   av_reported_at: d.online ? minutesAgo(5 + (d.id % 50)) : d.last_seen_at, av_report_overdue: !d.online, av_report_state: d.online ? "current" : "waiting",
   av_known_product: null, av_known_product_at: null,
 });

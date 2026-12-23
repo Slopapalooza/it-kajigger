@@ -164,7 +164,7 @@ with random characters.
 |---|---|
 | Drive encryption | BitLocker protects the Windows drive. Laptops and desktops only, unless you change that. |
 | Firewall | Windows Firewall is on for every kind of network, or another firewall is. |
-| Antivirus | An antivirus is on, and Microsoft Defender's definitions are at most 7 days old. |
+| Antivirus | An antivirus is on, by a current report from the device, and Microsoft Defender's definitions are at most 7 days old ([more](#when-the-antivirus-is-not-known)). |
 | Updates | No critical or important update has been missing for more than 14 days, and it searched for updates in the last 30 days ([more](#how-updates-count)). |
 | Windows version | Microsoft still sends updates for its version of Windows. |
 | Configurations | Every configuration on it is applied, and none differs. |
@@ -185,9 +185,27 @@ Compliance uses the same rule as the Patching page and **Reports › Device heal
 - A device whose last complete search for updates is more than 30 days old is **Not known**, unless an update it is
   known to lack is late already.
 
+### When the antivirus is not known
+
+Devices report their antivirus with every inventory, once an hour by default. A report counts for two of these intervals
+and two hours more: four hours by default. After that nobody knows whether the antivirus is still on, so the device is
+**Not known**, never compliant, whatever its last report said. The **Antivirus** page and the device's **Antivirus** tab
+say the same.
+
+| What the check says | What to do |
+|---|---|
+| Not known yet | Nothing: a device that has just enrolled, or whose antivirus does not answer yet, sends its first report within two hours of connecting. |
+| No current report, device offline | Nothing: the device reports when it is online again. |
+| No current report, device online | Look at the agent's log on the device. |
+| This version of the agent does not report it | Update the agent. Agents up to 0.1.43 do not report while Microsoft Defender is off, as it is beside another product. |
+| A product is installed, but Windows Server does not say whether it is on | Check it on the server, then excuse the device from the check. |
+| No antivirus that Windows knows of | Check on the device which one it has. If one is on, excuse the device. |
+
+An antivirus that the device reports as off, not running, or not answering is **Not compliant**.
+
 ### Excusing a device
 
-A device's Overview has the same checks with the way to fix each one. When a device cannot meet one, **Excuse** it with
+A device's Overview has the same checks with what to do about each one. When a device cannot meet one, **Excuse** it with
 a reason and, if you like, a last day; it then counts as compliant without it. **Reports › Security compliance** lists
 the result per device, client, or requirement, with every exception and its reason, to print or export for an audit or
 a cyber insurance form.

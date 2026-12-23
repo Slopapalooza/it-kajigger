@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"kajigger/internal/antivirus"
 )
 
 var now = time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
@@ -16,6 +18,8 @@ func healthy() *facts {
 		encryption: []byte(`{"supported": true, "readiness": {"mount_point": "C:"}, "volumes": [{"mount_point": "C:", "protection": "on", "status": "fully_encrypted"}]}`),
 		firewall:   []byte(`{"running": true, "profiles": {"domain": true, "private": true, "public": true}, "products": []}`),
 		av:         []byte(`{"antivirus_enabled": true, "realtime_enabled": true, "signature_age_days": 1, "running_mode": "Normal"}`),
+		avReported: true,
+		avState:    "current",
 	}
 }
 
@@ -72,6 +76,15 @@ func TestChecks(t *testing.T) {
 			f.av = []byte(`{"antivirus_enabled": true, "realtime_enabled": true, "signature_age_days": 9}`)
 		}, Fail, Fail, "9 days"},
 		{"empty status", "antivirus", func(f *facts, _ *Settings) { f.av = []byte(`{}`) }, Unknown, Unknown, ""},
+		{"no current report", "antivirus", func(f *facts, _ *Settings) { f.avState, f.avReportedAt = antivirus.Overdue, &two }, Unknown, Unknown, "the last one came 20 days ago"},
+		{"no current report, another antivirus in the last one", "antivirus", func(f *facts, _ *Settings) {
+			f.avState, f.otherProducts = antivirus.Overdue, []byte(`[{"name": "Other AV", "enabled": true}]`)
+		}, Unknown, Unknown, "no current antivirus report"},
+		{"no antivirus report yet", "antivirus", func(f *facts, _ *Settings) { f.av, f.avReported = nil, false }, Unknown, Unknown, "Not known yet"},
+		{"an agent that cannot tell", "antivirus", func(f *facts, _ *Settings) { f.avState = antivirus.OldAgent }, Unknown, Unknown, "This version of the agent"},
+		{"no current report, excused", "antivirus", func(f *facts, _ *Settings) {
+			f.avState, f.device.Exceptions = antivirus.Overdue, map[string]Exception{"antivirus": {Reason: "Kiosk"}}
+		}, Excepted, Pass, ""},
 		{"overdue updates", "updates", func(f *facts, _ *Settings) { f.overdue, f.oldest = 3, &two }, Fail, Fail, "3 critical or important updates have been missing for up to 20 days"},
 		{"overdue and blocked updates", "updates", func(f *facts, _ *Settings) { f.overdue, f.oldest, f.device.BlockedUpdates = 1, &two, 2 }, Fail, Fail,
 			"1 critical or important update has been missing for 20 days (2 blocked updates do not count)"},
@@ -97,6 +110,14 @@ func TestChecks(t *testing.T) {
 		r := f.device.Results[c.check]
 		if r.State != c.state || f.device.State != c.device || !strings.Contains(r.Detail, c.detail) {
 			t.Errorf("%s: check %s (%s), device %s; want %s, %s", c.name, r.State, r.Detail, f.device.State, c.state, c.device)
+		}
+	}
+}
+
+func TestAgo(t *testing.T) {
+	for d, want := range map[time.Duration]string{10 * time.Minute: "less than an hour ago", 90 * time.Minute: "1 hour ago", 47 * time.Hour: "47 hours ago", 50 * time.Hour: "2 days ago"} {
+		if got := ago(d); got != want {
+			t.Errorf("%s: %s, want %s", d, got, want)
 		}
 	}
 }

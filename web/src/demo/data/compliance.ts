@@ -6,7 +6,7 @@ import type { CheckId, CheckState, ComplianceException, ComplianceSettings } fro
 import { CONFIG_AGENT } from "@/lib/configurations";
 import { deviceByName, devices, type DemoDevice } from "./base";
 import { configurationStates } from "./configurations";
-import { avStatus, bitlockerState, patches, ratedSeverity } from "./rmm";
+import { avReport, avStatus, bitlockerState, patches, ratedSeverity } from "./rmm";
 import { day, daysAgo, DemoError, get, on, type Ctx } from "../server";
 
 const CHECKS: { id: CheckId; label: string; requirement: string }[] = [
@@ -48,6 +48,12 @@ function firewall(d: DemoDevice): Result {
 
 function antivirus(d: DemoDevice): Result {
   const st = avStatus(d);
+  const report = avReport(d);
+  if (report.av_report_overdue) {
+    const hours = Math.floor((Date.now() - Date.parse(report.av_reported_at ?? "")) / 3600_000);
+    const ago = hours < 1 ? "less than an hour ago" : hours === 1 ? "1 hour ago" : hours < 48 ? `${hours} hours ago` : `${plural(Math.floor(hours / 24))} ago`;
+    return { state: "unknown", detail: `There is no current antivirus report: the last one came ${ago}`, fix: "The device sends one when it is online again." };
+  }
   const fix = "Open the device's Antivirus tab, or set Microsoft Defender in its policy.";
   if (!st.realtime_enabled) return { state: "fail", detail: "Real-time protection is off", fix };
   if (st.signature_age_days > settings.signature_days) return { state: "fail", detail: `Microsoft Defender's definitions are ${st.signature_age_days} days old`, fix };

@@ -40,7 +40,8 @@ test("a device locked down without DNS is to be released before the server moves
 test("a Defender that does not answer is a problem unless another product is on", () => {
   const silent = { status: null, status_error: "0x800106ba" };
   assert.equal(protectionState(row(silent), true), "problem");
-  assert.equal(protectionState(row({ ...silent, other_products: [{ enabled: true }] }), false), "unknown");
+  assert.equal(protectionState(row({ ...silent, other_products: [{ enabled: true }] }), false), "protected");
+  assert.equal(protectionState(row({ status: null, other_products: [{ enabled: false }] }), true), "problem");
   assert.equal(defenderSilent("0x800106ba", [{ enabled: false }]), true);
   assert.equal(defenderSilent(null, []), false);
 });

@@ -9,10 +9,10 @@ import { Badge, Button, cx, EmptyState, PageHeader, Tooltip, useFeedback } from 
 import { ScopeNote } from "@/layout/AppShell";
 import { api, type List } from "@/lib/api";
 import {
-  DEFENDER_SILENT, defenderInactive, knownProductNote, knownProductSeen, lockSource, otherProductProblems, overdueReport, protectionStates, showDefender, TAMPER_GUIDANCE,
+  defenderInactive, knownProductNote, knownProductSeen, lockSource, overdueReport, protectionStates, showDefender, TAMPER_GUIDANCE,
   type AvFeature,
 } from "@/lib/antivirus";
-import { defenderSilent, protectionState } from "@/lib/antivirusFacts";
+import { protectionProblems, protectionState } from "@/lib/antivirusFacts";
 import { fmtDateTime, plural } from "@/lib/format";
 import { useCan, useInvalidate, useScope } from "@/lib/scope";
 import { bulkAction, deviceAction, errorMessage } from "./actions";
@@ -33,25 +33,7 @@ const activeOthers = (r: AvRow) => (r.other_products ?? []).filter((o) => o.enab
 /** Why the row's stored state does not count, or null. */
 const overdue: (r: AvRow) => string | null = overdueReport;
 
-/** What is wrong with a device's protection, most serious first. Empty when everything is fine. */
-function problems(r: AvRow): string[] {
-  const s = r.status;
-  const out: string[] = [];
-  if (r.active_threats > 0) out.push(`${r.active_threats} active ${r.active_threats === 1 ? "threat" : "threats"}`);
-  if (r.av_known_product) return out;
-  const old = overdue(r);
-  if (old) return [...out, old];
-  if (!s && defenderSilent(r.status_error, r.other_products)) return [...out, DEFENDER_SILENT];
-  if (!s && !r.other_products?.length) return [...out, "No status reported"];
-  if (!usesDefender(r)) return [...out, ...otherProductProblems(r.other_products)];
-  if (!s) return out;
-  if (s.realtime_enabled === false) out.push("Real-time protection is off");
-  if (s.antivirus_enabled === false) out.push("Antivirus is disabled");
-  if (s.am_service_enabled === false) out.push("Antimalware service is stopped");
-  if ((s.signature_age_days ?? 0) > 7) out.push("Definitions are out of date");
-  if (s.tamper_protected === false) out.push("Tamper protection is off");
-  return out;
-}
+const problems = (r: AvRow): string[] => protectionProblems(r, overdue(r));
 
 /** The protections that are off on one device, each with "Turn on" when the agent can change it. */
 function OffProtections({ row, onTurnOn }: { row: AvRow; onTurnOn: ((features: AvFeature[]) => void) | null }) {
