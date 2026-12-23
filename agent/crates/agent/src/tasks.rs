@@ -82,6 +82,10 @@ pub async fn antivirus_policy(core: Arc<Core>) {
                 time::OffsetDateTime::now_utc(),
             ) {
                 core.apply_antivirus_policy().await;
+                // A policy that came meanwhile woke nobody: this loop was not waiting. It does not have to wait 10 minutes.
+                if core.policy().version != policy.version && !core.stop.is_canceled() {
+                    continue;
+                }
             }
         }
         if !wait(&core, Duration::from_secs(600)).await {
