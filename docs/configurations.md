@@ -161,12 +161,26 @@ with random characters.
 | Drive encryption | BitLocker protects the Windows drive. Laptops and desktops only, unless you change that. |
 | Firewall | Windows Firewall is on for every kind of network, or another firewall is. |
 | Antivirus | An antivirus is on, and Microsoft Defender's definitions are at most 7 days old. |
-| Updates | No critical or important update has been missing for more than 14 days. |
+| Updates | No critical or important update has been missing for more than 14 days, and it searched for updates in the last 30 days ([more](#how-updates-count)). |
 | Windows version | Microsoft still sends updates for its version of Windows. |
 | Configurations | Every configuration on it is applied, and none differs. |
 
 A device that has not reported enough, or was offline for more than 30 days, is **Not known**. Administrators choose
 which requirements count, and the numbers, under **Requirements**.
+
+### How updates count
+
+Compliance uses the same rule as the Patching page and **Reports › Device health**:
+
+- An update that Microsoft gave no rating counts as important when it is a security update, and as critical when it is a
+  critical update. Most monthly updates come without a rating.
+- **Blocked updates do not count.** The check and the report say how many there are.
+- The days start when the device first reported the update. When a new monthly update replaces one that was never
+  installed, the days go on: a device that installs none fails after 14 days and stays that way.
+- A device whose last complete search for updates is more than 30 days old is **Not known**, unless an update it is
+  known to lack is late already.
+
+### Excusing a device
 
 A device's Overview has the same checks with the way to fix each one. When a device cannot meet one, **Excuse** it with
 a reason and, if you like, a last day; it then counts as compliant without it. **Reports › Security compliance** lists

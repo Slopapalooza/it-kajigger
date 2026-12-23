@@ -15,6 +15,7 @@ import (
 	"kajigger/internal/app"
 	"kajigger/internal/devices"
 	"kajigger/internal/httpx"
+	"kajigger/internal/patching"
 )
 
 // The states of a check on a device, and of a device (which has no excepted or not_applicable).
@@ -38,7 +39,7 @@ var Checks = []Check{
 	{"encryption", "Drive encryption", "BitLocker protects the Windows drive"},
 	{"firewall", "Firewall", "Windows Firewall is on for every kind of network, or another firewall is"},
 	{"antivirus", "Antivirus", "An antivirus is on, and Microsoft Defender's definitions are current"},
-	{"updates", "Updates", "No critical or important update has been missing for too long"},
+	{"updates", "Updates", "No critical or important update has been missing for too long (blocked updates do not count)"},
 	{"windows", "Windows version", "Microsoft still sends updates for this version of Windows"},
 	{"configurations", "Configurations", "Every configuration on the device is applied, and none differs"},
 }
@@ -152,6 +153,9 @@ type Device struct {
 	State      string               `json:"state"`
 	Results    map[string]Result    `json:"checks"`
 	Exceptions map[string]Exception `json:"exceptions"`
+	// BlockedUpdates is how many critical and important updates the device lacks that do not count, because a technician
+	// or a rule blocked them.
+	BlockedUpdates int `json:"-"`
 }
 
 // facts is what the checks read about a device.
@@ -175,15 +179,17 @@ func Load(ctx context.Context, a *app.App, s Settings, where string, args []any)
 	rows, err := a.DB.Query(ctx, `select d.id, coalesce(d.display_name, d.hostname), d.client_id, c.name, `+devices.TypeSQL+`, d.role, d.os_name, d.online,
 			d.last_seen_at, coalesce(d.os_version, ''), coalesce(d.os_build, ''), d.encryption, d.encryption_at,
 			d.inventory -> 'system' -> 'firewall', d.av -> 'status', d.av -> 'other_products',
-			case when d.patch_summary ->> 'last_scan_at' ~ '^\d{4}-\d{2}-\d{2}T' then (d.patch_summary ->> 'last_scan_at')::timestamptz end,
-			pt.n, pt.oldest, cf.n, cf.failed, cf.differ,
+			`+patching.LastSearchSQL("d")+`,
+			pt.n, pt.oldest, pt.blocked, cf.n, cf.failed, cf.differ,
 			(select jsonb_object_agg(x.check_id, jsonb_build_object('reason', x.reason, 'until', x.until, 'created_at', x.created_at,
 				'created_by_name', (select u.name from users u where u.id = x.created_by)))
 				from compliance_exceptions x where x.device_id = d.id and (x.until is null or x.until >= current_date))
 		from devices d join clients c on c.id = d.client_id
-		left join lateral (select count(*) as n, min(p.detected_at) as oldest from device_patches p where p.device_id = d.id
-			and p.status in ('pending', 'approved', 'failed') and p.severity in ('critical', 'important')
-			and p.detected_at < now() - make_interval(days => $`+fmt.Sprint(n+1)+`)) pt on true
+		left join lateral (select count(*) filter (where x.late) as n, min(x.missing_since) filter (where x.late) as oldest,
+				count(*) filter (where x.blocked) as blocked
+			from (select p.missing_since, `+patching.BlockedSQL("p")+` as blocked,
+					`+patching.MissingSQL("p")+` and p.missing_since < now() - make_interval(days => $`+fmt.Sprint(n+1)+`) as late
+				from device_patches p where p.device_id = d.id) x) pt on true
 		left join lateral (select count(*) as n,
 				coalesce(array_agg(distinct g.name) filter (where dc.state = 'failed'), '{}') as failed,
 				coalesce(array_agg(distinct g.name) filter (where dc.state = 'differs'), '{}') as differ
@@ -201,7 +207,7 @@ func Load(ctx context.Context, a *app.App, s Settings, where string, args []any)
 		var exceptions []byte
 		d := &f.device
 		if err := rows.Scan(&d.ID, &d.Name, &d.ClientID, &d.ClientName, &d.Type, &d.Role, &d.OSName, &d.Online, &d.LastSeenAt, &f.osVersion, &f.osBuild,
-			&f.encryption, &f.encryptionAt, &f.firewall, &f.av, &f.otherProducts, &f.lastScanAt, &f.overdue, &f.oldest, &f.configs, &f.configsFailed,
+			&f.encryption, &f.encryptionAt, &f.firewall, &f.av, &f.otherProducts, &f.lastScanAt, &f.overdue, &f.oldest, &d.BlockedUpdates, &f.configs, &f.configsFailed,
 			&f.configsDiffer, &exceptions); err != nil {
 			return nil, err
 		}
@@ -406,6 +412,13 @@ func antivirus(f *facts, s Settings) Result {
 }
 
 func updates(f *facts, s Settings, now time.Time) Result {
+	blocked := ""
+	switch n := f.device.BlockedUpdates; {
+	case n == 1:
+		blocked = " (1 blocked update does not count)"
+	case n > 1:
+		blocked = fmt.Sprintf(" (%d blocked updates do not count)", n)
+	}
 	if f.overdue > 0 {
 		what := fmt.Sprintf("%d critical or important updates have", f.overdue)
 		if f.overdue == 1 {
@@ -416,17 +429,18 @@ func updates(f *facts, s Settings, now time.Time) Result {
 			age = int(now.Sub(*f.oldest).Hours() / 24)
 		}
 		if f.overdue > 1 {
-			return Result{State: Fail, Detail: fmt.Sprintf("%s been missing for up to %s", what, days(age)), Fix: "Install them from the device's Patching tab."}
+			return Result{State: Fail, Detail: fmt.Sprintf("%s been missing for up to %s%s", what, days(age), blocked), Fix: "Install them from the device's Patching tab."}
 		}
-		return Result{State: Fail, Detail: fmt.Sprintf("%s been missing for %s", what, days(age)), Fix: "Install it from the device's Patching tab."}
+		return Result{State: Fail, Detail: fmt.Sprintf("%s been missing for %s%s", what, days(age), blocked), Fix: "Install it from the device's Patching tab."}
 	}
 	if f.lastScanAt == nil {
-		return Result{State: Unknown, Detail: "The device has not looked for updates yet"}
+		return Result{State: Unknown, Detail: "The device has not completed a search for updates yet"}
 	}
-	if now.Sub(*f.lastScanAt) > time.Duration(s.StaleDays)*24*time.Hour {
-		return Result{State: Unknown, Detail: "The device last looked for updates " + days(int(now.Sub(*f.lastScanAt).Hours()/24)) + " ago"}
+	// The same limit as in the device report and on the pages, whatever StaleDays says about being online.
+	if now.Sub(*f.lastScanAt) > patching.KnownDays*24*time.Hour {
+		return Result{State: Unknown, Detail: "The device last completed a search for updates " + days(int(now.Sub(*f.lastScanAt).Hours()/24)) + " ago"}
 	}
-	return Result{State: Pass, Detail: "No critical or important update has been missing for more than " + days(s.UpdateDays)}
+	return Result{State: Pass, Detail: "No critical or important update has been missing for more than " + days(s.UpdateDays) + blocked}
 }
 
 func configurations(f *facts) Result {
@@ -446,6 +460,8 @@ func configurations(f *facts) Result {
 type Tally struct {
 	Total, Pass, Fail, Unknown int
 	Checks                     map[string]map[string]int // check -> state -> devices
+	// BlockedUpdates is how many blocked critical and important updates the devices lack, WithBlocked how many lack one.
+	BlockedUpdates, WithBlocked int
 }
 
 // Count tallies devices.
@@ -465,6 +481,10 @@ func Count(list []Device) Tally {
 		}
 		for id, r := range d.Results {
 			t.Checks[id][r.State]++
+		}
+		if d.BlockedUpdates > 0 {
+			t.BlockedUpdates += d.BlockedUpdates
+			t.WithBlocked++
 		}
 	}
 	return t

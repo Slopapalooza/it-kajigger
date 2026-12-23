@@ -73,7 +73,15 @@ func TestChecks(t *testing.T) {
 		}, Fail, Fail, "9 days"},
 		{"empty status", "antivirus", func(f *facts, _ *Settings) { f.av = []byte(`{}`) }, Unknown, Unknown, ""},
 		{"overdue updates", "updates", func(f *facts, _ *Settings) { f.overdue, f.oldest = 3, &two }, Fail, Fail, "3 critical or important updates have been missing for up to 20 days"},
+		{"overdue and blocked updates", "updates", func(f *facts, _ *Settings) { f.overdue, f.oldest, f.device.BlockedUpdates = 1, &two, 2 }, Fail, Fail,
+			"1 critical or important update has been missing for 20 days (2 blocked updates do not count)"},
+		{"a blocked update", "updates", func(f *facts, _ *Settings) { f.device.BlockedUpdates = 1 }, Pass, Pass, "(1 blocked update does not count)"},
 		{"never scanned", "updates", func(f *facts, _ *Settings) { f.lastScanAt = nil }, Unknown, Unknown, ""},
+		{"an old scan", "updates", func(f *facts, s *Settings) {
+			old := now.Add(-40 * 24 * time.Hour)
+			f.lastScanAt, s.StaleDays = &old, 365
+		}, Unknown, Unknown, "40 days ago"},
+		{"a scan older than a device may be offline", "updates", func(f *facts, s *Settings) { f.lastScanAt, s.StaleDays = &two, 7 }, Pass, Pass, ""},
 		{"failed configuration", "configurations", func(f *facts, _ *Settings) { f.configsFailed = []string{"Office Wi-Fi"} }, Fail, Fail, "Office Wi-Fi"},
 		{"differs", "configurations", func(f *facts, _ *Settings) { f.configsDiffer = []string{"Baseline"} }, Fail, Fail, "Differs from: Baseline"},
 		{"none", "configurations", func(f *facts, _ *Settings) { f.configs = 0 }, NotApplicable, Pass, ""},

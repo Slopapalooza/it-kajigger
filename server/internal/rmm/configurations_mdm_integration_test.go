@@ -401,7 +401,7 @@ func TestConfigurationPilots(t *testing.T) {
 	}
 	mustExec(t, ctx, a.DB, `update devices set inventory = jsonb_build_object('system', '{"firewall": {"running": true, "profiles": {"domain": true, "private": true, "public": false}, "products": []}}'::jsonb),
 		av = '{"status": {"antivirus_enabled": true, "realtime_enabled": true, "signature_age_days": 0}}', patch_summary = jsonb_build_object('last_scan_at', now()) where id = $1`, pilotDev)
-	mustExec(t, ctx, a.DB, `insert into device_patches(device_id, kind, update_id, title, status, severity, detected_at)
+	mustExec(t, ctx, a.DB, `insert into device_patches(device_id, kind, update_id, title, status, severity, missing_since)
 		values($1, 'os', 'u1', 'An old update', 'pending', 'critical', now() - interval '20 days'), ($1, 'os', 'u2', 'A new one', 'pending', 'critical', now())`, pilotDev)
 	res = call(200, "GET", fmt.Sprintf("/devices/%d/compliance", pilotDev), nil)
 	if check("firewall")["state"] != "fail" || check("updates")["state"] != "fail" || !strings.Contains(check("updates")["detail"].(string), "1 critical") ||

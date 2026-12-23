@@ -700,7 +700,7 @@ for (const d of devices) {
 }
 
 /** The severity an update counts as (migration 0321): an unrated security update is important, a critical one critical. */
-const ratedSeverity = (p: PatchRow) => (p.kind === "os" && p.severity === "unspecified" && (p.category === "security" ? "important" : p.category === "critical" && "critical")) || p.severity;
+export const ratedSeverity = (p: PatchRow) => (p.kind === "os" && p.severity === "unspecified" && (p.category === "security" ? "important" : p.category === "critical" && "critical")) || p.severity;
 
 const patchRow = (p: PatchRow) => ({ ...p, rated_severity: ratedSeverity(p), ...deviceRef(devById(p.device_id)!) });
 

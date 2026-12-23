@@ -78,7 +78,7 @@ function Missing({ d, check, checks }: { d: ComplianceDevice; check: string; che
 }
 
 const NUMBERS: { key: "update_days" | "signature_days" | "stale_days"; label: string; hint: string; max: number }[] = [
-  { key: "update_days", label: "Days a critical or important update may be missing", hint: "Counted from the day the device first reported it.", max: 365 },
+  { key: "update_days", label: "Days a critical or important update may be missing", hint: "Counted from the day the device first reported it. A new monthly update that replaces one goes on counting.", max: 365 },
   { key: "signature_days", label: "Days old Microsoft Defender's definitions may be", hint: "Other antivirus products only need to be on.", max: 90 },
   { key: "stale_days", label: "Days a device's report counts", hint: "A device that was offline for longer is listed as not known.", max: 365 },
 ];

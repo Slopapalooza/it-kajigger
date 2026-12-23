@@ -732,7 +732,7 @@ func runDevices(ctx context.Context, a *app.App, p *params) (*Result, error) {
 		{"unhealthy", "Unhealthy", "number"}, {"attention", "Need attention", "number"}, {"patch_compliance_pct", "Patch compliance", "percent"},
 		{"patch_unknown", "Updates not known", "number"}, {"patch_failed", "Patches failed", "number"}, {"reboot_pending", "Restart pending", "number"}, {"backed_up", "Backed up", "number"},
 		{"backup_problems", "Backup problems", "number"}, {"open_alerts", "Open alerts", "number"}},
-		Notes: []string{fmt.Sprintf("Patch compliance: the share of devices known to have no missing or failed critical or important Windows update. A security update Microsoft gave no rating counts as important, a critical update as critical. Updates not known: devices that have not completed a search for Windows updates in the last %d days; they do not count as patched.", patching.KnownDays),
+		Notes: []string{fmt.Sprintf("Patch compliance: the share of devices known to have no missing or failed critical or important Windows update. A security update Microsoft gave no rating counts as important, a critical update as critical. Blocked updates do not count. Updates not known: devices that have not completed a search for Windows updates in the last %d days; they do not count as patched.", patching.KnownDays),
 			"Backed up: a backup monitor protects or collects on the device. Backup problems: one of those monitors failed or missed a backup."}}, nil
 }
 
@@ -836,7 +836,10 @@ func complianceNotes(s compliance.Settings, counted []compliance.Check, t compli
 		case "antivirus":
 			text += fmt.Sprintf(" (at most %d days old)", s.SignatureDays)
 		case "updates":
-			text = fmt.Sprintf("No critical or important update has been missing for more than %d days", s.UpdateDays)
+			text = fmt.Sprintf("No critical or important update has been missing for more than %d days. Blocked updates do not count", s.UpdateDays)
+			if t.BlockedUpdates > 0 {
+				text += fmt.Sprintf(" (blocked now: %d on %d of the devices)", t.BlockedUpdates, t.WithBlocked)
+			}
 		}
 		notes = append(notes, c.Label+": "+text+".")
 	}

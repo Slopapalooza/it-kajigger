@@ -6,14 +6,14 @@ import type { CheckId, CheckState, ComplianceException, ComplianceSettings } fro
 import { CONFIG_AGENT } from "@/lib/configurations";
 import { deviceByName, devices, type DemoDevice } from "./base";
 import { configurationStates } from "./configurations";
-import { avStatus, bitlockerState, patches } from "./rmm";
+import { avStatus, bitlockerState, patches, ratedSeverity } from "./rmm";
 import { day, daysAgo, DemoError, get, on, type Ctx } from "../server";
 
 const CHECKS: { id: CheckId; label: string; requirement: string }[] = [
   { id: "encryption", label: "Drive encryption", requirement: "BitLocker protects the Windows drive" },
   { id: "firewall", label: "Firewall", requirement: "Windows Firewall is on for every kind of network, or another firewall is" },
   { id: "antivirus", label: "Antivirus", requirement: "An antivirus is on, and Microsoft Defender's definitions are current" },
-  { id: "updates", label: "Updates", requirement: "No critical or important update has been missing for too long" },
+  { id: "updates", label: "Updates", requirement: "No critical or important update has been missing for too long (blocked updates do not count)" },
   { id: "windows", label: "Windows version", requirement: "Microsoft still sends updates for this version of Windows" },
   { id: "configurations", label: "Configurations", requirement: "Every configuration on the device is applied, and none differs" },
 ];
@@ -56,13 +56,15 @@ function antivirus(d: DemoDevice): Result {
 
 function updates(d: DemoDevice): Result {
   const age = (at: string) => Math.floor((Date.now() - Date.parse(at)) / 86400_000);
-  const late = patches.filter((p) => p.device_id === d.id && p.kind === "os" && p.status !== "installed" && ["critical", "important"].includes(p.severity)
-    && age(p.released_at ?? p.detected_at ?? new Date().toISOString()) > settings.update_days);
-  if (!late.length) return { state: "pass", detail: `No critical or important update has been missing for more than ${plural(settings.update_days)}` };
+  const lacks = patches.filter((p) => p.device_id === d.id && p.kind === "os" && p.status !== "installed" && ["critical", "important"].includes(ratedSeverity(p)));
+  const n = lacks.filter((p) => p.status === "rejected").length;
+  const blocked = n === 0 ? "" : n === 1 ? " (1 blocked update does not count)" : ` (${n} blocked updates do not count)`;
+  const late = lacks.filter((p) => p.status !== "rejected" && age(p.released_at ?? p.detected_at ?? new Date().toISOString()) > settings.update_days);
+  if (!late.length) return { state: "pass", detail: `No critical or important update has been missing for more than ${plural(settings.update_days)}${blocked}` };
   const oldest = Math.max(...late.map((p) => age(p.released_at ?? p.detected_at!)));
   return late.length === 1
-    ? { state: "fail", detail: `1 critical or important update has been missing for ${plural(oldest)}`, fix: "Install it from the device's Patching tab." }
-    : { state: "fail", detail: `${late.length} critical or important updates have been missing for up to ${plural(oldest)}`, fix: "Install them from the device's Patching tab." };
+    ? { state: "fail", detail: `1 critical or important update has been missing for ${plural(oldest)}${blocked}`, fix: "Install it from the device's Patching tab." }
+    : { state: "fail", detail: `${late.length} critical or important updates have been missing for up to ${plural(oldest)}${blocked}`, fix: "Install them from the device's Patching tab." };
 }
 
 function windows(d: DemoDevice): Result {

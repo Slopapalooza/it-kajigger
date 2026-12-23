@@ -878,6 +878,11 @@ Checks: `encryption`, `firewall`, `antivirus`, `updates`, `windows` (Microsoft s
 `stale_days`), `excepted` (it fails or is unknown, and a technician excused the device), and `not_applicable`. A device is `fail`
 when any counted check fails, otherwise `unknown` when any counted check is unknown, otherwise `pass`.
 
+`updates` fails when a critical or important Windows update by `rated_severity` ("Patches"), pending, approved, or failed,
+has been missing for more than `update_days`. Rejected ones do not count; `detail` says how many there are. An update that
+replaces one the device never installed goes on counting from the day the first was reported. Without a late update, a device
+whose last complete search is more than 30 days old, or that has none, is `unknown`.
+
 | Method | Path | Notes |
 |---|---|---|
 | GET | `/rmm/compliance/summary` | `client_id` -> `{ devices: { total, pass, fail, unknown }, checks: [{ id, label, requirement, counted, pass, fail, unknown, excepted, not_applicable }], settings }`. |
