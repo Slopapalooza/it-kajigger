@@ -89,7 +89,7 @@ volumes taken out of disk space monitoring on this device, or null; see "Volumes
   chose one, else `device_type_detected`. Detected, in order: `vm` when `is_virtual`, `server` for the server role, `laptop` when
   the agent reports a laptop chassis (agent 0.1.37 and later) or, when it reports none or cannot tell, when the model's name is a laptop line
   (Latitude, EliteBook, ThinkPad, MacBook, and the like), else `desktop`. The type never changes which policies apply; the role does.
-- `av_realtime` is null when it is not known: no report, or one that is overdue (`av_report_overdue` below).
+- `av_realtime` is null when it is not known: no report, or one that no longer counts (`av_report_overdue` below).
 - `metrics`: `{cpu_percent, mem_total, mem_used, uptime_seconds, volumes: [{name,label,fs,total,free}], net_rx_bps, net_tx_bps, logged_in_users[], last_user, reboot_pending}`
 - `patch_summary`: `{last_scan_at, software_scan_at, last_install_at, pending, approved, failed, rejected, scans?: {os: {state, error?}, software: {state, error?}}}`.
   `last_scan_at` and `software_scan_at` are the last searches for Windows and for third-party updates that every source answered.
@@ -97,7 +97,7 @@ volumes taken out of disk space monitoring on this device, or null; see "Volumes
   (third-party only: the device has no Chocolatey, so its pending, approved, and failed third-party updates were removed). Agents
   up to 0.1.43 do not report it.
 
-`GET /rmm/devices/{id}` adds: `machine_id, mac_addresses[], timezone, last_inventory_at, notes, av, av_reported_at, av_report_overdue, av_report_state, av_known_product, av_known_product_at, inventory, policy_version_applied,
+`GET /rmm/devices/{id}` adds: `machine_id, mac_addresses[], timezone, last_inventory_at, notes, av, av_reported_at, av_report_overdue, av_report_state, av_last_online_at, av_last_online, av_known_product, av_known_product_at, inventory, policy_version_applied,
 isolation_changed_at, isolation_changed_by_name, software_count, patches_pending, patches_approved, patches_failed, jobs_active, open_tickets,
 credential_count, connected, safe_mode?, connected_since?, effective_policy: {id (the strongest policy that applies, or null), name, policies (how many apply), agent_version}, folder_path ("Client › Folder › Subfolder"), netbox_url?,
 volume_exclusions: [{volume, label, reason, excluded_at, excluded_by_name}]` (the volumes not monitored, below),
@@ -106,8 +106,9 @@ rotates the device's local administrator password: "Local administrator password
 
 - `inventory.system`: `{bios:{vendor,version,date}, disks:[{model,size,media_type,serial,health}], nics:[{name,description,mac,ips[],gateway,dns[],dhcp,speed_bps}], gpus:[{name,driver_version}], bitlocker:[{volume,protection_status}], tpm:{present,version}, secure_boot, ...}`
 - `av`: `{product, status:{am_service_enabled, antivirus_enabled, antispyware_enabled, realtime_enabled, behavior_monitor_enabled, ioav_enabled, nis_enabled, tamper_protected, running_mode, engine_version, product_version, signature_version, signature_updated_at, signature_age_days, quick_scan_at, full_scan_at}, preferences:{...}, other_products:[{name,enabled,up_to_date}], status_error?}`. `status` is null with a `status_error` when Microsoft Defender is installed but does not answer
-- `av_reported_at` is when `av` arrived (null: never, or before the server noted it). `av_report_overdue` is true when the next report should have arrived by now: `av` then no longer says how the device is protected. A report counts for two inventory intervals of the device's policy and two hours
-- `av_report_state`: `current` (nothing is overdue), `overdue` (the device should have reported and did not), `waiting` (the same, but it is offline or connected less than two hours ago), `other_product`, or `agent_outdated`. The last two are for agents up to 0.1.43, which do not report while Defender is off: another product is known, or only a newer agent can tell
+- `av_reported_at` is when `av` arrived (null: never, or before the server noted it). `av_report_overdue` is true when the next report should have arrived by now: `av` then no longer says how the device is protected. A report counts for two inventory intervals of the device's policy and two hours, and longer for a device that is away (`kept` below)
+- `av_report_state`: `current` (nothing is overdue), `kept` (the device was away when the next report was due, and the last one still counted when it was last online: `av` stays the answer for up to 30 days, and after the device is back until its first report is due, two hours after it connects), `overdue` (the device should have reported and did not), `waiting` (the same, but it is offline or connected less than two hours ago), `other_product`, or `agent_outdated`. The last two are for agents up to 0.1.43, which do not report while Defender is off: another product is known, or only a newer agent can tell
+- `av_last_online_at` is when the device was last online, when what `av` says is from then: the device is offline and its report still counted, or the state is `kept`. Null otherwise. `av_last_online` is the same time as every page writes it, in the business time zone (`Dec 22, 6:10 PM`)
 - `av_known_product` is another antivirus product that `av` cannot name, and `av_known_product_at` when it was last seen (null: in a report without a time): with the state `other_product`, and on a Windows Server whose Defender is not active. Whether it is on is not known. Null otherwise. Where it comes from: docs/agent-protocol.md section 4.4
 
 | Method | Path | Body / notes |
@@ -887,16 +888,17 @@ has been missing for more than `update_days`. Rejected ones do not count; `detai
 replaces one the device never installed goes on counting from the day the first was reported. Without a late update, a device
 whose last complete search is more than 30 days old, or that has none, is `unknown`.
 
-`antivirus` passes only by a current report. It is `unknown` while `av_report_overdue` is true (any `av_report_state` but
-`current`), before the first report, while only `av_known_product` is known, and when the report says nothing about an antivirus. It
-fails when the report says that none is on, or that Microsoft Defender does not answer. `fix` says what to do, also for
-`unknown`.
+`antivirus` passes only by a report that counts. It is `unknown` while `av_report_overdue` is true (any `av_report_state` but
+`current` and `kept`), before the first report, while only `av_known_product` is known, and when the report says nothing about an
+antivirus. It fails when the report says that none is on, or that Microsoft Defender does not answer. `fix` says what to do, also
+for `unknown`. While `av_last_online_at` is set, `detail` begins with that time ("Protected when last online, Dec 22, 6:10 PM", or
+"When last online, Dec 22, 6:10 PM: " and what was wrong), and `as_of` is `av_last_online_at`.
 
 | Method | Path | Notes |
 |---|---|---|
 | GET | `/rmm/compliance/summary` | `client_id` -> `{ devices: { total, pass, fail, unknown }, checks: [{ id, label, requirement, counted, pass, fail, unknown, excepted, not_applicable }], settings }`. |
-| GET | `/rmm/compliance/devices` | `client_id`, `state`, `check` (then `state` is that check's), `q` (device, client), `limit`, `offset`. Row: `device_id, device_name, client_id, client_name, device_type, role, os_name, online, last_seen_at, state, checks: { <id>: { state, detail, fix } }, exceptions: { <id>: { reason, until, created_by_name, created_at } }`. |
-| GET | `/rmm/devices/{id}/compliance` | `{ checked, state, checks: [{ id, label, requirement, counted, state, detail, fix, exception }] }`. `checked` is false for a device the checks are not for (not approved, or not Windows). |
+| GET | `/rmm/compliance/devices` | `client_id`, `state`, `check` (then `state` is that check's), `q` (device, client), `limit`, `offset`. Row: `device_id, device_name, client_id, client_name, device_type, role, os_name, online, last_seen_at, state, checks: { <id>: { state, detail, fix, as_of? } }, exceptions: { <id>: { reason, until, created_by_name, created_at } }`. |
+| GET | `/rmm/devices/{id}/compliance` | `{ checked, state, checks: [{ id, label, requirement, counted, state, detail, fix, as_of?, exception }] }`. `checked` is false for a device the checks are not for (not approved, or not Windows). |
 | PUT | `/rmm/devices/{id}/compliance/{check}/exception` | `{ reason*, until? }` (`until`: the last day it counts, `YYYY-MM-DD`) excuses the device from the check -> as the GET. **Manage devices**; audited. |
 | DELETE | `/rmm/devices/{id}/compliance/{check}/exception` | Ends the exception -> as the GET. **Manage devices**; audited. |
 | GET | `/rmm/compliance/settings` | `{ settings, defaults, checks }`; `settings`: `{ checks: { <id>: bool }, encryption_for: laptops \| workstations \| all, update_days, signature_days, stale_days }`. |
@@ -1238,7 +1240,7 @@ without a scan, on time, even while the device is offline.
 
 ## Antivirus and threats
 
-`GET /rmm/antivirus` (device filters as in the device list): `id, client_id, client_name, device_name, online, role, health, isolation_actual, isolation_desired, product, status (the av.status object), other_products, preferences {cloud_protection, pua_protection, network_protection}, policy_locks [{feature, source: group_policy|mdm, setting}], active_threats, total_threats, defender_managed, status_error, av_reported_at, av_report_overdue, av_report_state, av_known_product, av_known_product_at` (the last six as in the device detail). Devices with active threats come first. Devices whose report is overdue come last when they are offline, and with the states `other_product` and `agent_outdated`.
+`GET /rmm/antivirus` (device filters as in the device list): `id, client_id, client_name, device_name, online, role, health, isolation_actual, isolation_desired, product, status (the av.status object), other_products, preferences {cloud_protection, pua_protection, network_protection}, policy_locks [{feature, source: group_policy|mdm, setting}], active_threats, total_threats, defender_managed, status_error, av_reported_at, av_report_overdue, av_report_state, av_last_online_at, av_last_online, av_known_product, av_known_product_at` (the last eight as in the device detail). Devices with active threats come first. Devices whose report is overdue come last when they are offline, and with the states `other_product` and `agent_outdated`.
 
 `GET /rmm/threats` filters `client_id, device_id, status` (`active` = active or failed; or a comma list of `active,quarantined,removed,allowed,failed`), `q`.
 Row: `id, device_id, device_name, device_online, isolation_actual, client_id, client_name, threat_key, name, severity (low|moderate|high|severe|unknown), category, status, resources[], process_name, user_name, action, detected_at, resolved_at`.

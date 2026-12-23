@@ -17,6 +17,7 @@ import (
 
 	"kajigger/internal/auth"
 	"kajigger/internal/compliance"
+	"kajigger/internal/db"
 	"kajigger/internal/httpx"
 	"kajigger/internal/reports"
 )
@@ -30,8 +31,13 @@ type avFleetCase struct {
 		Connected *float64 // minutes; null: offline
 		Reported  *float64 // minutes ago; null: never, or before the server noted the time
 		Due       float64  // minutes from now
+		Seen      float64  // minutes since its last contact
+		Counted   *float64 // minutes since its last contact before it came back, at which the report counted
+		Back      *float64 // minutes since it came back from that
 		AV        json.RawMessage
 		Software  *string // the antivirus product in its software list
+		// SoftwareSeen is how many minutes ago that list came.
+		SoftwareSeen float64 `json:"software_seen"`
 	}
 	State      string
 	Known      *string
@@ -40,13 +46,16 @@ type avFleetCase struct {
 	Health     string
 	Detail     string
 	Fix        string
+	// LastOnline is how many minutes ago the device was last online, when the answer is the one from then.
+	LastOnline *float64 `json:"last_online"`
 }
 
 //go:embed testdata/av_fleet.json
 var avFleet []byte
 
 // TestAntivirusSaysTheSameEverywhere: the compliance page, the device page, the Antivirus page, the health badge, and the
-// report give the same answer about every device of a made-up fleet, and only a current report passes.
+// report give the same answer about every device of a made-up fleet. Only a report that counts passes: a current one, or
+// that of a device that is away, with the date it was last online.
 func TestAntivirusSaysTheSameEverywhere(t *testing.T) {
 	ctx, m, stamp := reviewDB(t)
 	var fleet []avFleetCase
@@ -65,7 +74,12 @@ func TestAntivirusSaysTheSameEverywhere(t *testing.T) {
 	for id := range only.Checks {
 		only.Checks[id] = id == "antivirus"
 	}
+	only.StaleDays = 365 // the limit for the antivirus answer is its own
 	mustDo(t, m.a.SetSetting(ctx, compliance.SettingKey, only))
+
+	zone := db.TimeZoneName()
+	db.SetTimeZone("America/Chicago")
+	t.Cleanup(func() { db.SetTimeZone(zone) })
 
 	ids := map[string]int64{}
 	for i, c := range fleet {
@@ -75,10 +89,11 @@ func TestAntivirusSaysTheSameEverywhere(t *testing.T) {
 		}
 		var id int64
 		mustDo(t, m.a.DB.QueryRow(ctx, `insert into devices(client_id, machine_id, agent_key_hash, hostname, approval, os_family, os_name, agent_version, online,
-				last_seen_at, av, av_reported_at, av_report_due_at, av_installed, av_installed_at)
-			values($1, $2, 'x', $2, 'approved', 'windows', $3, $4, $5, now(), $6::text::jsonb, now() - make_interval(secs => $7), now() + make_interval(secs => $8), $9, now())
+				av, av_reported_at, av_report_due_at, last_seen_at, av_counted_at, av_back_at, av_installed, av_installed_at)
+			values($1, $2, 'x', $2, 'approved', 'windows', $3, $4, $5, $6::text::jsonb, now() - make_interval(secs => $7), now() + make_interval(secs => $8),
+				now() - make_interval(secs => $9), now() - make_interval(secs => $10), now() - make_interval(secs => $11), $12, now() - make_interval(secs => $13))
 			returning id`, clientID, fmt.Sprintf("AV-%02d-%s", i, stamp), c.Device.OS, c.Device.Agent, c.Device.Connected != nil, av, seconds(c.Device.Reported),
-			c.Device.Due*60, c.Device.Software).Scan(&id))
+			c.Device.Due*60, c.Device.Seen*60, seconds(c.Device.Counted), seconds(c.Device.Back), c.Device.Software, c.Device.SoftwareSeen*60).Scan(&id))
 		if c.Device.Connected != nil {
 			m.hub.add(&agentConn{deviceID: id, clientID: clientID, approved: true, caps: map[string]bool{}, send: make(chan []byte, 256), done: make(chan struct{}),
 				connected: time.Now().Add(-time.Duration(*c.Device.Connected * float64(time.Minute)))})
@@ -125,7 +140,7 @@ func TestAntivirusSaysTheSameEverywhere(t *testing.T) {
 		id := ids[c.Name]
 		want[c.Compliance]++
 		page, device := pages[float64(id)], get("/devices/%d", id)
-		for _, k := range []string{"av_report_state", "av_known_product", "av_report_overdue", "av_reported_at", "health"} {
+		for _, k := range []string{"av_report_state", "av_known_product", "av_known_product_at", "av_report_overdue", "av_reported_at", "av_last_online", "av_last_online_at", "health"} {
 			if !reflect.DeepEqual(page[k], device[k]) {
 				t.Errorf("%s: the Antivirus page has %s %v, the device page %v", c.Name, k, page[k], device[k])
 			}
@@ -146,13 +161,31 @@ func TestAntivirusSaysTheSameEverywhere(t *testing.T) {
 		if onPage["state"] != c.Compliance || !strings.Contains(detail, c.Detail) || !strings.Contains(fix, c.Fix) || (fix == "") != (c.Compliance == "pass") {
 			t.Errorf("%s: compliance says %v (%s; %s); want %s (%s; %s)", c.Name, onPage["state"], detail, fix, c.Compliance, c.Detail, c.Fix)
 		}
+		// The answer of a device that is away carries the date it was last online, in the same words on every page.
+		last, _ := page["av_last_online"].(string)
+		wantLast := ""
+		if c.LastOnline != nil {
+			at, err := time.Parse(time.RFC3339, fmt.Sprint(page["av_last_online_at"]))
+			if err != nil || !near(time.Since(at), time.Duration(*c.LastOnline*float64(time.Minute))) {
+				t.Errorf("%s: last online at %v, want %v minutes ago", c.Name, page["av_last_online_at"], *c.LastOnline)
+			}
+			wantLast = at.In(db.Location()).Format("Jan 2, 3:04 PM")
+		}
+		dated := wantLast == "" && !strings.Contains(detail, "last online") || c.Compliance == "unknown" ||
+			c.Compliance == "pass" && detail == "Protected when last online, "+wantLast || c.Compliance == "fail" && strings.HasPrefix(detail, "When last online, "+wantLast+": ")
+		if last != wantLast || !dated || (onPage["as_of"] != nil) != (wantLast != "" && c.Compliance != "unknown") {
+			t.Errorf("%s: dated %q, compliance says %q as of %v; want %q", c.Name, last, detail, onPage["as_of"], wantLast)
+		}
 		if onDevice["state"] != onPage["state"] || onDevice["detail"] != detail || onDevice["fix"] != fix {
 			t.Errorf("%s: the device page says %v, the compliance page %v", c.Name, onDevice, onPage)
 		}
 		row := report[fmt.Sprintf("AV-%02d-%s", i, stamp)]
 		word := map[string]string{"pass": "Yes", "fail": "No", "unknown": "Not known"}[c.Compliance]
 		why, _ := row["why"].(string)
-		says := c.Compliance == "pass" && why == "" || c.Compliance != "pass" && strings.Contains(why, c.Detail)
+		says := strings.Contains(why, detail)
+		if c.Compliance == "pass" && wantLast == "" {
+			says = why == ""
+		}
 		if c.Compliance == "unknown" {
 			says = says && strings.Contains(why, c.Fix)
 		}

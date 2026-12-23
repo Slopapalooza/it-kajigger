@@ -12,7 +12,7 @@ import {
   defenderInactive, knownProductNote, knownProductSeen, lockSource, overdueReport, protectionStates, showDefender, TAMPER_GUIDANCE,
   type AvFeature,
 } from "@/lib/antivirus";
-import { protectionProblems, protectionState } from "@/lib/antivirusFacts";
+import { keptAnswer, protectionProblems, protectionState } from "@/lib/antivirusFacts";
 import { fmtDateTime, plural } from "@/lib/format";
 import { useCan, useInvalidate, useScope } from "@/lib/scope";
 import { bulkAction, deviceAction, errorMessage } from "./actions";
@@ -142,20 +142,24 @@ function Protection() {
           );
         }
         if (state === "other") return <Tooltip content={knownProductNote(r)}><ShieldCheck className="size-4 text-ink-400" /></Tooltip>;
+        const kept = keptAnswer(r, p);
         return state === "problem"
-          ? <Tooltip content={<ul>{p.map((x) => <li key={x}>{x}</li>)}</ul>}><ShieldAlert className="size-4 text-red-500" /></Tooltip>
-          : <Tooltip content="Protected"><ShieldCheck className="size-4 text-emerald-500" /></Tooltip>;
+          ? <Tooltip content={kept ?? <ul>{p.map((x) => <li key={x}>{x}</li>)}</ul>}><ShieldAlert className="size-4 text-red-500" /></Tooltip>
+          : <Tooltip content={kept ?? "Protected"}><ShieldCheck className="size-4 text-emerald-500" /></Tooltip>;
       },
     },
     {
       key: "device_name", header: "Device",
       cell: (r) => {
         const old = overdue(r);
-        const p = problems(r).filter((x) => !PROTECTION_PROBLEMS.has(x) && x !== old);
+        const all = problems(r);
+        const kept = keptAnswer(r, all);
+        const p = kept ? [] : all.filter((x) => !PROTECTION_PROBLEMS.has(x) && x !== old);
         return (
           <div className="min-w-44">
             <DeviceWithClient id={r.id} clientId={r.client_id} name={r.device_name} online={r.online} tab="antivirus" clientName={scope.clientId ? null : r.client_name} />
             {p.length > 0 && <div className="pl-[18px] text-[12px] font-medium text-red-700">{p.join(" · ")}</div>}
+            {kept && <div className={cx("pl-[18px] text-[12px] font-medium", all.length > 0 ? "text-red-700" : "text-ink-500")}>{kept}</div>}
             {/* Amber only when the device should have reported: not while it is offline, nor with an agent that cannot tell. */}
             {old && <div className={cx("pl-[18px] text-[12px] font-medium", r.av_report_state === "overdue" ? "text-amber-800" : "text-ink-500")}>{old}</div>}
             {r.av_known_product && <div className="pl-[18px] text-[12px] font-medium text-ink-500">{r.av_known_product}, {knownProductSeen(r)}</div>}

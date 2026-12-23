@@ -23,6 +23,9 @@ import (
 // Not every overdue report is a reason for an alert. Agents up to 0.1.43 send none while Defender is off, which is how
 // Windows leaves it beside another antivirus product. avOverdueSQL tells these cases apart, for the alert, the health
 // badge, and the pages alike.
+//
+// A device that is switched off sends nothing either. The pages and compliance keep its last answer, dated, when the report
+// still counted at its last contact (antivirus.LastOnlineSQL). The alert and the health badge do not look at that.
 
 const (
 	// avReportRounds and avReportSlack make the limit: this many inventory intervals and some time to spare. A scan for
@@ -30,10 +33,8 @@ const (
 	// 25 minutes, when Microsoft Defender does not answer.
 	avReportRounds = 2
 	avReportSlack  = 2 * time.Hour
-	// avFirstReport is how long a device may take to report after it connects. A device that was switched off comes back
-	// with an overdue report, which says nothing about its antivirus until this has passed. When Defender does not answer
-	// yet, the agent holds the first report back and asks again 20 to 25 minutes later, whatever the inventory interval is.
-	avFirstReport = 2 * time.Hour
+	// avFirstReport is how long a device may take to report after it connects.
+	avFirstReport = antivirus.FirstReport
 )
 
 // What an overdue antivirus report means, and the expressions that say so (internal/antivirus).
@@ -43,7 +44,6 @@ const (
 	avStateOldAgent = antivirus.OldAgent
 	avStateWaiting  = antivirus.Waiting
 
-	avOtherAtSQL = antivirus.OtherAtSQL
 	avOverdueSQL = antivirus.OverdueSQL
 	avStateSQL   = antivirus.StateSQL
 	avStandInSQL = antivirus.StandInSQL
@@ -110,9 +110,13 @@ func (m *module) settleAvDue(ctx context.Context, deviceID int64, r *avReport, e
 	r.Due = &due
 }
 
-// setAvState puts av_report_state into a row for the API: an overdue report of a device that is offline or has only just
-// connected is still on its way.
+// setAvState completes av_report_state in a row for the API: an overdue report of a device that is offline or has only just
+// connected is still on its way. av_last_online is av_last_online_at as every page writes it.
 func (m *module) setAvState(row map[string]any, deviceID int64) {
+	row["av_last_online"] = nil
+	if at, ok := row["av_last_online_at"].(time.Time); ok {
+		row["av_last_online"] = antivirus.LastOnline(at)
+	}
 	if row["av_report_state"] == avStateOverdue && !m.avReportExpected(deviceID, time.Now()) {
 		row["av_report_state"] = avStateWaiting
 	}

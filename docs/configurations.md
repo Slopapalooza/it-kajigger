@@ -164,7 +164,7 @@ with random characters.
 |---|---|
 | Drive encryption | BitLocker protects the Windows drive. Laptops and desktops only, unless you change that. |
 | Firewall | Windows Firewall is on for every kind of network, or another firewall is. |
-| Antivirus | An antivirus is on, by a current report from the device, and Microsoft Defender's definitions are at most 7 days old ([more](#when-the-antivirus-is-not-known)). |
+| Antivirus | An antivirus is on, by a current report from the device, and Microsoft Defender's definitions are at most 7 days old. A device that is switched off keeps its last answer ([more](#when-the-antivirus-is-not-known)). |
 | Updates | No critical or important update has been missing for more than 14 days, and it searched for updates in the last 30 days ([more](#how-updates-count)). |
 | Windows version | Microsoft still sends updates for its version of Windows. |
 | Configurations | Every configuration on it is applied, and none differs. |
@@ -188,14 +188,24 @@ Compliance uses the same rule as the Patching page and **Reports › Device heal
 ### When the antivirus is not known
 
 Devices report their antivirus with every inventory, once an hour by default. A report counts for two of these intervals
-and two hours more: four hours by default. After that nobody knows whether the antivirus is still on, so the device is
-**Not known**, never compliant, whatever its last report said. The **Antivirus** page and the device's **Antivirus** tab
-say the same.
+and two hours more: four hours by default. When a device that is online sends none for longer, nobody knows whether the
+antivirus is still on, so the device is **Not known**, never compliant, whatever its last report said.
+
+A device that is switched off keeps the answer from when it was last online, with the date: "Protected when last online,
+Dec 22, 6:10 PM", or what was wrong then.
+
+- The report must still have counted when the device was last online. One that was overdue by then stays Not known.
+- The answer stays for up to 30 days. When **Requirements** give a device less time offline, compliance stops counting it
+  sooner.
+- When the device is back, the answer stays until its first report is due, two hours after it connects. A short connection
+  without a report never makes the answer last longer.
+
+The **Antivirus** page, the device's **Antivirus** tab, and the compliance report say the same.
 
 | What the check says | What to do |
 |---|---|
 | Not known yet | Nothing: a device that has just enrolled, or whose antivirus does not answer yet, sends its first report within two hours of connecting. |
-| No current report, device offline | Nothing: the device reports when it is online again. |
+| No current report, device offline | Nothing: the device reports when it is online again. Its last report was overdue already when it was last online, or that was more than 30 days ago. |
 | No current report, device online | Look at the agent's log on the device. |
 | This version of the agent does not report it | Update the agent. Agents up to 0.1.43 do not report while Microsoft Defender is off, as it is beside another product. |
 | A product is installed, but Windows Server does not say whether it is on | Check it on the server, then excuse the device from the check. |

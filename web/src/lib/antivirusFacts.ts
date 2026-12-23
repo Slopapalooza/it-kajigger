@@ -3,10 +3,11 @@
 
 /**
  * What a device's antivirus report says by its age. "waiting": it is overdue, but the device is offline or has only just
- * connected. "overdue": the device should have reported. "other_product" and "agent_outdated": agents up to 0.1.43 send no
- * report while Defender is off; another product is known, or nothing is.
+ * connected. "overdue": the device should have reported. "kept": the device was away, and its report still counted when it
+ * was last online. "other_product" and "agent_outdated": agents up to 0.1.43 send no report while Defender is off; another
+ * product is known, or nothing is.
  */
-export type ReportState = "current" | "waiting" | "overdue" | "other_product" | "agent_outdated";
+export type ReportState = "current" | "kept" | "waiting" | "overdue" | "other_product" | "agent_outdated";
 
 /** The parts of Microsoft Defender's status that decide whether it protects the device. */
 export type DefenderStatus = {
@@ -25,6 +26,8 @@ export type ReportRow = {
   av_report_overdue?: boolean;
   /** The other antivirus product the server knows of where the report cannot name it. */
   av_known_product?: string | null;
+  /** When the device was last online ("Dec 22, 6:10 PM"), if what the row says is from then. */
+  av_last_online?: string | null;
 };
 
 /** Whether Defender only watches beside another antivirus. */
@@ -93,6 +96,17 @@ export function protectionProblems(r: ReportRow, old: string | null): string[] {
   if ((s.signature_age_days ?? 0) > 7) out.push("Definitions are out of date");
   if (s.tamper_protected === false) out.push("Tamper protection is off");
   return out;
+}
+
+/**
+ * The answer of a device that is away, as of when it was last online, given what was wrong then; null when the row is not
+ * from then or does not say how the device is protected. The compliance check words it the same way (KeptAnswer in
+ * server/internal/antivirus).
+ */
+export function keptAnswer(r: ReportRow, problems: string[]): string | null {
+  const state = protectionState(r, problems.length > 0);
+  if (!r.av_last_online || (state !== "protected" && state !== "problem")) return null;
+  return state === "protected" ? `Protected when last online, ${r.av_last_online}` : `When last online, ${r.av_last_online}: ${problems.join(" · ")}`;
 }
 
 /**

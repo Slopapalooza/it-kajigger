@@ -1361,9 +1361,14 @@ function avInfo(d: DemoDevice) {
     asr_rules: Object.entries(asr).map(([id, action]) => ({ id, action })), asr_exclusions: null,
   };
 }
-/** When the device last reported its antivirus: with the hourly inventory while it was online. */
+/**
+ * When the device last reported its antivirus: with the hourly inventory while it was online. A device that is offline keeps
+ * its answer from when it was last online (server/internal/antivirus): none has been away for 30 days.
+ */
 export const avReport = (d: DemoDevice) => ({
-  av_reported_at: d.online ? minutesAgo(5 + (d.id % 50)) : d.last_seen_at, av_report_overdue: !d.online, av_report_state: d.online ? "current" : "waiting",
+  av_reported_at: d.online ? minutesAgo(5 + (d.id % 50)) : d.last_seen_at, av_report_overdue: false, av_report_state: d.online ? "current" : "kept",
+  av_last_online_at: d.online ? null : d.last_seen_at,
+  av_last_online: d.online ? null : new Date(d.last_seen_at).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }),
   av_known_product: null, av_known_product_at: null,
 });
 

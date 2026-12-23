@@ -18,12 +18,12 @@ export type ComplianceSummary = {
 export type ComplianceDevice = {
   device_id: number; device_name: string; client_id: number; client_name: string; device_type: string; role: string; os_name: string | null;
   online: boolean; last_seen_at: string | null; state: "pass" | "fail" | "unknown";
-  checks: Record<string, { state: CheckState; detail: string; fix?: string }>; exceptions: Record<string, ComplianceException> | null;
+  checks: Record<string, { state: CheckState; detail: string; fix?: string; as_of?: string }>; exceptions: Record<string, ComplianceException> | null;
 };
 export type DeviceCompliance = {
   /** False for a device the checks are not for (not approved, or not Windows). */
   checked: boolean; state: "pass" | "fail" | "unknown" | null;
-  checks: (ComplianceCheck & { state: CheckState; detail: string; fix?: string; exception: ComplianceException | null })[];
+  checks: (ComplianceCheck & { state: CheckState; detail: string; fix?: string; as_of?: string; exception: ComplianceException | null })[];
 };
 
 export const CHECK_STATE: Record<CheckState, { label: string; tone: Tone }> = {

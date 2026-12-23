@@ -100,7 +100,7 @@ export function defenderCanTurnOn(status: AvStatusLike | null | undefined): bool
 
 /** What the server says about the age of a device's antivirus report (AvRow and DeviceDetail). */
 export type AvReportAge = {
-  av_reported_at?: string | null; av_report_overdue?: boolean; av_report_state?: ReportState;
+  av_reported_at?: string | null; av_report_overdue?: boolean; av_report_state?: ReportState; av_last_online?: string | null;
   av_known_product?: string | null; av_known_product_at?: string | null;
 };
 

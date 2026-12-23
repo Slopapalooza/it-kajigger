@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"kajigger/internal/access"
+	"kajigger/internal/antivirus"
 	"kajigger/internal/app"
 	"kajigger/internal/auth"
 	"kajigger/internal/crud"
@@ -36,15 +37,15 @@ var deviceTypes = map[string]bool{"laptop": true, "desktop": true, "server": tru
 
 // avRealtimeSQL is Defender's real-time protection as last reported; null when that is not known, also because the
 // antivirus report is overdue (av_report.go).
-const avRealtimeSQL = `(case when d.av_report_due_at < now() then null else (d.av -> 'status' ->> 'realtime_enabled')::boolean end)`
+var avRealtimeSQL = `(case when ` + antivirus.CountsSQL + ` then (d.av -> 'status' ->> 'realtime_enabled')::boolean end)`
 
 // avReportCols are when a device last reported its antivirus, whether that report is too old to count, what that means
-// (setAvState completes it), and the other product known instead.
-const avReportCols = `d.av_reported_at, coalesce(d.av_report_due_at < now(), false) as av_report_overdue, ` + avStateSQL + ` as av_report_state,
-	` + avStandInSQL + ` as av_known_product, case when ` + avStandInSQL + ` is not null then ` + avOtherAtSQL + ` end as av_known_product_at`
+// (setAvState completes it), when the device was last online if the answer is from then, and the other product known instead.
+var avReportCols = `d.av_reported_at, not ` + antivirus.CountsSQL + ` as av_report_overdue, ` + antivirus.AnswerStateSQL + ` as av_report_state,
+	` + antivirus.LastOnlineSQL + ` as av_last_online_at, ` + antivirus.AnswerStandInSQL + ` as av_known_product, ` + antivirus.AnswerStandInAtSQL + ` as av_known_product_at`
 
 // Columns returned in device lists (the heavy inventory/av documents are left out).
-const deviceListCols = `d.id, d.client_id, d.hostname, d.display_name, d.description, d.role, d.os_family, d.os_name, d.os_version, d.os_build, d.arch,
+var deviceListCols = `d.id, d.client_id, d.hostname, d.display_name, d.description, d.role, d.os_family, d.os_name, d.os_version, d.os_build, d.arch,
 	d.type_override, ` + deviceTypeSQL + ` as device_type, ` + deviceDetectedTypeSQL + ` as device_type_detected,
 	d.domain, d.manufacturer, d.model, d.serial, d.is_virtual, d.cpu_model, d.cpu_cores, d.ram_bytes, d.last_user, d.public_ip, d.local_ips,
 	d.agent_version, d.last_boot_at, d.last_seen_at, d.online, d.approval, ` + deviceFolderSQL + ` as folder_id, d.reboot_pending, d.health,
@@ -1101,7 +1102,7 @@ func (m *module) listAntivirus(w http.ResponseWriter, r *http.Request) error {
 			(select count(*) from device_threats t where t.device_id = d.id and t.status in ('active','failed')) as active_threats,
 			(select count(*) from device_threats t where t.device_id = d.id) as total_threats,
 			`+deviceFolderSQL+` as stack_folder_id, `+deviceClassSQL+` as stack_class, (d.policy_overrides #>> '{antivirus,manage}')::boolean as manage_override
-		from devices d where `+cond+` order by active_threats desc, (`+avStateSQL+` = '`+avStateOverdue+`' and not d.online) or `+avStateSQL+` in ('`+avStateOther+`', '`+avStateOldAgent+`'),
+		from devices d where `+cond+` order by active_threats desc, (`+antivirus.AnswerStateSQL+` = '`+avStateOverdue+`' and not d.online) or `+antivirus.AnswerStateSQL+` in ('`+avStateOther+`', '`+avStateOldAgent+`'),
 			`+avRealtimeSQL+` nulls first, 3
 		limit `+strconv.Itoa(httpx.QInt(r, "limit", 100, 1, 1000))+" offset "+strconv.Itoa(httpx.QInt(r, "offset", 0, 0, 1<<30)), args...)
 	if err != nil {

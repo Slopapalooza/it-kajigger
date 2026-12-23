@@ -131,7 +131,7 @@ function makeDevice(clientId: number, code: string, p: Profile, index: number, i
     netbox_object_type: p.virtual ? "virtualization.virtualmachine" : null, netbox_object_id: null, tags: p.role === "server" ? ["server"] : [],
     created_at: daysAgo(120 - id), open_alerts: 0, active_threats: trait === "threat" ? 1 : 0,
     // Not known for a device whose report is overdue (rmm.ts avReport).
-    av_realtime: trait === "offline" ? null : trait !== "avoff", av_product: "Microsoft Defender Antivirus",
+    av_realtime: trait !== "avoff", av_product: "Microsoft Defender Antivirus",
     remote: { policy_enabled: true, access: "prompt_if_signed_in", installed: true, version: REMOTE_VERSION, id: String(812_000_000 + id * 7919), service: "running", configured: true, error: null, reported_at: minutesAgo(10) },
     remote_ready: online,
     /** Demo only: what the other fixture modules key their data on. Not part of the server's shape. */

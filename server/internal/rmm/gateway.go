@@ -19,6 +19,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
+	"kajigger/internal/antivirus"
 	"kajigger/internal/app"
 	"kajigger/internal/auth"
 	"kajigger/internal/httpx"
@@ -429,7 +430,7 @@ func (m *module) agentSocket(w http.ResponseWriter, r *http.Request) {
 	// The public address the agent connects from: the internet line the device is behind, which Chocolatey jobs take
 	// turns on (choco_pacing.go). A private address clears it: the device is now on the server's own network.
 	_, _ = m.a.DB.Exec(ctx, `update devices set online = true, last_seen_at = now(), agent_version = coalesce(nullif($2,''), agent_version),
-		isolation_actual = $3, agent_server_url = $4, public_ip = nullif($5, '') where id = $1`,
+		isolation_actual = $3, agent_server_url = $4, public_ip = nullif($5, ''), `+antivirus.NoteConnectedSQL+` where id = $1`,
 		dev.ID, hello.AgentVersion, hello.IsolationActual, c.serverURL, publicAddress(httpx.ClientIP(r)))
 	slog.Info("agent connected", "device", dev.ID, "host", dev.Hostname, "version", hello.AgentVersion)
 

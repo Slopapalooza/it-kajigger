@@ -26,7 +26,7 @@ const exceptions = new Map<string, ComplianceException>([
   [`${deviceByName("HVD-WS-102").id}:encryption`, { reason: "Drives the panoramic X-ray; its vendor does not support Secure Boot", until: day(120), created_by_name: "Jordan Ellis", created_at: daysAgo(9) }],
 ]);
 
-type Result = { state: CheckState; detail: string; fix?: string };
+type Result = { state: CheckState; detail: string; fix?: string; as_of?: string };
 const plural = (n: number) => (n === 1 ? "1 day" : `${n} days`);
 
 function encryption(d: DemoDevice): Result {
@@ -47,13 +47,14 @@ function firewall(d: DemoDevice): Result {
 }
 
 function antivirus(d: DemoDevice): Result {
+  const r = antivirusReported(d);
+  const { av_last_online: last, av_last_online_at: at } = avReport(d);
+  if (!last || !at) return r;
+  return { ...r, detail: r.state === "pass" ? `Protected when last online, ${last}` : `When last online, ${last}: ${r.detail}`, as_of: at };
+}
+
+function antivirusReported(d: DemoDevice): Result {
   const st = avStatus(d);
-  const report = avReport(d);
-  if (report.av_report_overdue) {
-    const hours = Math.floor((Date.now() - Date.parse(report.av_reported_at ?? "")) / 3600_000);
-    const ago = hours < 1 ? "less than an hour ago" : hours === 1 ? "1 hour ago" : hours < 48 ? `${hours} hours ago` : `${plural(Math.floor(hours / 24))} ago`;
-    return { state: "unknown", detail: `There is no current antivirus report: the last one came ${ago}`, fix: "The device sends one when it is online again." };
-  }
   const fix = "Open the device's Antivirus tab, or set Microsoft Defender in its policy.";
   if (!st.realtime_enabled) return { state: "fail", detail: "Real-time protection is off", fix };
   if (st.signature_age_days > settings.signature_days) return { state: "fail", detail: `Microsoft Defender's definitions are ${st.signature_age_days} days old`, fix };
@@ -166,7 +167,7 @@ function report(ctx: Ctx) {
       name: d.device_name, client: d.client_name, state: WORDS[d.state], ...Object.fromEntries(counted.map((c) => [c.id, WORDS[d.checks[c.id]!.state]])),
       why: counted.flatMap((c) => {
         const r = d.checks[c.id]!;
-        return r.state === "excepted" ? [`${c.label} excepted: ${d.exceptions[c.id]!.reason}`] : ["fail", "unknown"].includes(r.state) ? [r.detail] : [];
+        return r.state === "excepted" ? [`${c.label} excepted: ${d.exceptions[c.id]!.reason}`] : ["fail", "unknown"].includes(r.state) || r.as_of ? [r.detail] : [];
       }).join(". "),
     })),
   };

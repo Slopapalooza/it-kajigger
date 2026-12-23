@@ -808,6 +808,10 @@ func runCompliance(ctx context.Context, a *app.App, p *params) (*Result, error) 
 				x := d.Results[c.ID]
 				r[c.ID] = complianceWords[x.State]
 				switch x.State {
+				case compliance.Pass:
+					if x.AsOf != nil {
+						why = append(why, x.Detail)
+					}
 				case compliance.Fail:
 					why = append(why, x.Detail)
 				case compliance.Unknown:
@@ -836,7 +840,8 @@ func complianceNotes(s compliance.Settings, counted []compliance.Check, t compli
 		case "encryption":
 			text += map[string]string{"laptops": " (laptops only)", "workstations": " (laptops and desktops)", "all": " (every device, servers and virtual machines included)"}[s.EncryptionFor]
 		case "antivirus":
-			text += fmt.Sprintf(" (at most %d days old). A device without a current antivirus report is not known", s.SignatureDays)
+			text += fmt.Sprintf(" (at most %d days old). A device that is offline counts as it was when last online, for at most %d days. Without a current antivirus report it is not known",
+				s.SignatureDays, patching.KnownDays)
 		case "updates":
 			text = fmt.Sprintf("No critical or important update has been missing for more than %d days. Blocked updates do not count", s.UpdateDays)
 			if t.BlockedUpdates > 0 {

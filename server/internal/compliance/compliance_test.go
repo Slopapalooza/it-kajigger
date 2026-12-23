@@ -25,6 +25,7 @@ func healthy() *facts {
 
 func TestChecks(t *testing.T) {
 	two := now.Add(-20 * 24 * time.Hour)
+	seen := time.Date(2026, 12, 22, 18, 10, 0, 0, time.UTC)
 	for _, c := range []struct {
 		name, check string
 		change      func(*facts, *Settings)
@@ -80,6 +81,17 @@ func TestChecks(t *testing.T) {
 		{"no current report, another antivirus in the last one", "antivirus", func(f *facts, _ *Settings) {
 			f.avState, f.otherProducts = antivirus.Overdue, []byte(`[{"name": "Other AV", "enabled": true}]`)
 		}, Unknown, Unknown, "no current antivirus report"},
+		{"protected when last online", "antivirus", func(f *facts, _ *Settings) { f.avState, f.avLastOnline = antivirus.Kept, &seen }, Pass, Pass,
+			"Protected when last online, Dec 22, 6:10 PM"},
+		{"off when last online", "antivirus", func(f *facts, _ *Settings) {
+			f.avState, f.avLastOnline, f.av = antivirus.Kept, &seen, []byte(`{"antivirus_enabled": true, "realtime_enabled": false}`)
+		}, Fail, Fail, "When last online, Dec 22, 6:10 PM: Real-time protection is off"},
+		{"old definitions when last online", "antivirus", func(f *facts, _ *Settings) {
+			f.avState, f.avLastOnline, f.av = antivirus.Kept, &seen, []byte(`{"antivirus_enabled": true, "realtime_enabled": true, "signature_age_days": 9}`)
+		}, Fail, Fail, "When last online, Dec 22, 6:10 PM: Microsoft Defender's definitions are 9 days old"},
+		{"nothing known when last online", "antivirus", func(f *facts, _ *Settings) {
+			f.avState, f.avLastOnline, f.av = antivirus.Kept, &seen, nil
+		}, Unknown, Unknown, "The device reports no antivirus"},
 		{"no antivirus report yet", "antivirus", func(f *facts, _ *Settings) { f.av, f.avReported = nil, false }, Unknown, Unknown, "Not known yet"},
 		{"an agent that cannot tell", "antivirus", func(f *facts, _ *Settings) { f.avState = antivirus.OldAgent }, Unknown, Unknown, "This version of the agent"},
 		{"no current report, excused", "antivirus", func(f *facts, _ *Settings) {

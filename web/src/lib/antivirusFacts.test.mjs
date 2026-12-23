@@ -1,7 +1,7 @@
 // Tests for antivirusFacts.ts (the state column of the Antivirus page). Run from web/: node --test src/lib/*.test.mjs
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { defenderSilent, lockdownHint, overdueText, protectionState } from "./antivirusFacts.ts";
+import { defenderSilent, keptAnswer, lockdownHint, overdueText, protectionProblems, protectionState } from "./antivirusFacts.ts";
 
 const row = (extra = {}) => ({ status: { realtime_enabled: true }, other_products: [], active_threats: 0, av_report_overdue: false, ...extra });
 
@@ -14,6 +14,15 @@ test("a report that is overdue is never protected, whatever it says", () => {
   assert.equal(protectionState(row({ av_report_overdue: true }), false), "unknown");
   assert.equal(protectionState(row({ av_report_overdue: true }), true), "unknown");
   assert.equal(protectionState(row({ av_report_overdue: true, active_threats: 1 }), true), "problem");
+});
+
+test("a device that is away keeps its answer, with the date, and threats found then stay a problem", () => {
+  const away = (extra) => { const r = row({ av_last_online: "Dec 22, 6:10 PM", ...extra }); return keptAnswer(r, protectionProblems(r, null)); };
+  assert.equal(away(), "Protected when last online, Dec 22, 6:10 PM");
+  assert.equal(away({ active_threats: 1 }), "When last online, Dec 22, 6:10 PM: 1 active threat");
+  assert.equal(away({ status: { realtime_enabled: false } }), "When last online, Dec 22, 6:10 PM: No active antivirus");
+  assert.equal(away({ av_last_online: null }), null);
+  assert.equal(away({ av_known_product: "Northwall Endpoint Security" }), null);
 });
 
 test("another known product is shown as such, neither protected nor a problem", () => {

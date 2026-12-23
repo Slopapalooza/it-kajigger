@@ -55,6 +55,8 @@ type Result struct {
 	State  string `json:"state"`
 	Detail string `json:"detail"`
 	Fix    string `json:"fix,omitempty"`
+	// AsOf is when the device was last online, for an answer from then that stays while the device is away.
+	AsOf *time.Time `json:"as_of,omitempty"`
 }
 
 // Exception excuses a device from a check.
@@ -168,7 +170,8 @@ type facts struct {
 	otherProducts                []byte
 	avReported                   bool       // the device has sent an antivirus report
 	avReportedAt                 *time.Time // when; nil for one from before the server noted the time
-	avState, avStandIn           string     // antivirus.StateSQL and StandInSQL
+	avState, avStandIn           string     // antivirus.AnswerStateSQL and AnswerStandInSQL
+	avLastOnline                 *time.Time // antivirus.LastOnlineSQL
 	encryptionAt, lastScanAt     *time.Time
 	overdue                      int
 	oldest                       *time.Time
@@ -184,7 +187,8 @@ func Load(ctx context.Context, a *app.App, s Settings, where string, args []any)
 	rows, err := a.DB.Query(ctx, `select d.id, coalesce(d.display_name, d.hostname), d.client_id, c.name, `+devices.TypeSQL+`, d.role, d.os_name, d.online,
 			d.last_seen_at, coalesce(d.os_version, ''), coalesce(d.os_build, ''), d.encryption, d.encryption_at,
 			d.inventory -> 'system' -> 'firewall', d.av -> 'status', coalesce(d.av ->> 'status_error', ''), d.av -> 'other_products',
-			d.av <> '{}' and d.av_report_due_at is not null, d.av_reported_at, `+antivirus.StateSQL+`, coalesce(`+antivirus.StandInSQL+`, ''),
+			d.av <> '{}' and d.av_report_due_at is not null, d.av_reported_at, `+antivirus.AnswerStateSQL+`, coalesce(`+antivirus.AnswerStandInSQL+`, ''),
+			`+antivirus.LastOnlineSQL+`,
 			`+patching.LastSearchSQL("d")+`,
 			pt.n, pt.oldest, pt.blocked, cf.n, cf.failed, cf.differ,
 			(select jsonb_object_agg(x.check_id, jsonb_build_object('reason', x.reason, 'until', x.until, 'created_at', x.created_at,
@@ -213,7 +217,7 @@ func Load(ctx context.Context, a *app.App, s Settings, where string, args []any)
 		var exceptions []byte
 		d := &f.device
 		if err := rows.Scan(&d.ID, &d.Name, &d.ClientID, &d.ClientName, &d.Type, &d.Role, &d.OSName, &d.Online, &d.LastSeenAt, &f.osVersion, &f.osBuild,
-			&f.encryption, &f.encryptionAt, &f.firewall, &f.av, &f.avStatusError, &f.otherProducts, &f.avReported, &f.avReportedAt, &f.avState, &f.avStandIn,
+			&f.encryption, &f.encryptionAt, &f.firewall, &f.av, &f.avStatusError, &f.otherProducts, &f.avReported, &f.avReportedAt, &f.avState, &f.avStandIn, &f.avLastOnline,
 			&f.lastScanAt, &f.overdue, &f.oldest, &d.BlockedUpdates, &f.configs, &f.configsFailed, &f.configsDiffer, &exceptions); err != nil {
 			return nil, err
 		}
@@ -385,9 +389,24 @@ var (
 	notRunning = regexp.MustCompile(`(?i)^\s*not running`)
 )
 
-// antivirusOn is the antivirus check. Only a current report says that an antivirus is on: without one the state is not
-// known, whatever the last report said (internal/antivirus).
+// antivirusOn is the antivirus check. A device that is away keeps the answer from when it was last online, with the date
+// (antivirus.LastOnlineSQL).
 func antivirusOn(f *facts, s Settings, now time.Time) Result {
+	r := antivirusReported(f, s, now)
+	if at := f.avLastOnline; at != nil {
+		switch r.State {
+		case Pass:
+			r.Detail, r.AsOf = antivirus.KeptAnswer(*at, ""), at
+		case Fail:
+			r.Detail, r.AsOf = antivirus.KeptAnswer(*at, r.Detail), at
+		}
+	}
+	return r
+}
+
+// antivirusReported is what the device's report says. Only one that counts says that an antivirus is on: without it the
+// state is not known, whatever the last report said (internal/antivirus).
+func antivirusReported(f *facts, s Settings, now time.Time) Result {
 	unknown := func(detail, fix string) Result { return Result{State: Unknown, Detail: detail, Fix: fix} }
 	const update = "Update the agent to see it."
 	switch f.avState {
