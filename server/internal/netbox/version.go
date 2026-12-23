@@ -88,7 +88,7 @@ func versionWarning(version string) string {
 		return ""
 	}
 	return "This NetBox (version " + version + ") is too old. On a client's pages, interfaces, ports, bays, inventory items, and other records " +
-		"it cannot limit to one client are not shown or changed. Everything else works. Update NetBox to version " + neededVersion + " or later."
+		"it cannot limit to one client are not shown or changed. Update NetBox to version " + neededVersion + " or later."
 }
 
 // savedWarning checks the version of a NetBox whose settings were just saved. Saving never fails because of it.
