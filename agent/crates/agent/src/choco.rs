@@ -10,6 +10,8 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context, Result};
 use kajigger_common::validate::{clean_text, is_valid_package_id, is_valid_package_params, is_valid_package_version};
 
+use crate::choco_first::WorkArea;
+use crate::platform::ChangeableBy;
 use crate::proc::{self, Command};
 use crate::safety::SystemChange;
 
@@ -44,11 +46,43 @@ fn first_trusted(
         match trusted(&candidate) {
             Ok(path) => return Ok(Some(path)),
             Err(e) => {
-                refused.get_or_insert_with(|| anyhow!("Chocolatey at {} is not used: {e}", candidate.display()));
+                refused.get_or_insert_with(|| {
+                    let repair = repair_hint(folder_of(&candidate), &e);
+                    anyhow!("Chocolatey at {} is not used: {e}. {repair}", candidate.display())
+                });
             }
         }
     }
     refused.map_or(Ok(None), Err)
+}
+
+/// What an administrator does about `e`, the reason the Chocolatey folder `root` is not used. The agent repairs nothing
+/// itself: what someone else could change has to be looked at first.
+///
+/// An item in the folder gets the folder's own rules (`/reset`). The folder itself cannot: the one above it lets every
+/// user add to it, so it gets the rules Chocolatey's setup gives it, and the account in question loses its own. The
+/// commands work in a command prompt and in PowerShell, run as administrator.
+fn repair_hint(root: &Path, e: &std::io::Error) -> String {
+    const ADMINISTRATORS: &str = "*S-1-5-32-544";
+    let lower = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+    let Some(found) = ChangeableBy::of(e).filter(|c| lower(&c.path).starts_with(lower(root))) else {
+        return "Have an administrator look at it, then try again".to_string();
+    };
+    let item = found.path.display();
+    let close = if lower(&found.path) == lower(root) {
+        let remove = found
+            .sid()
+            .map(|sid| format!(r#" /remove:g "*{sid}""#))
+            .unwrap_or_default();
+        format!(
+            r#"icacls "{item}" /inheritance:r{remove} /grant:r "{ADMINISTRATORS}:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX""#
+        )
+    } else {
+        format!(r#"icacls "{item}" /reset /T"#)
+    };
+    format!(
+        r#"Have an administrator check it. If it belongs to Chocolatey, give it back to Administrators: icacls "{item}" /setowner "{ADMINISTRATORS}" /T, then {close}. Otherwise remove it. Then try again"#
+    )
 }
 
 /// The Chocolatey executable, when installed. `%ProgramData%` lets any user create folders, so a `choco.exe` there
@@ -91,7 +125,7 @@ fn folder_of(choco: &Path) -> &Path {
 /// The second half matters because Chocolatey's installer sets the owner and the rules of its own folder and leaves
 /// those of what is already in it. `choco.exe` reads files beside it when it starts, and it loads scripts from
 /// `helpers` and `extensions`, so an item there that belongs to an ordinary user is that user's code run as SYSTEM.
-fn check_folder(root: &Path) -> std::io::Result<()> {
+pub fn check_folder(root: &Path) -> std::io::Result<()> {
     crate::platform::check_trusted_folder(root)?;
     crate::platform::check_folder_entries(root)
 }
@@ -156,7 +190,7 @@ pub fn installer_path(path: &str, extensions: &[String], local: impl Fn(&Path) -
 
 /// Before Chocolatey is installed by the agent: a Chocolatey folder that already exists must not be one an
 /// unprivileged user created or put something in (which the installer and later every `choco` run would load). The
-/// folder is not created here: Chocolatey's installer stops when it exists.
+/// folder is not created here: Chocolatey's installer stops when it exists ([`crate::choco_first`]).
 pub fn check_install_folders() -> Result<()> {
     check_before_install(&roots(), check_folder)
 }
@@ -168,8 +202,9 @@ fn check_before_install(roots: &[PathBuf], folder: impl Fn(&Path) -> std::io::Re
         if std::fs::symlink_metadata(root).is_ok() {
             folder(root).map_err(|e| {
                 anyhow!(
-                    "Chocolatey will not be installed into {}: {e}. Have an administrator look at it and remove it, then try again",
-                    root.display()
+                    "Chocolatey will not be installed into {}: {e}. {}",
+                    root.display(),
+                    repair_hint(root, &e)
                 )
             })?;
         }
@@ -438,8 +473,8 @@ impl OutdatedScan {
 }
 
 const OUTDATED_TIMEOUT: Duration = Duration::from_secs(600);
-/// The longest reason sent to the server, in characters.
-pub const MAX_REASON: usize = 300;
+/// The longest reason sent to the server, in characters: room for the commands of [`repair_hint`].
+pub const MAX_REASON: usize = 900;
 
 /// Packages with a newer version available, and whether the package sources were all asked.
 pub async fn list_outdated() -> OutdatedScan {
@@ -705,16 +740,37 @@ pub struct Bootstrap {
     /// Folders in `PATH` with another product's `choco` program, which the installer does not get to see
     /// ([`installer_path`]).
     pub other_copies: Vec<String>,
+    /// The folder the installer installs into.
+    pub target: PathBuf,
+    /// The installer's own temporary folder, removed when this is dropped.
+    pub area: WorkArea,
+}
+
+/// The command that runs Chocolatey's install script. Its own temporary folder tells the agent when it starts to
+/// install ([`crate::choco_first`]), and `target` is named to it, so it installs into the folder the agent makes.
+pub fn installer_command(script: &Path, search_path: String, temp: &Path, target: &Path) -> Command {
+    let text = |p: &Path| p.to_string_lossy().into_owned();
+    Command::new(crate::platform::powershell_path())
+        .args(crate::ps::BASE_ARGS)
+        .arg("-File")
+        .arg(text(script))
+        .env("PATH", search_path)
+        .env("TEMP", text(temp))
+        .env("TMP", text(temp))
+        .env("ChocolateyInstall", text(target))
+        .merged()
 }
 
 /// Downloads the official install script over HTTPS (TLS 1.2 or newer; the
 /// TLS library supports nothing older) into the agent's private directory,
-/// verifies its signature, and returns the command that runs it, with the `PATH` of [`installer_path`].
+/// verifies its signature, and returns the command that runs it, with the `PATH` of [`installer_path`] and the folders
+/// of [`installer_command`].
 pub async fn bootstrap_command(
     _permit: &SystemChange,
     http: &reqwest::Client,
     tmp_dir: &std::path::Path,
 ) -> Result<Bootstrap> {
+    let target = install_folder().context("this device has no folder for Chocolatey")?;
     let response = http
         .get(INSTALL_SCRIPT_URL)
         .send()
@@ -767,16 +823,13 @@ pub async fn bootstrap_command(
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
     let (search_path, other_copies) = installer_path(&current, &extensions, crate::platform::on_fixed_drive);
-    let command = Command::new(crate::platform::powershell_path())
-        .args(crate::ps::BASE_ARGS)
-        .arg("-File")
-        .arg(path.to_string_lossy().into_owned())
-        .env("PATH", search_path)
-        .merged();
+    let area = WorkArea::new(&crate::systemp::current().unwrap_or_else(|| tmp_dir.to_path_buf()))?;
     Ok(Bootstrap {
-        command,
+        command: installer_command(&path, search_path, area.dir(), &target),
         script: file,
         other_copies,
+        target,
+        area,
     })
 }
 
@@ -1263,8 +1316,66 @@ mod tests {
             text.contains("will not be installed into") && text.contains("planted"),
             "{text}"
         );
-        assert!(text.contains("remove it, then try again"), "{text}");
+        assert!(text.contains("then try again"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_refusal_says_how_to_repair_the_installation() {
+        let dir = made_up_folder();
+        let lib = dir.join("lib");
+        let owner = "its owner S-1-5-21-1-2-3-1001";
+        let refuse = |path: PathBuf, who: &'static str| {
+            move |_: &Path| Err::<(), _>(std::io::Error::from(ChangeableBy::new(&path, who.to_string())))
+        };
+        // An item in the folder gets the folder's rules.
+        let program = |p: &Path| Ok(p.to_path_buf());
+        let used = locate_in(vec![dir.clone()], program, refuse(lib.clone(), owner)).expect_err("refused");
+        let installed =
+            check_before_install(std::slice::from_ref(&dir), refuse(lib.clone(), owner)).expect_err("refused");
+        for text in [used.to_string(), installed.to_string()] {
+            let (item, owner) = (lib.display(), format!("{} can be changed by {owner}", lib.display()));
+            assert!(text.contains(&owner), "{text}");
+            assert!(
+                text.contains(&format!(r#"icacls "{item}" /setowner "*S-1-5-32-544" /T"#)),
+                "{text}"
+            );
+            assert!(text.contains(&format!(r#"icacls "{item}" /reset /T"#)), "{text}");
+            assert!(text.contains("Otherwise remove it"), "{text}");
+        }
+        // Not the folder itself: the one above it may let every user add files.
+        let itself = |who| repair_hint(&dir, &ChangeableBy::new(&dir, who).into());
+        let root = dir.display();
+        let text = itself("Authenticated Users (S-1-5-11)".to_string());
+        assert!(!text.contains("/reset"), "{text}");
+        let rules = r#"/grant:r "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX""#;
+        let close = format!(r#"icacls "{root}" /inheritance:r /remove:g "*S-1-5-11" {rules}"#);
+        assert!(text.contains(&close), "{text}");
+        let text = itself("everyone (it has no access list)".to_string());
+        assert!(
+            text.contains(&format!(r#"icacls "{root}" /inheritance:r {rules}"#)),
+            "{text}"
+        );
+        // Something above the folder, or another reason: no command for that.
+        let above = ChangeableBy::new(dir.parent().expect("parent"), "Users (S-1-5-32-545)".to_string());
+        for e in [above.into(), std::io::Error::other("is a link or junction")] {
+            assert_eq!(
+                repair_hint(&dir, &e),
+                "Have an administrator look at it, then try again"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_installer_is_told_its_folders() {
+        let c = installer_command(Path::new("i.ps1"), "p".into(), Path::new("t"), Path::new("c"));
+        let value = |k: &str| c.env.iter().find(|(name, _)| name == k).map(|(_, v)| v.as_str());
+        assert_eq!(
+            [value("PATH"), value("TEMP"), value("TMP")],
+            [Some("p"), Some("t"), Some("t")]
+        );
+        assert_eq!(value("ChocolateyInstall"), Some("c"));
     }
 
     #[cfg(windows)]
@@ -1301,6 +1412,12 @@ mod tests {
         std::fs::write(dir.join("choco.exe"), b"MZ").expect("write");
         let err = first_trusted([dir.join("choco.exe")], crate::platform::trusted_program_path).expect_err("refused");
         assert!(err.to_string().contains("not an administrator"), "{err}");
+        // The check says which file or folder it was, which the repair needs.
+        let exe = dir.join("choco.exe");
+        let refused = crate::platform::trusted_program_path(&exe).expect_err("refused");
+        let found = ChangeableBy::of(&refused).expect("names what was refused");
+        assert!(exe.starts_with(&found.path), "{}", found.path.display());
+        assert!(found.sid().is_some_and(|sid| found.who.contains(sid)), "{}", found.who);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

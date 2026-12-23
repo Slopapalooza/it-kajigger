@@ -875,13 +875,7 @@ fn check_chain(plain: &Path, first: u32, want_dir: bool) -> io::Result<()> {
             _ => ANCESTOR_CHANGES,
         };
         if let Some(who) = untrusted_writer(&file, rights, &mut owner_is_administrator)? {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "{} can be changed by {who}, who is not an administrator",
-                    component.display()
-                ),
-            ));
+            return Err(super::ChangeableBy::new(component, who).into());
         }
         held.push(file);
     }
@@ -952,13 +946,7 @@ pub fn check_folder_entries(dir: &Path) -> io::Result<()> {
         let is_dir = info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
         let rights = if is_dir { FOLDER_CHANGES } else { FILE_CHANGES };
         if let Some(who) = untrusted_writer(&file, rights, &mut owner_is_administrator)? {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "{} can be changed by {who}, who is not an administrator",
-                    path.display()
-                ),
-            ));
+            return Err(super::ChangeableBy::new(&path, who).into());
         }
         if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             check_chain(&resolved(&path)?, rights, is_dir)?;
