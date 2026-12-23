@@ -329,7 +329,9 @@ func TestReleasedLaborAndRunningAgreements(t *testing.T) {
 	}
 	_, err = tx.Exec(f.ctx, `update agreements set covers_time = false where id = $1`, running)
 	f.must(err)
-	f.must(applyCoverage(f.ctx, tx, f.clientID))
+	changed, err := loadAgreement(f.ctx, tx, running)
+	f.must(err)
+	f.must(decideCoverage(f.ctx, tx, f.clientID, &coverChange{agreement: changed}))
 	if a, h := f.coveredBy(tx, mine); a != 0 || !h {
 		t.Errorf("released labor that lost its cover again is covered by %d, by hand %v", a, h)
 	}
@@ -353,7 +355,7 @@ func TestAgreementEndDatesMigration(t *testing.T) {
 		}
 	}
 	// The database as it was before the migration, which runs in UTC whatever the company's time zone is.
-	exec(`alter table agreements drop column release_labor`)
+	exec(`alter table agreements drop column release_labor, drop column check_past, drop column billed_through`)
 	exec(`alter table time_entries drop column bill_by_hand`)
 	exec(`insert into settings (key, value) values ('company', jsonb_build_object('timezone', $1::text)) on conflict (key) do update set value = excluded.value`, zone)
 	today := kdb.Today()

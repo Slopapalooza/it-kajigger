@@ -291,7 +291,9 @@ With `covers_time`, time of the covered work types (`covered_work_type_ids`; emp
 is covered: it carries `time_entries.agreement_id` and is left out of time and materials billing. With
 `included_minutes`, each period's allowance is used in the order the work was done, and time beyond it stays
 billable (overage). Coverage is recalculated for the current and previous period when an agreement is saved, before
-a sweep, when the unbilled list is read, and by the worker; older time keeps its coverage. Recalculations for one
+a sweep, when the unbilled list is read, and by the worker. Each agreement decides about its own two periods, and time in its
+older periods keeps its coverage, also while another agreement with longer periods is recalculated. When agreements overlap,
+the one that starts first covers first, and time that finds no included hours there goes to the next one. Recalculations for one
 client take turns, and time that has been invoiced is never marked covered.
 
 An active agreement covers time from `starts_on`, and an ended one through `ends_on`; an ended one without a date covers
@@ -299,18 +301,29 @@ nothing. When `status` is set to `ended`:
 
 - An active agreement ends on the `ends_on` of the same request, which can be in the past or later. Until a later day it
   covers time but is not billed (`still_covering`).
-- Without `ends_on` in the request, it ends today in the company's time zone, also when it was to end later. An end date that
-  has come stays.
+- Without `ends_on` in the request, it ends on the last day that an invoice covers (`invoiced_through`), so that days the
+  client has paid for stay covered, or today in the company's time zone if that is later. An earlier end date that it has stays.
+- With an `ends_on` before `invoiced_through`, time after it is billed by the hour, although the flat fee covers those days. No
+  credit is made. The editor says so.
 - A draft, or an agreement that has not started, never ran: it gets no end date, also when the request gives one.
 
 Saving an ended agreement again keeps its date, unless the request gives another one. Setting `status` back to `active`
-clears an end date that has come, unless the request gives one.
+clears an end date that has come or that leaves no period to invoice, unless the request gives one.
 
-When the end moves to an earlier day, unbilled time after it is released: it goes back to the unbilled list with
-`bill_by_hand`. Automatic billing leaves it out, and a technician reviews and bills it. Another agreement takes it only when
+Unbilled time that loses its coverage because a person changed an agreement is released: it goes back to the unbilled list
+with `bill_by_hand`. Automatic billing leaves it out, and a technician reviews and bills it. Another agreement takes it only when
 it covers time without a limit; included hours are never used up by it. A `billing.labor_released` warning activity names the
-agreement, its end, and the time. When the end moves to a later day, or the agreement is active again, it covers that time
-again, within its included hours. Invoices are not changed.
+agreement, the reason, and the time. Invoices are not changed. This is what is released:
+
+- The end moves to an earlier day, also a past day of an agreement that stays active: all time after it.
+- The billing period, start, covered work types, or included hours change: time of the current and previous period that the
+  agreement no longer includes. Older time keeps its coverage, also time before a start that moves to a later day.
+- The agreement becomes a draft or no longer covers time: its time of the current and previous period. Older time keeps its
+  coverage.
+- The agreement is deleted: all its time.
+
+When an agreement covers more after a change (it is active again, covers time again, ends later, or has more hours or work
+types), it covers the released time again, within its included hours.
 
 Updating the server gives agreements that were ended without a date the earliest day the data supports: the day of their
 last change, or the day before their next invoice was due, if that is earlier (an active agreement would have been billed).
@@ -318,12 +331,19 @@ One whose first invoice was due and never made, or that ended before it started,
 day is released as above. Each of these agreements gets a `billing.agreement_end_date` activity with the date and the reason, to
 be checked by hand. Ended agreements that have a date keep it, also a later one.
 
+Earlier versions took the coverage off time in older periods when the client had another agreement with longer periods. After the
+update, each client that has or had more than one agreement is checked once for unbilled time in past periods that an agreement
+includes. That time is covered again when it is certain: neither the agreement nor the time was changed since that period was last
+recalculated, and an agreement with included hours has no invoiced time in that period. Otherwise it waits with `bill_by_hand`. One
+`billing.coverage_checked` activity per client tells how much was covered again and how much waits. Time that was invoiced
+is not changed.
+
 | Method | Path | Notes |
 |---|---|---|
-| GET | `/billing/agreements?client_id=&status=&still_covering=1` | Adds `active_count`, `still_covering_count`, and `monthly_amount` to the list. Rows: `id, client_id, client_name, name, status (draft|active|ended), starts_on, ends_on, frequency, next_bill_on, last_billed_on, auto_send, autopay, covers_time, covered_work_type_ids, included_minutes, notes, device_count, contact_count, period_amount` (with today's counts), `invoice_count, still_covering` (ended early with a later end date: not billed, but covers time until then) |
+| GET | `/billing/agreements?client_id=&status=&still_covering=1` | Adds `active_count`, `still_covering_count`, and `monthly_amount` to the list. Rows: `id, client_id, client_name, name, status (draft|active|ended), starts_on, ends_on, frequency, next_bill_on, last_billed_on, auto_send, autopay, covers_time, covered_work_type_ids, included_minutes, notes, device_count, contact_count, period_amount` (with today's counts), `invoice_count, invoiced_through` (the last day that an invoice covers, or null; earlier when `next_bill_on` was moved back to invoice days again), `still_covering` (ended early with a later end date: not billed, but covers time until then) |
 | GET | `/billing/agreements/{id}` | Adds `items`, `invoices` (latest 24), and `usage: {period_start, period_end, included_minutes, covered_minutes, billable_minutes}` when it covers time |
 | POST / PATCH | `/billing/agreements`, `/billing/agreements/{id}` | `client_id* (POST), name*, status, starts_on, ends_on (or clear_ends_on), frequency, next_bill_on, auto_send, autopay, covers_time, covered_work_type_ids, included_minutes (or unlimited: true), notes, items: [{kind, description, quantity, unit_price, device_role, product_id, tax_rate_id}]` (replaces the lines). A new agreement's first period starts on `starts_on` |
-| DELETE | `/billing/agreements/{id}` | 409 once it has invoices; end it instead |
+| DELETE | `/billing/agreements/{id}` | 409 once it has invoices; end it instead. Unbilled time that it covered is released |
 | GET | `/billing/agreements/{id}/preview` | `{period_start, period, items}`: the next invoice's lines with today's counts |
 | POST | `/billing/agreements/{id}/bill` | Invoices the next period now -> `{invoice_id, emailed?, charged?, ...}` |
 

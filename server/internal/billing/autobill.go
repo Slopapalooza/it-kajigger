@@ -120,9 +120,10 @@ type sweepResult struct {
 // zero InvoiceID when there is nothing to bill.
 func (m *module) sweep(ctx context.Context, tx pgx.Tx, s Settings, clientID int64, o sweepOpts, userID int64) (sweepResult, error) {
 	var res sweepResult
-	// Locking the client keeps two sweeps from billing the same work twice.
+	// Locking the client keeps two sweeps from billing the same work twice. "No key" lets a coverage run, which this one then
+	// waits for, add its activity for the client.
 	var taxExempt bool
-	if err := tx.QueryRow(ctx, `select tax_exempt from clients where id = $1 and archived_at is null for update`, clientID).Scan(&taxExempt); err != nil {
+	if err := tx.QueryRow(ctx, `select tax_exempt from clients where id = $1 and archived_at is null for no key update`, clientID).Scan(&taxExempt); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return res, httpx.BadRequest("choose a client")
 		}
@@ -589,7 +590,7 @@ func (m *module) autoBill(ctx context.Context, clientID int64) (sweepResult, err
 		o := sweepOpts{Automatic: true}
 		if err := tx.QueryRow(ctx, `select name, auto_bill, auto_bill_time, auto_bill_materials, auto_bill_resolved_only, auto_bill_send, auto_bill_autopay, auto_bill_next,
 				auto_bill_anchor_day
-			from clients where id = $1 and archived_at is null and auto_bill <> 'off' and auto_bill_next <= current_date for update`, clientID).
+			from clients where id = $1 and archived_at is null and auto_bill <> 'off' and auto_bill_next <= current_date for no key update`, clientID).
 			Scan(&name, &frequency, &o.Time, &o.Materials, &o.ResolvedOnly, &send, &autopay, &due, &anchorDay); err != nil {
 			return err
 		}
