@@ -91,7 +91,7 @@ payments_pending, unbilled_tickets, unbilled_materials, parts_to_order, purchase
 | PATCH | `/billing/invoices/{id}` | Same fields. Sending `items` replaces all lines; 409 once the invoice has payments. 409 when void. |
 | DELETE | `/billing/invoices/{id}` | Drafts without payments only (409 otherwise; void instead). |
 | POST | `/billing/invoices/{id}/send` | `{email?: bool}` (default true). Draft becomes `sent` (or `paid` when it owes nothing). -> `{emailed?, to?, email_error?}`. Emails the link to the client's billing email (else billing/primary contacts) when outgoing email is configured. |
-| POST | `/billing/invoices/{id}/void` | 409 when it has payments (refund first) or a payment is processing. The time and materials it billed go back to the unbilled list. |
+| POST | `/billing/invoices/{id}/void` | 409 when it has payments (refund first) or a payment is processing. The time and materials it billed go back to the unbilled list, and with automatic billing on they go on the next automatic invoice. To prevent that, set the time to not billable before the next billing date. |
 | POST | `/billing/invoices/{id}/reopen` | Void back to draft, taking its time and materials back. 409 when some of that work has since been billed on another invoice. |
 | POST | `/billing/invoices/{id}/duplicate` | -> `{id}` of a new draft. |
 | POST | `/billing/invoices/{id}/charge` | Charge the client's saved payment method for the balance now. -> `{payment: {status, total_cents, fee_cents, method}}`; 409 when there is no saved method or the invoice is not open; 402 with Stripe's message when the charge fails. |
