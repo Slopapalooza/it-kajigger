@@ -54,10 +54,11 @@ func TestEnrollClaimAcceptStartsOver(t *testing.T) {
 	cfg := newCfgFixture(t, f.ctx, f.m, f.stamp, f.clientID, map[string]string{"taskbar": `{}`, "admin_password": `{"account": "builtin"}`, "bitlocker": `{}`})
 	dev := f.must("starts", "STARTS-PC", nil)
 	f.online(dev.Key)
-	mustExec(t, f.ctx, db, `update devices set configurations_reported_at = now(), patch_summary = jsonb_build_object('last_scan_at', now()) where id = $1`, dev.DeviceID)
+	mustExec(t, f.ctx, db, `update devices set agent_version = '0.1.44', configurations_reported_at = now(),
+		patch_summary = jsonb_build_object('last_scan_at', now()) where id = $1`, dev.DeviceID)
 	for typ, state := range map[string]string{"taskbar": "failed", "admin_password": "applied", "bitlocker": "applied"} {
-		mustExec(t, f.ctx, db, `insert into device_configurations(device_id, part_id, configuration_id, type, state) values($1, $2, $3, $4, $5)`,
-			dev.DeviceID, cfg.parts[typ], cfg.id, typ, state)
+		mustExec(t, f.ctx, db, `insert into device_configurations(device_id, part_id, configuration_id, type, state, revision)
+			select $1, $2, id, $4, $5, revision from configurations where id = $3`, dev.DeviceID, cfg.parts[typ], cfg.id, typ, state)
 	}
 	mustExec(t, f.ctx, db, `insert into device_patches(device_id, kind, update_id, title, status, severity, missing_since) values
 		($1, 'os', 'listed', 'An old update', 'pending', 'critical', now() - interval '60 days'),
@@ -97,7 +98,8 @@ func TestEnrollClaimAcceptStartsOver(t *testing.T) {
 	expect("after a rejection", all, true, failing)
 	f.must("starts", "STARTS-PC", nil)
 	mustDo(t, f.decide("accept", dev.DeviceID, f.oneClaim(dev.DeviceID).ID))
-	expect("after the decision", "bitlocker", false, compliance.Pass+" "+compliance.Pass)
+	// Nobody knows yet how far the accepted computer gets with the configurations.
+	expect("after the decision", "bitlocker", false, compliance.Unknown+" "+compliance.Pass)
 	// An update that is listed as missing again keeps its date, so that one started over as well.
 	var old int
 	mustDo(t, db.QueryRow(f.ctx, `select count(*) from device_patches where device_id = $1 and missing_since < now() - interval '1 day'`, dev.DeviceID).Scan(&old))

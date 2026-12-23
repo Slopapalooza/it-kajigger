@@ -167,7 +167,7 @@ with random characters.
 | Antivirus | An antivirus is on, by a current report from the device, and Microsoft Defender's definitions are at most 7 days old. A device that is switched off keeps its last answer ([more](#when-the-antivirus-is-not-known)). |
 | Updates | No critical or important update has been missing for more than 14 days, and it searched for updates in the last 30 days ([more](#how-updates-count)). |
 | Windows version | Microsoft still sends updates for its version of Windows. |
-| Configurations | Every configuration on it is applied, and none differs. |
+| Configurations | Every configuration its policies give it is applied, and none differs ([more](#how-configurations-count)). |
 
 A device that has not reported enough, or was offline for more than 30 days, is **Not known**. Administrators choose
 which requirements count, and the numbers, under **Requirements**.
@@ -184,6 +184,16 @@ Compliance uses the same rule as the Patching page and **Reports › Device heal
   and stays that way.
 - A device whose last complete search for updates is more than 30 days old is **Not known**, unless an update it is
   known to lack is late already.
+
+### How configurations count
+
+The check looks at every configuration the device should have, also one it has not reported yet:
+
+- One that failed, or that differs from a report-only configuration, makes the device **Not compliant**.
+- One that is not applied yet makes it **Not known**: the device has not reported the current revision, waits for a restart,
+  a download, or the network, or its agent is too old for a section. The check names these configurations.
+- A section that waits only for people to sign in counts as applied. The device applies it when they do.
+- A section that does not concern the device, or that a stronger configuration overrides, does not count.
 
 ### When the antivirus is not known
 
@@ -214,7 +224,9 @@ The **Antivirus** page, the device's **Antivirus** tab, and the compliance repor
 | A product is installed, but Windows Server does not say whether it is on | Check it on the server, then excuse the device from the check. |
 | No antivirus that Windows knows of | Check on the device which one it has. If one is on, excuse the device. |
 
-An antivirus that the device reports as off, not running, or not answering is **Not compliant**.
+An antivirus that the device reports as off, not running, or not answering is **Not compliant**. Microsoft Defender says
+that it is not running for a moment while it updates itself, so the agent looks again after 5 minutes before it reports
+that.
 
 ### Excusing a device
 

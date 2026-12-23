@@ -15,7 +15,7 @@ const CHECKS: { id: CheckId; label: string; requirement: string }[] = [
   { id: "antivirus", label: "Antivirus", requirement: "An antivirus is on, and Microsoft Defender's definitions are current" },
   { id: "updates", label: "Updates", requirement: "No critical or important update has been missing for too long (blocked updates do not count)" },
   { id: "windows", label: "Windows version", requirement: "Microsoft still sends updates for this version of Windows" },
-  { id: "configurations", label: "Configurations", requirement: "Every configuration on the device is applied, and none differs" },
+  { id: "configurations", label: "Configurations", requirement: "Every configuration for the device is applied, and none differs" },
 ];
 const DEFAULTS: ComplianceSettings = {
   checks: Object.fromEntries(CHECKS.map((c) => [c.id, true])), encryption_for: "workstations", update_days: 14, signature_days: 7, stale_days: 30,
@@ -90,7 +90,10 @@ function configurations(d: DemoDevice): Result {
   if (!all.length) return { state: "not_applicable", detail: "No configuration applies to the device" };
   if (of("failed")) return { state: "fail", detail: `Failed: ${of("failed")}`, fix };
   if (of("differs")) return { state: "fail", detail: `Differs from: ${of("differs")}`, fix };
-  return { state: "pass", detail: "None has failed or differs" };
+  // Waiting for people to sign in counts as applied, as on a real server.
+  const waits = all.filter((c) => !["applied", "waiting_sign_in", "not_applicable", "overridden"].includes(c.state));
+  if (waits.length) return { state: "unknown", detail: `Not applied yet: ${waits.map((c) => c.name).join(", ")}`, fix };
+  return { state: "pass", detail: "All are applied" };
 }
 
 const RUN: Record<CheckId, (d: DemoDevice) => Result> = { encryption, firewall, antivirus, updates, windows, configurations };

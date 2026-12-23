@@ -5,7 +5,9 @@ package rmm
 // configurations, and Retry.
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -238,12 +240,85 @@ func (m *module) cfgPartLabels(r *http.Request, ids []int64) (map[int64]string, 
 	return out, rows.Err()
 }
 
+// cfgDevice is what the configurations of a device depend on.
+type cfgDevice struct {
+	id, clientID, folderID int64
+	class, ver             string
+	ownCfgs                bool // the device's own overrides list configurations
+}
+
+// errPolicyUnread: the policy of a device could not be put together, so nobody knows which configurations it should have.
+var errPolicyUnread = errors.New("the device's policy cannot be read")
+
+// cfgResolver resolves the configurations of many devices. Devices share a few folders, so the policy stack is resolved
+// once per folder and class, and the configurations once per folder, class, client, pilots, and agent support; only a
+// device whose own overrides list configurations is resolved on its own.
+type cfgResolver struct {
+	m        *module
+	pilots   []cfgPilot
+	members  map[int64]map[int64]bool
+	stacks   *stackCache
+	resolved map[string][]resolvedConfig
+}
+
+func (m *module) newCfgResolver(ctx context.Context) (*cfgResolver, error) {
+	pilots, members, err := m.cfgPilotSets(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &cfgResolver{m: m, pilots: pilots, members: members, stacks: m.newStackCache(), resolved: map[string][]resolvedConfig{}}, nil
+}
+
+// resolve returns the configurations the device should have, strongest first. The list is shared: do not change it.
+func (cr *cfgResolver) resolve(ctx context.Context, c cfgDevice) ([]resolvedConfig, error) {
+	if c.ownCfgs {
+		ep, err := cr.m.cachedPolicy(ctx, c.id)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", errPolicyUnread, err)
+		}
+		return ep.Configs, nil
+	}
+	ep, err := cr.stacks.get(ctx, c.folderID, c.class)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errPolicyUnread, err)
+	}
+	supported, typeOK := cr.m.configSupport(c.id, c.ver)
+	key := fmt.Sprintf("%d|%s|%d|%t", c.folderID, c.class, c.clientID, supported)
+	for _, t := range cfgTypeNames() {
+		key += fmt.Sprintf("|%t", typeOK(t))
+	}
+	key += fmt.Sprintf("|%t", typeOK("report"))
+	// Which running pilots the device is in decides what it gets as well.
+	inPilot := func(p cfgPilot) bool { return cfgPilotBucketed(c.id, p) || cr.members[p.ID][c.id] }
+	for _, p := range cr.pilots {
+		key += fmt.Sprintf("|%t", inPilot(p))
+	}
+	list, ok := cr.resolved[key]
+	if !ok {
+		list, err = cr.m.resolveConfigs(ctx, ep, c.clientID, c.class, typeOK, supported,
+			func(p cfgPilot) (bool, error) { return inPilot(p), nil })
+		if err != nil {
+			return nil, err
+		}
+		cr.resolved[key] = list
+	}
+	return list, nil
+}
+
+// configIn finds a configuration in a resolved list, or nil.
+func configIn(list []resolvedConfig, id int64) *resolvedConfig {
+	for i := range list {
+		if list[i].ID == id {
+			return &list[i]
+		}
+	}
+	return nil
+}
+
 // GET /rmm/configurations/{id}/devices
 //
 // One row per device, with the configuration's state on it (its worst part) and its parts. The state of a device that
-// has not reported comes from its resolved policy. Devices share a few folders, so the policy stack is resolved once
-// per folder and class, and the configurations once per folder, class, client, and agent support; only a device whose
-// own overrides list configurations is resolved on its own.
+// has not reported comes from its resolved policy.
 func (m *module) configurationDevices(w http.ResponseWriter, r *http.Request) error {
 	ctx, q := r.Context(), r.URL.Query()
 	id, err := httpx.ID(r, "id")
@@ -292,10 +367,8 @@ func (m *module) configurationDevices(w http.ResponseWriter, r *http.Request) er
 		return err
 	}
 	type cand struct {
-		id, clientID, folderID int64
-		name, client, ver      string
-		class                  string
-		ownCfgs                bool
+		cfgDevice
+		name, client string
 	}
 	var cands []cand
 	for rows.Next() {
@@ -334,56 +407,18 @@ func (m *module) configurationDevices(w http.ResponseWriter, r *http.Request) er
 	if err != nil {
 		return err
 	}
-	pilots, members, err := m.cfgPilotSets(ctx)
+	resolver, err := m.newCfgResolver(ctx)
 	if err != nil {
 		return err
 	}
-	stacks := m.newStackCache()
-	resolved := map[string][]resolvedConfig{}
-	resolve := func(c cand) (*resolvedConfig, error) {
-		if c.ownCfgs {
-			if ep, err := m.cachedPolicy(ctx, c.id); err == nil {
-				return ep.configFor(id), nil
-			}
-			return nil, nil
-		}
-		ep, err := stacks.get(ctx, c.folderID, c.class)
-		if err != nil {
-			return nil, nil
-		}
-		supported, typeOK := m.configSupport(c.id, c.ver)
-		key := fmt.Sprintf("%d|%s|%d|%t", c.folderID, c.class, c.clientID, supported)
-		for _, t := range cfgTypeNames() {
-			key += fmt.Sprintf("|%t", typeOK(t))
-		}
-		key += fmt.Sprintf("|%t", typeOK("report"))
-		// Which running pilots the device is in decides what it gets as well.
-		inPilot := func(p cfgPilot) bool { return cfgPilotBucketed(c.id, p) || members[p.ID][c.id] }
-		for _, p := range pilots {
-			key += fmt.Sprintf("|%t", inPilot(p))
-		}
-		list, ok := resolved[key]
-		if !ok {
-			list, err = m.resolveConfigs(ctx, ep, c.clientID, c.class, typeOK, supported,
-				func(p cfgPilot) (bool, error) { return inPilot(p), nil })
-			if err != nil {
-				return nil, err
-			}
-			resolved[key] = list
-		}
-		for i := range list {
-			if list[i].ID == id {
-				return &list[i], nil
-			}
-		}
-		return nil, nil
-	}
 	items := []map[string]any{}
 	for _, c := range cands {
-		rc, err := resolve(c)
-		if err != nil {
+		// A device whose policy cannot be read shows what it reported.
+		list, err := resolver.resolve(ctx, c.cfgDevice)
+		if err != nil && !errors.Is(err, errPolicyUnread) {
 			return err
 		}
+		rc := configIn(list, id)
 		parts, state, detail, revision := cfgPartsView(rc, reports[c.id], labels)
 		if state == "" || want != "" && cfgStateGroup(state) != want {
 			continue

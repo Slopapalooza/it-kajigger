@@ -14,7 +14,7 @@ func healthy() *facts {
 	seen, name := now.Add(-time.Hour), "Microsoft Windows 11 Pro"
 	return &facts{
 		device:    Device{Type: "laptop", OSName: &name, LastSeenAt: &seen},
-		osVersion: "10.0.26200", osBuild: "26200.7309", encryptionAt: &seen, lastScanAt: &seen, configs: 2,
+		osVersion: "10.0.26200", osBuild: "26200.7309", encryptionAt: &seen, lastScanAt: &seen, configs: Configurations{Count: 2},
 		encryption: []byte(`{"supported": true, "readiness": {"mount_point": "C:"}, "volumes": [{"mount_point": "C:", "protection": "on", "status": "fully_encrypted"}]}`),
 		firewall:   []byte(`{"running": true, "profiles": {"domain": true, "private": true, "public": true}, "products": []}`),
 		av:         []byte(`{"antivirus_enabled": true, "realtime_enabled": true, "signature_age_days": 1, "running_mode": "Normal"}`),
@@ -107,9 +107,16 @@ func TestChecks(t *testing.T) {
 			f.lastScanAt, s.StaleDays = &old, 365
 		}, Unknown, Unknown, "40 days ago"},
 		{"a scan older than a device may be offline", "updates", func(f *facts, s *Settings) { f.lastScanAt, s.StaleDays = &two, 7 }, Pass, Pass, ""},
-		{"failed configuration", "configurations", func(f *facts, _ *Settings) { f.configsFailed = []string{"Office Wi-Fi"} }, Fail, Fail, "Office Wi-Fi"},
-		{"differs", "configurations", func(f *facts, _ *Settings) { f.configsDiffer = []string{"Baseline"} }, Fail, Fail, "Differs from: Baseline"},
-		{"none", "configurations", func(f *facts, _ *Settings) { f.configs = 0 }, NotApplicable, Pass, ""},
+		{"failed configuration", "configurations", func(f *facts, _ *Settings) { f.configs.Failed = []string{"Office Wi-Fi"} }, Fail, Fail, "Office Wi-Fi"},
+		{"differs", "configurations", func(f *facts, _ *Settings) { f.configs.Differ = []string{"Baseline"} }, Fail, Fail, "Differs from: Baseline"},
+		{"not applied yet", "configurations", func(f *facts, _ *Settings) { f.configs.Waiting = []string{"Baseline", "Office Wi-Fi"} }, Unknown, Unknown,
+			"Not applied yet: Baseline, Office Wi-Fi"},
+		{"one failed, one waits", "configurations", func(f *facts, _ *Settings) {
+			f.configs.Failed, f.configs.Waiting = []string{"Baseline"}, []string{"Office Wi-Fi"}
+		}, Fail, Fail, "Failed: Baseline"},
+		{"all applied", "configurations", func(*facts, *Settings) {}, Pass, Pass, "All are applied"},
+		{"unread", "configurations", func(f *facts, _ *Settings) { f.configs = Configurations{Unread: true} }, Unknown, Unknown, "could not be read"},
+		{"none", "configurations", func(f *facts, _ *Settings) { f.configs = Configurations{} }, NotApplicable, Pass, ""},
 		{"long offline", "windows", func(f *facts, _ *Settings) { old := now.Add(-40 * 24 * time.Hour); f.device.LastSeenAt = &old }, Unknown, Unknown, "30 days"},
 		{"long offline, now back", "windows", func(f *facts, _ *Settings) {
 			old := now.Add(-40 * 24 * time.Hour)
@@ -137,7 +144,7 @@ func TestAgo(t *testing.T) {
 // One failure decides the device's state, whatever else is unknown.
 func TestFailBeatsUnknown(t *testing.T) {
 	f, s := healthy(), Defaults()
-	f.encryptionAt, f.configsFailed, f.lastScanAt = nil, []string{"x"}, nil
+	f.encryptionAt, f.configs.Failed, f.lastScanAt = nil, []string{"x"}, nil
 	evaluate(f, s, now)
 	if f.device.State != Fail {
 		t.Errorf("state %s", f.device.State)

@@ -945,6 +945,10 @@ has been missing for more than `update_days`. Rejected ones do not count; `detai
 replaces one the device never installed goes on counting from the day the first was reported. Without a late update, a device
 whose last complete search is more than 30 days old, or that has none, is `unknown`.
 
+`configurations` compares the configurations the device's policies give it with what the device reported. It fails when a part
+is `failed` or `differs`, and is `unknown` when one is not applied yet (`pending`, `unsupported`, or waiting for anything but a
+sign-in) or when the policy cannot be read. `detail` names the configurations. Without one it is `not_applicable`.
+
 `antivirus` passes only by a report that counts. It is `unknown` while `av_report_overdue` is true (any `av_report_state` but
 `current` and `kept`), before the first report, while only `av_known_product` is known, and when the report says nothing about an
 antivirus. It fails when the report says that none is on, or that Microsoft Defender does not answer. `fix` says what to do, also

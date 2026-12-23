@@ -42,7 +42,7 @@ var Checks = []Check{
 	{"antivirus", "Antivirus", "An antivirus is on, and Microsoft Defender's definitions are current"},
 	{"updates", "Updates", "No critical or important update has been missing for too long (blocked updates do not count)"},
 	{"windows", "Windows version", "Microsoft still sends updates for this version of Windows"},
-	{"configurations", "Configurations", "Every configuration on the device is applied, and none differs"},
+	{"configurations", "Configurations", "Every configuration for the device is applied, and none differs"},
 }
 
 // Known reports whether id names a check.
@@ -163,21 +163,33 @@ type Device struct {
 
 // facts is what the checks read about a device.
 type facts struct {
-	device                       Device
-	osVersion, osBuild           string
-	encryption, firewall, av     []byte
-	avStatusError                string
-	otherProducts                []byte
-	avReported                   bool       // the device has sent an antivirus report
-	avReportedAt                 *time.Time // when; nil for one from before the server noted the time
-	avState, avStandIn           string     // antivirus.AnswerStateSQL and AnswerStandInSQL
-	avLastOnline                 *time.Time // antivirus.LastOnlineSQL
-	encryptionAt, lastScanAt     *time.Time
-	overdue                      int
-	oldest                       *time.Time
-	configs                      int
-	configsFailed, configsDiffer []string
+	device                   Device
+	osVersion, osBuild       string
+	encryption, firewall, av []byte
+	avStatusError            string
+	otherProducts            []byte
+	avReported               bool       // the device has sent an antivirus report
+	avReportedAt             *time.Time // when; nil for one from before the server noted the time
+	avState, avStandIn       string     // antivirus.AnswerStateSQL and AnswerStandInSQL
+	avLastOnline             *time.Time // antivirus.LastOnlineSQL
+	encryptionAt, lastScanAt *time.Time
+	overdue                  int
+	oldest                   *time.Time
+	configs                  Configurations
 }
+
+// Configurations is how far a device got with the configurations its policies give it. Names, each once.
+type Configurations struct {
+	Count   int      // how many it should have
+	Failed  []string // a part failed
+	Differ  []string // a report-only part differs
+	Waiting []string // a part is not applied yet, or the agent is too old for it
+	Unread  bool     // which ones it should have could not be read
+}
+
+// ConfigurationsOf reads that for devices. The rmm package, which resolves policies and imports this one, sets it; a
+// device it leaves out has none.
+var ConfigurationsOf func(ctx context.Context, a *app.App, deviceIDs []int64) (map[int64]Configurations, error)
 
 // Load evaluates the approved Windows devices that where (a condition on devices d, with its arguments) selects, by
 // client and name.
@@ -190,7 +202,7 @@ func Load(ctx context.Context, a *app.App, s Settings, where string, args []any)
 			d.av <> '{}' and d.av_report_due_at is not null, d.av_reported_at, `+antivirus.AnswerStateSQL+`, coalesce(`+antivirus.AnswerStandInSQL+`, ''),
 			`+antivirus.LastOnlineSQL+`,
 			`+patching.LastSearchSQL("d")+`,
-			pt.n, pt.oldest, pt.blocked, cf.n, cf.failed, cf.differ,
+			pt.n, pt.oldest, pt.blocked,
 			(select jsonb_object_agg(x.check_id, jsonb_build_object('reason', x.reason, 'until', x.until, 'created_at', x.created_at,
 				'created_by_name', (select u.name from users u where u.id = x.created_by)))
 				from compliance_exceptions x where x.device_id = d.id and (x.until is null or x.until >= current_date))
@@ -200,25 +212,20 @@ func Load(ctx context.Context, a *app.App, s Settings, where string, args []any)
 			from (select p.missing_since, `+patching.BlockedSQL("p")+` as blocked,
 					`+patching.MissingSQL("p")+` and p.missing_since < now() - make_interval(days => $`+fmt.Sprint(n+1)+`) as late
 				from device_patches p where p.device_id = d.id) x) pt on true
-		left join lateral (select count(*) as n,
-				coalesce(array_agg(distinct g.name) filter (where dc.state = 'failed'), '{}') as failed,
-				coalesce(array_agg(distinct g.name) filter (where dc.state = 'differs'), '{}') as differ
-			from device_configurations dc join configurations g on g.id = dc.configuration_id where dc.device_id = d.id) cf on true
 		where d.approval = 'approved' and d.os_family = 'windows' and c.archived_at is null and `+where+`
 		order by lower(c.name), lower(coalesce(d.display_name, d.hostname)), d.id`, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	now := time.Now()
-	out := []Device{}
+	found, ids := []*facts{}, []int64{}
 	for rows.Next() {
 		var f facts
 		var exceptions []byte
 		d := &f.device
 		if err := rows.Scan(&d.ID, &d.Name, &d.ClientID, &d.ClientName, &d.Type, &d.Role, &d.OSName, &d.Online, &d.LastSeenAt, &f.osVersion, &f.osBuild,
 			&f.encryption, &f.encryptionAt, &f.firewall, &f.av, &f.avStatusError, &f.otherProducts, &f.avReported, &f.avReportedAt, &f.avState, &f.avStandIn, &f.avLastOnline,
-			&f.lastScanAt, &f.overdue, &f.oldest, &d.BlockedUpdates, &f.configs, &f.configsFailed, &f.configsDiffer, &exceptions); err != nil {
+			&f.lastScanAt, &f.overdue, &f.oldest, &d.BlockedUpdates, &exceptions); err != nil {
 			return nil, err
 		}
 		d.Exceptions = map[string]Exception{}
@@ -227,10 +234,27 @@ func Load(ctx context.Context, a *app.App, s Settings, where string, args []any)
 				return nil, err
 			}
 		}
-		evaluate(&f, s, now)
-		out = append(out, *d)
+		found, ids = append(found, &f), append(ids, d.ID)
 	}
-	return out, rows.Err()
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	var configs map[int64]Configurations
+	if ConfigurationsOf != nil && len(ids) > 0 {
+		if configs, err = ConfigurationsOf(ctx, a, ids); err != nil {
+			return nil, err
+		}
+	}
+	now := time.Now()
+	out := make([]Device, 0, len(found))
+	for _, f := range found {
+		f.configs = configs[f.device.ID]
+		f.configs.Unread = f.configs.Unread || ConfigurationsOf == nil
+		evaluate(f, s, now)
+		out = append(out, f.device)
+	}
+	return out, nil
 }
 
 // evaluate runs every check and settles the device's state from those that count: one that fails decides, then one that
@@ -523,15 +547,20 @@ func updates(f *facts, s Settings, now time.Time) Result {
 
 func configurations(f *facts) Result {
 	const fix = "The device's Configurations tab shows why."
+	c := f.configs
 	switch {
-	case f.configs == 0:
+	case c.Unread:
+		return Result{State: Unknown, Detail: "Which configurations the device should have could not be read"}
+	case c.Count == 0:
 		return Result{State: NotApplicable, Detail: "No configuration applies to the device"}
-	case len(f.configsFailed) > 0:
-		return Result{State: Fail, Detail: "Failed: " + strings.Join(f.configsFailed, ", "), Fix: fix}
-	case len(f.configsDiffer) > 0:
-		return Result{State: Fail, Detail: "Differs from: " + strings.Join(f.configsDiffer, ", "), Fix: fix}
+	case len(c.Failed) > 0:
+		return Result{State: Fail, Detail: "Failed: " + strings.Join(c.Failed, ", "), Fix: fix}
+	case len(c.Differ) > 0:
+		return Result{State: Fail, Detail: "Differs from: " + strings.Join(c.Differ, ", "), Fix: fix}
+	case len(c.Waiting) > 0:
+		return Result{State: Unknown, Detail: "Not applied yet: " + strings.Join(c.Waiting, ", "), Fix: fix}
 	}
-	return Result{State: Pass, Detail: "None has failed or differs"}
+	return Result{State: Pass, Detail: "All are applied"}
 }
 
 // Tally counts devices per state, and each check's outcomes.

@@ -16,7 +16,9 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"kajigger/internal/app"
 	"kajigger/internal/auth"
+	"kajigger/internal/compliance"
 	"kajigger/internal/db"
 	"kajigger/internal/httpx"
 )
@@ -75,6 +77,12 @@ func TestConfigurationPilots(t *testing.T) {
 	r.Get("/devices/{id}/configurations", httpx.H(m.deviceConfigurations))
 	r.Get("/compliance/summary", httpx.H(m.complianceSummary))
 	r.Get("/compliance/devices", httpx.H(m.complianceDevices))
+	// The compliance check asks this test's module, which knows the made-up connections.
+	of := compliance.ConfigurationsOf
+	compliance.ConfigurationsOf = func(ctx context.Context, _ *app.App, ids []int64) (map[int64]compliance.Configurations, error) {
+		return m.complianceConfigurations(ctx, ids)
+	}
+	t.Cleanup(func() { compliance.ConfigurationsOf = of })
 	r.Get("/devices/{id}/compliance", httpx.H(m.deviceCompliance))
 	r.Put("/devices/{id}/compliance/{check}/exception", httpx.H(m.putComplianceException))
 	r.Delete("/devices/{id}/compliance/{check}/exception", httpx.H(m.deleteComplianceException))
@@ -435,6 +443,52 @@ func TestConfigurationPilots(t *testing.T) {
 	}
 	call(200, "DELETE", exc, nil)
 	call(404, "DELETE", exc, nil)
+
+	// A configuration counts from the moment a policy gives it to the device, not only once the device has reported it.
+	wifi := func(name string) (int64, int64) {
+		c := call(201, "POST", "/configurations", map[string]any{"name": name, "client_ids": []int64{clientID}, "parts": []any{
+			map[string]any{"type": "wifi", "settings": map[string]any{"ssid": name[:12], "security": "wpa2_personal"}, "secrets": map[string]any{"password": "a password"}}}})
+		return num(c["id"]), partID(c, 0)
+	}
+	first, firstPart := wifi("Check first " + stamp)
+	second, secondPart := wifi("Check second " + stamp)
+	old := newDevice("OLD")
+	mustExec(t, ctx, a.DB, `update devices set agent_version = '0.1.43', online = false where id = $1`, old)
+	expect := func(what string, dev int64, state, detail string) {
+		t.Helper()
+		res = call(200, "GET", fmt.Sprintf("/devices/%d/compliance", dev), nil)
+		if c := check("configurations"); c["state"] != state || !strings.Contains(c["detail"].(string), detail) {
+			t.Fatalf("%s: %v; want %s, %q", what, c, state, detail)
+		}
+	}
+	listed()
+	expect("none", pilotDev, "not_applicable", "No configuration applies")
+	listed(first, second)
+	both := "Not applied yet: Check first " + stamp + ", Check second " + stamp
+	expect("not reported yet", pilotDev, "unknown", both)
+	expect("an agent that is too old", old, "unknown", both)
+	secondIs := func(state string) {
+		t.Helper()
+		report(pilotDev, map[string]any{"id": firstPart, "revision": 1, "type": "wifi", "state": "applied"},
+			map[string]any{"id": secondPart, "revision": 1, "type": "wifi", "state": state})
+	}
+	for _, c := range []struct{ state, want, detail string }{
+		{"waiting_restart", "unknown", "Not applied yet: Check second"},
+		{"failed", "fail", "Failed: Check second"},
+		{"waiting_sign_in", "pass", "All are applied"},
+		{"applied", "pass", "All are applied"},
+	} {
+		secondIs(c.state)
+		expect(c.state, pilotDev, c.want, c.detail)
+	}
+	// Changed since: the earlier revision does not count.
+	mustExec(t, ctx, a.DB, `update configurations set revision = 2 where id = $1`, first)
+	m.policies.clear()
+	expect("an earlier revision", pilotDev, "unknown", "Not applied yet: Check first")
+	// No longer given to the device: what it still reports does not count.
+	secondIs("failed")
+	listed(first)
+	expect("a failed one that was taken away", pilotDev, "unknown", "Not applied yet: Check first")
 
 	// A technician of another client sees none of it.
 	who = &auth.User{ID: userID, Name: "Limited", Perms: map[string]bool{"devices.view": true}, ClientIDs: []int64{otherClient}}
