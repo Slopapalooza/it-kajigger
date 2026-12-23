@@ -186,6 +186,38 @@ pub fn blocks_agent(r: &FirewallRule, inputs: &Inputs) -> bool {
     targets.into_iter().any(|s| port_hits(s.port()) && addr_hits(s.ip()))
 }
 
+/// Why [`blocks_dhcp`] refuses a rule.
+pub const BLOCKS_DHCP: &str = "this rule would block DHCP, so the device would lose its network address when it runs out; use tcp, or udp with remote ports other than 67 and 547";
+
+/// Whether an outbound block rule could keep the device from getting or renewing its network address (16.27). Such a rule
+/// is never added: it does no harm until the address runs out, so no check of the connection finds it in time.
+///
+/// Windows asks from port 68 to 67 (IPv6: 546 to 547), in `svchost.exe`, and at the latest when nobody renews the address
+/// it asks every computer of the network. So a rule for certain addresses blocks it only when it holds that one.
+pub fn blocks_dhcp(r: &FirewallRule) -> bool {
+    if r.direction != "out" || r.action != "block" || !r.enabled || !matches!(r.protocol.as_str(), "any" | "udp" | "17") {
+        return false;
+    }
+    if r.program.as_ref().is_some_and(|p| !p.to_ascii_lowercase().ends_with(r"\svchost.exe")) {
+        return false;
+    }
+    let hits = |ports: &[String], port: u16| ports.is_empty() || ports.iter().any(|p| port_in(p, port));
+    let everybody = [
+        (68, 67, std::net::IpAddr::from(std::net::Ipv4Addr::BROADCAST)),
+        (546, 547, std::net::IpAddr::from(std::net::Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 1, 2))),
+    ];
+    everybody.iter().any(|(local, remote, ip)| {
+        hits(&r.local_ports, *local)
+            && hits(&r.remote_ports, *remote)
+            && (r.remote_addresses.is_empty()
+                || r.remote_addresses.iter().any(|a| match a.as_str() {
+                    "dhcp" | "local_subnet" | "intranet" => true,
+                    "internet" | "dns" | "default_gateway" => false,
+                    a => range_holds(a, *ip),
+                }))
+    })
+}
+
 /// Whether a port, or a range such as `400-500`, holds `port`.
 pub(super) fn port_in(entry: &str, port: u16) -> bool {
     match entry.split_once('-') {
@@ -1164,6 +1196,14 @@ impl Pass<'_> {
             self.status(*owner).keys.insert(key.clone(), (ItemState::Failed, why.clone()));
             self.held.insert((*owner, key.clone()));
             false
+        });
+        // Not held, so one that is there already is deleted.
+        wanted.retain(|(owner, key, _, rule)| {
+            let refused = !blocks_agent(rule, inputs) && blocks_dhcp(rule);
+            if refused {
+                self.key_state(*owner, key, ItemState::Failed, BLOCKS_DHCP.into());
+            }
+            !refused
         });
         let objects: Vec<Object> = wanted.iter().map(|(_, _, n, _)| Object::FirewallRule { name: n.clone() }).collect();
         let stale = self.stale(|o| matches!(o, Object::FirewallRule { .. }), &objects);

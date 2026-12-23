@@ -214,6 +214,45 @@ export function programProblem(p: string): string | null {
   return "A full path (C:\\...) or one starting with %ProgramFiles%, %ProgramFiles(x86)%, %ProgramData%, %SystemRoot%, or %SystemDrive%.";
 }
 
+/** An address as a number, with whether it is IPv6; null for anything else. */
+function addressNumber(s: string): { v6: boolean; n: bigint } | null {
+  if (isIPv4(s)) return { v6: false, n: s.split(".").reduce((n, x) => n * 256n + BigInt(x), 0n) };
+  if (!isIPv6(s)) return null;
+  const [head, tail] = s.split("::").map((x) => x.split(":").filter(Boolean));
+  const groups = [...head!, ...Array<string>(Math.max(0, tail ? 8 - head!.length - tail.length : 0)).fill("0"), ...(tail ?? [])];
+  return { v6: true, n: groups.reduce((n, x) => n * 65536n + BigInt(`0x${x}`), 0n) };
+}
+
+/** Whether an entry of the remote addresses holds the address with which Windows asks its network for an address. */
+function holds(entry: string, everybody: string): boolean {
+  if (ADDRESS_KEYWORDS.some((k) => k.value === entry)) return ["dhcp", "local_subnet", "intranet"].includes(entry);
+  const ip = addressNumber(everybody)!;
+  const [net, bits] = entry.split("/");
+  const [lo, hi] = entry.split("-");
+  const a = addressNumber(bits === undefined ? lo! : net!);
+  if (!a || a.v6 !== ip.v6) return false;
+  if (bits !== undefined) return a.n >> BigInt((ip.v6 ? 128 : 32) - Number(bits)) === ip.n >> BigInt((ip.v6 ? 128 : 32) - Number(bits));
+  const b = hi === undefined ? a : addressNumber(hi);
+  return !!b && a.n <= ip.n && ip.n <= b.n;
+}
+
+type FirewallRule = {
+  direction: string; action: string; protocol?: string | number; local_ports?: string[]; remote_ports?: string[]; remote_addresses?: string[];
+  program?: string; enabled?: boolean;
+};
+
+/** An outbound block that could keep a device from getting its network address (16.27): the server refuses it (blocksDHCP). */
+export function blocksDhcp(r: FirewallRule): boolean {
+  if (r.direction !== "out" || r.action !== "block" || r.enabled === false || !["any", "udp", "17"].includes(String(r.protocol ?? "any"))) return false;
+  if (r.program && !/\\svchost\.exe$/i.test(r.program)) return false;
+  const hits = (ports: string[] | undefined, port: number) => !ports?.length || ports.some((p) => {
+    const [a, b] = p.split("-").map(Number);
+    return a! <= port && port <= (b ?? a!);
+  });
+  return ([[68, 67, "255.255.255.255"], [546, 547, "ff02::1:2"]] as const).some(([local, remote, everybody]) =>
+    hits(r.local_ports, local) && hits(r.remote_ports, remote) && (!r.remote_addresses?.length || r.remote_addresses.some((a) => holds(a, everybody))));
+}
+
 // ---------------------------------------------------------------- VPN (16.28)
 
 export type VpnTunnel = "ikev2" | "sstp" | "l2tp" | "automatic";

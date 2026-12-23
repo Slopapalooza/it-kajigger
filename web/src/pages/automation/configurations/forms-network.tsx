@@ -3,7 +3,7 @@
 import { Plus, Trash2 } from "lucide-react";
 import { Button, Checkbox, cx, Field, IconButton, Input, Select, Switch } from "@/components/ui";
 import {
-  ADDRESS_KEYWORDS, cidrProblem, FIREWALL_PROFILES, FIREWALL_PROTOCOLS, isHostName, portProblem, programProblem, remoteAddressProblem, VPN_TUNNELS,
+  ADDRESS_KEYWORDS, blocksDhcp, cidrProblem, FIREWALL_PROFILES, FIREWALL_PROTOCOLS, isHostName, portProblem, programProblem, remoteAddressProblem, VPN_TUNNELS,
   vpnNameProblem, vpnServerProblem, type VpnTunnel,
 } from "@/lib/configStage3";
 import { randomId, Segmented, StringList } from "../shared";
@@ -88,7 +88,7 @@ function RuleCard({ r, onChange, onRemove, error }: { r: RuleDraft; onChange: (r
             onChange={(on) => patch({ profiles: on ? [...new Set([...r.profiles, p.value])] : r.profiles.filter((x) => x !== p.value) })} />
         ))}
       </div>
-      {mayBlockAgent(r) && <Warn>This rule could block the agent's connection to this server; devices refuse it then. Narrow it with remote ports, addresses, or a program.</Warn>}
+      {mayBlockAgent(r) && !error && <Warn>This rule could block the agent's connection to this server; devices refuse it then. Narrow it with remote ports, addresses, or a program.</Warn>}
       {error && <p className="text-xs text-red-600">{error}</p>}
     </li>
   );
@@ -147,6 +147,8 @@ export const firewallDef: PartDef<FirewallDraft> = {
       else if (r.remote_addresses.length > 50) p = "At most 50 remote addresses.";
       else if (!r.profiles.length) p = "Choose at least one profile.";
       else p = programProblem(r.program.trim()) ?? [...r.local_ports, ...r.remote_ports].map(portProblem).find(Boolean) ?? r.remote_addresses.map(remoteAddressProblem).find(Boolean) ?? null;
+      if (!p && blocksDhcp({ ...r, protocol: r.protocol === "number" ? r.number : r.protocol, ...(hasPorts(r) ? {} : { local_ports: [], remote_ports: [] }), program: r.program.trim() }))
+        p = "This rule would block DHCP, so devices would lose their network address when it runs out. Use TCP, or UDP with remote ports other than 67 and 547 (all but DNS and DHCP: 1-52, 54-66, 68-546, 548-65535).";
       if (p) out[key] = p;
       names.add(n.toLowerCase());
     }

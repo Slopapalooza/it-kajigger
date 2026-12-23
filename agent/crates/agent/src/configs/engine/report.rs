@@ -29,7 +29,7 @@ use super::super::sys::{
 };
 use super::super::wifi;
 use super::{
-    blocks_agent, cap_keys, cap_warnings, enterprise_not_here, firewall_profiles, has_user_part, item_detail,
+    blocks_agent, blocks_dhcp, cap_keys, cap_warnings, enterprise_not_here, firewall_profiles, has_user_part, item_detail,
     keep_result, not_here, now_text, overall, place_label, read_value, rule_name, script_plan, short, stage3,
     start_alignment_warning, user_reports, verify_self_signed, wifi_adapters, CurrentValue, Desire, Ev, Inputs,
     Outcome, Pass, Persist, PlaceDesire, Status, NOT_JOINED_WARNING,
@@ -594,6 +594,8 @@ impl Look<'_> {
                 failed(firewall_profiles::NOT_RUNNING)
             } else if blocks_agent(r, self.inputs) {
                 failed("this rule would block the agent's connection to the server")
+            } else if blocks_dhcp(r) {
+                failed(stage3::BLOCKS_DHCP)
             } else {
                 match &current {
                     Err(e) => failed(format!("could not read the firewall rules: {}", short(e))),

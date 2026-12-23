@@ -5,7 +5,7 @@ use super::*;
 use crate::configs::engine::TrayResult;
 use crate::configs::ledger::{RotationPhase, RotationRecord, RotationStep};
 use crate::configs::sys::{DomainInfo, FirewallProfile, LocalUser, NetError};
-use kajigger_common::configs::{AdminPasswordEscrow, AdminPasswordSet, RestartMode, SetResult};
+use kajigger_common::configs::{AdminPasswordEscrow, AdminPasswordSet, ConfigBody, RestartMode, SetResult};
 
 pub(super) const ADMINS: &str = "S-1-5-32-544";
 const USERS: &str = "S-1-5-32-545";
@@ -491,6 +491,47 @@ fn a_rule_that_could_cut_the_agent_off_is_refused_or_removed_again() {
         { "name": "Block one host", "direction": "out", "action": "block", "remote_addresses": ["198.51.100.7"] } ]));
     let o = rig.pass_with(&changed, &Live::new());
     assert_eq!(report(&o, 2).state, ItemState::Applied, "{:?}", report(&o, 2));
+}
+
+/// The server and the form refuse the same rules: they read these cases too.
+#[test]
+fn rules_that_block_dhcp() {
+    let cases = include_str!("../../../../../../server/internal/rmm/testdata/dhcp_rules.json");
+    let cases: Vec<Value> = serde_json::from_str(cases).expect("the cases");
+    assert!(cases.len() > 20);
+    for c in cases {
+        let list = rules(1, 1, json!([c["rule"]]));
+        let Ok(ConfigBody::FirewallRules(f)) = &list[0].body else {
+            panic!("{list:?}");
+        };
+        assert_eq!(engine::blocks_dhcp(&f.rules[0]), c["blocks"] == true, "{}", c["rule"]);
+    }
+}
+
+/// A rule that blocks DHCP does no harm until the address runs out, so no check finds it: it is not added at all, and one
+/// that was there under this name is deleted.
+#[test]
+fn a_rule_that_blocks_dhcp_is_never_added() {
+    let mut rig = Rig::new(machine());
+    let list = |revision: i64, port: &str| {
+        rules(1, revision, json!([
+            { "name": "Services", "direction": "out", "action": "block", "protocol": "udp", "remote_ports": [port] },
+            { "name": "Block telnet", "direction": "out", "action": "block", "protocol": "tcp", "remote_ports": ["23"] } ]))
+    };
+    let o = rig.pass_with(&list(1, "123"), &Live::new());
+    assert_eq!(report(&o, 1).state, ItemState::Applied, "{:?}", report(&o, 1));
+    assert_eq!(rig.fake.s3.borrow().rules.len(), 2);
+    let live = Live::new();
+    let o = rig.pass_with(&list(2, "60-70"), &live);
+    let k = key(&o, 1, "firewall:1:services");
+    assert_eq!(k.state, ItemState::Failed);
+    assert!(k.detail.contains("would block DHCP") && k.detail.contains("67 and 547"), "{}", k.detail);
+    assert_eq!(key(&o, 1, "firewall:1:block telnet").state, ItemState::Applied);
+    assert_eq!(rig.fake.s3.borrow().rules.len(), 1, "only the other rule is left");
+    assert!(live.checks.borrow().is_empty(), "nothing was added that needs a check");
+    let calls = rig.fake.s3.borrow().firewall_calls;
+    rig.pass_with(&list(2, "60-70"), &Live::new());
+    assert_eq!(rig.fake.s3.borrow().firewall_calls, calls, "and nothing changes at the next pass");
 }
 
 // ----------------------------------------------------------------------------------------------- domain join

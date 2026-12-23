@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"math/big"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -309,6 +310,8 @@ func TestStage3Refusals(t *testing.T) {
 		{"firewall_rules", `{"rules": [{"name": "A", "direction": "in", "action": "allow", "profiles": []}]}`, "settings.rules[0].profiles"},
 		{"firewall_rules", `{"rules": [{"name": "A", "direction": "in", "action": "allow"}, {"name": "a", "direction": "out", "action": "allow"}]}`,
 			"settings.rules[1].name"},
+		{"firewall_rules", `{"rules": [{"name": "A", "direction": "in", "action": "allow"}, {"name": "B", "direction": "out", "action": "block", "protocol": "udp",
+			"remote_ports": ["67"]}]}`, "settings.rules[1]"},
 		{"vpn", `{"name": "A/B", "server": "v.example", "tunnel": "ikev2"}`, "settings.name"},
 		{"vpn", `{"name": "A", "server": "v_x", "tunnel": "ikev2"}`, "settings.server"},
 		{"vpn", `{"name": "A", "server": "v.example", "tunnel": "pptp"}`, "settings.tunnel"},
@@ -585,5 +588,26 @@ func TestCertificateAlgorithms(t *testing.T) {
 		map[string]any{"store": "ca", "data": self(rsaKey, &rsaKey.PublicKey, x509.SHA256WithRSAPSS, true)}}}))); err == nil ||
 		!strings.Contains(err.Error(), "belongs in root") {
 		t.Fatalf("self-issued in ca: %v", err)
+	}
+}
+
+// The agent and the form in the browser refuse the same rules: they read these cases too.
+func TestRulesThatBlockDHCP(t *testing.T) {
+	raw, err := os.ReadFile("testdata/dhcp_rules.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []struct {
+		Blocks bool
+		Rule   json.RawMessage
+	}
+	if err := json.Unmarshal(raw, &cases); err != nil || len(cases) < 20 {
+		t.Fatalf("%d cases: %v", len(cases), err)
+	}
+	for _, c := range cases {
+		_, err := normalizeFirewallRules(json.RawMessage(`{"rules": [` + string(c.Rule) + `]}`))
+		if refused := err != nil && strings.Contains(err.Error(), "would block DHCP"); refused != c.Blocks || (err != nil && !refused) {
+			t.Errorf("%s: %v", c.Rule, err)
+		}
 	}
 }

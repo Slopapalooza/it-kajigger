@@ -3985,6 +3985,21 @@ Stage 3 extends `wifi` (16.2) with two `security` values and an `eap` object; ev
   empty or include that port; its remote addresses are empty, `internet`, or include an address the name resolves
   to; and its program is empty or the agent's own executable. While the server's address cannot be resolved, every
   outbound TCP `block` rule without another program is refused.
+- **DHCP.** An enabled outbound `block` rule that could keep the device from getting or renewing its network address is
+  refused too, by the server when the configuration is saved and by the agent (`failed`: `this rule would block DHCP, so
+  the device would lose its network address when it runs out; ...`). It does no harm until the address runs out, so
+  neither check below would find it in time. It could when all of these hold:
+  - its protocol is `any`, `udp`, or 17;
+  - its ports cover a DHCP request: local port 68 to remote port 67, or for IPv6 local port 546 to remote port 547 (empty
+    ports cover both);
+  - its remote addresses are empty, or hold `dhcp`, `local_subnet`, `intranet`, or the address Windows asks when nobody
+    renews its address (255.255.255.255, or for IPv6 ff02::1:2). A rule for other addresses, for example `internet`, is
+    not refused;
+  - its program is empty or `svchost.exe`, where Windows runs its DHCP client.
+
+  A rule for all UDP but DNS and DHCP names the remote ports `1-52`, `54-66`, `68-546`, and `548-65535`. A refused rule
+  that is on a device already is deleted at the next pass. The server, the agent, and the form read the same test
+  cases (`server/internal/rmm/testdata/dhcp_rules.json`).
 - **Checked after adding.** Outbound `block` rules are added only when the agent reaches the server first, with a
   fresh connection (a new name lookup, a new TCP and TLS handshake, and an HTTP request, not the live connection,
   which can look up for 90 seconds after packets stop), tried for up to 30 seconds. Before each try the agent makes
@@ -3999,7 +4014,8 @@ Stage 3 extends `wifi` (16.2) with two `security` values and an `eap` object; ev
   them`). Either way the ledger keeps it, and the rules are not added again until their part changes (a new revision).
   A rule that cannot be deleted again keeps its ledger record, stays unverified, and is `failed` (`..., but it could
   not be removed: <error>`); the next pass tries again.
-- **Watched afterwards.** A rule can also cut the agent off later (when a DHCP lease runs out, or on another network).
+- **Watched afterwards.** A rule can also cut the agent off later (for example on another network, where the server or
+  the name servers have other addresses).
   So the agent looks every 5 minutes whether it is connected. After 6 looks in a row without a connection (30 minutes;
   the count is in the ledger and survives restarts) it tries to reach the server as above, for up to 60 seconds. When
   it cannot, it tests the outbound `block` rules that could be the reason:
@@ -4008,7 +4024,7 @@ Stage 3 extends `wifi` (16.2) with two `security` values and an `eap` object; ev
      off once more, on, and off again. Only when the server is reached each time without them and never with them,
      they stay off. The next pass deletes them and reports them `failed` (`removed again: the agent could not reach
      the server while this part's outbound block rules were on`). They are not added again until their part changes.
-  - **Which rules:** `any` protocol, `icmpv6`, `tcp` with the server's port or 53, and `udp` with 53, 67, or 547 (no
+  - **Which rules:** `any` protocol, `icmpv6`, `tcp` with the server's port or 53, and `udp` with 53 (no
     port counts as every port), for every program, the agent's, `svchost.exe`, or `System`. Every other rule stays on,
     and so do rules of other groups. The addresses of a rule do not count, because the server's and the name servers'
     can change.
@@ -4032,8 +4048,8 @@ Stage 3 extends `wifi` (16.2) with two `security` values and an `eap` object; ev
 - **Undo:** the part's rules are deleted, by their names in the ledger.
 - Conflict keys: `firewall:<part id>:<rule name in lowercase>`. Rules from different parts never conflict (they add
   up), so these keys are never skipped.
-- **Lab items:** 100 rules in one pass (time taken); each address keyword; the agent-connection refusal and the
-  rollback after 120 seconds, with a rule that blocks UDP port 53; the test after 30
+- **Lab items:** 100 rules in one pass (time taken); each address keyword; the agent-connection refusal, the
+  DHCP refusal, and the rollback after 120 seconds, with a rule that blocks UDP port 53; the test after 30
   minutes without the server; `AllowLocalPolicyMerge` from Group Policy; rules during and after isolation.
 
 ### 16.28 Type `vpn`: VPN connections (machine; `multiple`)

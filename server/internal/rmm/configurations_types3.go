@@ -7,6 +7,7 @@ package rmm
 // same rules again.
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/rsa"
 	"crypto/sha1"
@@ -1177,6 +1178,62 @@ func validFirewallAddress(s string) bool {
 	return ok && a != nil && b != nil && (a.To4() == nil) == (b.To4() == nil)
 }
 
+// blocksDHCP reports whether an outbound block rule could keep a device from getting or renewing its network address
+// (blocks_dhcp in the agent is the same rule). Such a rule does no harm until the address runs out, so the agent could not
+// find it by checking its connection. Windows asks from port 68 to 67 (IPv6: 546 to 547), in svchost.exe, and at the latest
+// when nobody renews the address it asks every computer of the network.
+func blocksDHCP(rule map[string]any) bool {
+	if rule["direction"] != "out" || rule["action"] != "block" || rule["enabled"] == false {
+		return false
+	}
+	if p := rule["protocol"]; p != "any" && p != "udp" && p != int64(17) {
+		return false
+	}
+	if p, ok := rule["program"].(string); ok && !strings.HasSuffix(strings.ToLower(p), `\svchost.exe`) {
+		return false
+	}
+	hits := func(list any, port int) bool {
+		ports, _ := list.([]string)
+		return len(ports) == 0 || slices.ContainsFunc(ports, func(p string) bool {
+			lo, hi, isRange := strings.Cut(p, "-")
+			a, _ := strconv.Atoi(lo)
+			b := a
+			if isRange {
+				b, _ = strconv.Atoi(hi)
+			}
+			return a <= port && port <= b
+		})
+	}
+	addresses, _ := rule["remote_addresses"].([]string)
+	for _, q := range []struct {
+		local, remote int
+		everybody     string
+	}{{68, 67, "255.255.255.255"}, {546, 547, "ff02::1:2"}} {
+		if hits(rule["local_ports"], q.local) && hits(rule["remote_ports"], q.remote) && (len(addresses) == 0 ||
+			slices.ContainsFunc(addresses, func(a string) bool { return firewallAddressHolds(a, net.ParseIP(q.everybody)) })) {
+			return true
+		}
+	}
+	return false
+}
+
+// firewallAddressHolds reports whether an entry of remote_addresses holds the address with which Windows asks for a network
+// address. Of the keywords, the ones for the device's own network do.
+func firewallAddressHolds(entry string, ip net.IP) bool {
+	if slices.Contains(firewallAddressKeywords, entry) {
+		return slices.Contains([]string{"dhcp", "local_subnet", "intranet"}, entry)
+	}
+	if _, n, err := net.ParseCIDR(entry); err == nil {
+		return n.Contains(ip)
+	}
+	lo, hi, isRange := strings.Cut(entry, "-")
+	a, b := net.ParseIP(lo), net.ParseIP(hi)
+	if !isRange {
+		return a.Equal(ip)
+	}
+	return a != nil && b != nil && (a.To4() == nil) == (ip.To4() == nil) && bytes.Compare(a.To16(), ip.To16()) <= 0 && bytes.Compare(ip.To16(), b.To16()) <= 0
+}
+
 func validFirewallProgram(p string) bool {
 	if p == "" || len(p) > 260 || hasControl(p) || strings.ContainsAny(p, `/*?"<>|`) || strings.HasPrefix(p, `\\`) {
 		return false
@@ -1308,6 +1365,10 @@ func normalizeFirewallRules(raw json.RawMessage) (map[string]any, error) {
 			}
 		}
 		entry["profiles"], entry["enabled"] = profiles, boolOr(r.Enabled, true)
+		if blocksDHCP(entry) {
+			return nil, settingErr(field, "this rule would block DHCP, so devices would lose their network address when it runs out; use tcp, or udp with "+
+				"remote ports other than 67 and 547 (all but DNS and DHCP: 1-52, 54-66, 68-546, 548-65535)")
+		}
 		rules = append(rules, entry)
 	}
 	return map[string]any{"rules": rules}, nil

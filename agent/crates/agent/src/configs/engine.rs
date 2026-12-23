@@ -34,7 +34,7 @@ mod report;
 mod stage3;
 pub use firewall_watch::{restore_firewall, watch_firewall, Looked, Way};
 #[allow(unused_imports)]
-pub use stage3::{blocks_agent, generate_password, restart_due, rule_name, verify_self_signed};
+pub use stage3::{blocks_agent, blocks_dhcp, generate_password, restart_due, rule_name, verify_self_signed};
 
 /// Corrections of one key within 24 hours that make it contested (16.34).
 pub const CONTESTED_AFTER: usize = 3;

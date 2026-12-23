@@ -818,3 +818,21 @@ fn the_firewall_of_an_isolated_device_is_not_judged() {
     assert_eq!(report(&o, 1).detail, "the firewall is off, would be on");
     assert_eq!(actions(&o), ["differs"]);
 }
+
+#[test]
+fn a_rule_that_blocks_dhcp_is_reported_as_refused() {
+    let mut rig = Rig::new(untouched());
+    let list = reporting(json!([part(
+        1,
+        1,
+        "firewall_rules",
+        json!({ "rules": [
+            { "name": "Services", "direction": "out", "action": "block", "protocol": "udp" },
+            { "name": "Time", "direction": "out", "action": "block", "protocol": "udp", "remote_ports": ["123"] } ] })
+    )]));
+    let o = rig.pass_with(&list, &Live::new());
+    let k = key(&o, 1, "firewall:1:services");
+    assert_eq!(k.state, ItemState::Failed);
+    assert!(k.detail.contains("would block DHCP"), "{}", k.detail);
+    assert_eq!(key(&o, 1, "firewall:1:time").detail, "the rule would be added");
+}

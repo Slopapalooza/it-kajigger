@@ -20,7 +20,7 @@ A configuration has a section for each kind of setting. A section it does not co
 |---|---|---|---|---|
 | Network | **Wi-Fi networks** | Networks every user of the device can join: name, WPA2-Personal, WPA3-Personal, or open with its own password; or WPA2-Enterprise and WPA3-Enterprise with PEAP, where users (or the device) sign in with their own account, checked against the RADIUS server's names and trusted roots. Connect automatically, hidden network. | Up to 50, each name once | The device |
 | Network | **VPN connections** | Connections in Windows' own VPN client for every user: IKEv2, SSTP, L2TP with a pre-shared key, or automatic; split tunneling with routes, a DNS suffix, remembered sign-in. | Up to 50, each name once | The device |
-| Network | **Firewall rules** | Windows Firewall rules that allow or block inbound or outbound traffic by protocol, ports, remote addresses, program, and network profile. A rule that would block the device's connection to IT-Kajigger is refused, and outbound block rules that turn out to cut it, at once or later, are removed again and shown as **Failed** ([more](#outbound-block-rules-and-the-connection-to-it-kajigger)). | Up to 50 sets of up to 100 rules | The device |
+| Network | **Firewall rules** | Windows Firewall rules that allow or block inbound or outbound traffic by protocol, ports, remote addresses, program, and network profile. A rule that would block the device's connection to IT-Kajigger, or DHCP, is refused, and outbound block rules that turn out to cut it, at once or later, are removed again and shown as **Failed** ([more](#outbound-block-rules-and-the-connection-to-it-kajigger)). | Up to 50 sets of up to 100 rules | The device |
 | Apps and browsers | **Chrome, Edge, and Brave** | Browser policies: homepage, start pages, new tab page, extensions to install, block, or allow, the password manager, browser sign-in, sync, private windows, developer tools, dangerous site protection, pop-ups, website notifications; in Brave also Rewards, Wallet, VPN, the Leo AI assistant, and Tor windows; and any other policy by its name, for every browser you choose or only some of them. | One | The device |
 | Apps and browsers | **Firefox** | Firefox policies: homepage, what opens at start, new tab page, extensions to install, block, or allow, saving passwords, accounts and sync, private windows, telemetry, developer tools, about:config, pop-ups, website notifications, and any other policy by its name. | One | The device |
 | Apps and browsers | **OneDrive** | Back up Desktop, Documents, and Pictures to OneDrive without asking users, Files On-Demand, and silent sign-in with the Windows account. | One | The device |
@@ -60,6 +60,10 @@ whole configuration; **History** lists the revisions and restores an earlier one
 
 A rule that cuts a device off could not be taken back from here, so the device does it.
 
+- **Rules that block DHCP are refused** when you save them. The device would keep working until its network address runs
+  out, hours or days later, and then lose every connection. Use TCP, or UDP with the remote ports you mean; to block all
+  UDP but DNS and DHCP, use the ports 1-52, 54-66, 68-546, and 548-65535. A configuration saved earlier with such a rule
+  shows the rule as **Failed**, and devices delete it.
 - **After adding such rules,** the device checks that it can still connect. If not, it removes them.
 - **Later,** when it has had no connection for 30 minutes, it tests whether its own rules are the reason. For that it turns
   some of them **off for about a minute**, or a few minutes when one of them is the reason. Rules that are not the reason go
@@ -68,7 +72,7 @@ A rule that cuts a device off could not be taken back from here, so the device d
 Know this before you use an outbound block rule to keep data on a device:
 
 - Only rules that could cut the connection are ever turned off: rules for any protocol, for the port IT-Kajigger uses (usually
-  TCP 443), and for finding addresses (DNS and DHCP), as long as they are not for one other program. A rule for file shares,
+  TCP 443), and for looking up names (DNS), as long as they are not for one other program. A rule for file shares,
   mail, or a single program stays on.
 - Rules without a protocol count as well, also when they name addresses. To keep such a rule out of the test, give it the
   protocol and ports it is about.

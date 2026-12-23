@@ -78,12 +78,13 @@ pub fn watch_firewall(
     watch.looked
 }
 
-/// Whether an outbound block rule, as the agent wrote it, could cut the agent off from its server, its name lookup, or
-/// its network address. Not by the rule's addresses: the server's and the name servers' can change.
+/// Whether an outbound block rule, as the agent wrote it, could cut the agent off from its server or its name lookup. Not
+/// by the rule's addresses: the server's and the name servers' can change. Rules that block DHCP are never added
+/// ([`super::blocks_dhcp`]).
 fn could_cut_off(rule: &Value, way: &Way<'_>) -> bool {
     let file = |path: &str| path.rsplit('\\').next().unwrap_or("").to_lowercase();
     let (program, agent) = (file(rule["program"].as_str().unwrap_or("")), file(way.agent_exe));
-    // Windows looks names up and gets its address in svchost.exe.
+    // Windows looks names up in svchost.exe.
     let on_the_way = agent.is_empty() || ["", "svchost.exe", "system", agent.as_str()].contains(&program.as_str());
     let ports: Vec<&str> = rule["remote_ports"]
         .as_array()
@@ -96,7 +97,7 @@ fn could_cut_off(rule: &Value, way: &Way<'_>) -> bool {
         && match rule["protocol"].as_str().unwrap_or("").to_ascii_lowercase().as_str() {
             "any" | "icmpv6" | "58" => true,
             "tcp" | "6" => hits(&[way.port, 53]),
-            "udp" | "17" => hits(&[53, 67, 547]),
+            "udp" | "17" => hits(&[53]),
             _ => false,
         }
 }
@@ -438,8 +439,7 @@ mod tests {
             ("TCP", &["25", "53"]),
             ("UDP", &[]),
             ("UDP", &["53"]),
-            ("17", &["67"]),
-            ("UDP", &["547"]),
+            ("17", &["50-60"]),
             ("ICMPv6", &[]),
             ("58", &[]),
         ] {
@@ -461,6 +461,7 @@ mod tests {
             ("TCP", ["445"].as_slice()),
             ("TCP", &["25", "80-442"]),
             ("UDP", &["443"]),
+            ("UDP", &["67", "547"]),
             ("17", &["137-139"]),
             ("ICMPv4", &[]),
             ("47", &[]),
