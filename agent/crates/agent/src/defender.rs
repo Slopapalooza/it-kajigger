@@ -13,6 +13,7 @@ use serde_json::{json, Map, Value};
 
 use crate::proc::Command;
 use crate::safety::SystemChange;
+use silence::Answer;
 
 /// Reads the registry values listed in `KJ_AV_PROBES` (the machine policies
 /// that can keep a protection off, [`enable::PROBES`]) and returns those that
@@ -40,6 +41,7 @@ function KjProbes {
 }
 
 pub mod enable;
+pub mod silence;
 
 // ------------------------------------------------------------- inventory
 
@@ -56,14 +58,25 @@ function KjList($v) {
     # The leading comma keeps the result an array even with zero or one entries.
     return ,@($v | Where-Object { $_ -and (([string]$_) -notlike 'N/A*') } | ForEach-Object { [string]$_ })
 }
+# The age of the definitions in days. Without definitions (Defender is not
+# running, say) it reads as the largest number of its type, 65535 or
+# 4294967295, which means "none" and not an age.
+function KjAge($v) {
+    if ($null -eq $v) { return $null }
+    try { $n = [int64]$v } catch { return $null }
+    if ($n -lt 0 -or $n -ge 65535) { return $null }
+    return $n
+}
 # "Not installed" and "did not answer just now" are different things: the
-# first is reported as no status, the second must not wipe what the server knows.
+# first is reported as no status, the second must not wipe what the server
+# knows at once (see silence.rs).
 $hasDefender = [bool](Get-Command Get-MpComputerStatus -ErrorAction SilentlyContinue)
 $statusError = $null
 $status = $null
 $s = $null
 if ($hasDefender) {
     try { $s = Get-MpComputerStatus } catch { $statusError = [string]$_.Exception.Message }
+    if (-not $s -and -not $statusError) { $statusError = 'Get-MpComputerStatus returned nothing' }
 }
 if ($s) {
     $status = @{
@@ -80,14 +93,15 @@ if ($s) {
         product_version = [string]$s.AMProductVersion
         signature_version = [string]$s.AntivirusSignatureVersion
         signature_updated_at = (KjDate $s.AntivirusSignatureLastUpdated)
-        signature_age_days = [int]$s.AntivirusSignatureAge
+        signature_age_days = (KjAge $s.AntivirusSignatureAge)
         quick_scan_at = (KjDate $s.QuickScanEndTime)
         full_scan_at = (KjDate $s.FullScanEndTime)
     }
 }
 $prefs = $null
 $p = KjTry { Get-MpPreference }
-if ($p) {
+# A setting that does not read as expected costs the settings, not the status.
+if ($p) { try {
     $prefs = @{
         DisableRealtimeMonitoring = [bool]$p.DisableRealtimeMonitoring
         DisableBehaviorMonitoring = [bool]$p.DisableBehaviorMonitoring
@@ -119,7 +133,7 @@ if ($p) {
         HighThreatDefaultAction = [int]$p.HighThreatDefaultAction
         SevereThreatDefaultAction = [int]$p.SevereThreatDefaultAction
     }
-}
+} catch { $prefs = $null } }
 $other = @()
 foreach ($a in @(KjTry { Get-CimInstance -Namespace 'root/SecurityCenter2' -ClassName AntiVirusProduct })) {
     if ($a) { $other += @{ name = [string]$a.displayName; state = [int64]$a.productState } }
@@ -149,11 +163,11 @@ impl RawAntivirus {
         self.has_defender && self.status.is_none() && self.status_error.is_some()
     }
 
-    fn third_party_products(&self) -> usize {
+    /// Whether an antivirus other than Defender is on.
+    fn third_party_active(&self) -> bool {
         self.other
             .iter()
-            .filter(|p| !p.name.is_empty() && !is_defender_name(&p.name))
-            .count()
+            .any(|p| !p.name.is_empty() && !is_defender_name(&p.name) && decode_product_state(p.state).0)
     }
 }
 
@@ -533,28 +547,27 @@ fn is_defender_name(name: &str) -> bool {
     n.contains("windows defender") || n.contains("microsoft defender")
 }
 
-/// The `antivirus` inventory section.
-pub async fn collect_antivirus() -> Result<Value> {
+/// The `antivirus` inventory section, and whether it only says that Defender did not answer: the running agent does not
+/// send that at once (see [`silence`]).
+pub async fn ask_antivirus() -> Result<Answer> {
     const ATTEMPTS: u32 = 4;
     let mut attempt = 1;
     loop {
         let probes = [("KJ_AV_PROBES", enable::probes_env())];
         let raw: RawAntivirus = crate::ps::run_json(ANTIVIRUS_SCRIPT, &probes, Duration::from_secs(120)).await?;
         if !raw.defender_unresponsive() {
-            return Ok(antivirus_inventory(raw));
+            return Ok(Answer::Report(antivirus_inventory(raw)));
         }
         let reason = raw.status_error.clone().unwrap_or_default();
         if attempt >= ATTEMPTS {
-            if raw.third_party_products() > 0 {
-                // Another product is in charge; a silent Defender is expected.
-                return Ok(antivirus_inventory(raw));
+            // With another product in charge, a silent Defender is expected.
+            if raw.third_party_active() {
+                return Ok(Answer::Report(antivirus_inventory(raw)));
             }
-            // Sending "no status" now would replace good data on the server
-            // with nothing; the next inventory will report again.
-            bail!(
-                "Microsoft Defender did not answer ({}); the previous antivirus inventory is kept",
-                reason.trim()
-            );
+            return Ok(Answer::Silent {
+                reason: reason.trim().to_string(),
+                report: antivirus_inventory(raw),
+            });
         }
         log::debug!(target: "defender", "Defender did not answer (attempt {attempt}): {}", reason.trim());
         attempt += 1;
@@ -572,7 +585,8 @@ fn antivirus_inventory(raw: RawAntivirus) -> Value {
             json!({ "name": p.name, "enabled": enabled, "up_to_date": up_to_date })
         })
         .collect();
-    let product = if raw.status.is_some() {
+    let silent = raw.defender_unresponsive();
+    let product = if raw.status.is_some() || (silent && !raw.third_party_active()) {
         "Microsoft Defender".to_string()
     } else {
         other
@@ -581,7 +595,7 @@ fn antivirus_inventory(raw: RawAntivirus) -> Value {
             .unwrap_or("unknown")
             .to_string()
     };
-    json!({
+    let mut report = json!({
         "product": product,
         "status": raw.status,
         "preferences": raw.preferences.as_ref().map(preferences_to_policy_shape),
@@ -597,7 +611,13 @@ fn antivirus_inventory(raw: RawAntivirus) -> Value {
             .unwrap_or_default(),
         "other_products": other,
         "policy_locks": enable::locks_inventory(&raw.probes),
-    })
+    });
+    if silent {
+        // Tells "installed, but it does not answer" from "not installed".
+        let why = clean_text(raw.status_error.as_deref().unwrap_or_default().trim(), 300, false);
+        report["status_error"] = json!(why);
+    }
+    report
 }
 
 // ------------------------------------------------------------- detections
@@ -1808,7 +1828,110 @@ mod tests {
                 state: 0,
             },
         ];
-        assert_eq!(with_other.third_party_products(), 1);
+        assert!(with_other.third_party_active());
+        with_other.other[0].state = 393472;
+        assert!(!with_other.third_party_active(), "a product that is off protects nothing");
+    }
+
+    #[test]
+    fn a_silent_defender_is_reported_as_silent() {
+        let silent = |other: Vec<RawProduct>| {
+            antivirus_inventory(RawAntivirus {
+                has_defender: true,
+                status_error: Some("The service\r\ncannot be started 0x800106ba ".into()),
+                other,
+                ..Default::default()
+            })
+        };
+        let report = silent(vec![]);
+        assert_eq!(report["product"], "Microsoft Defender");
+        assert!(report["status"].is_null());
+        let why = report["status_error"].as_str().expect("why");
+        assert!(why.contains("0x800106ba") && !why.contains('\n'), "{why:?}");
+        let acme = || RawProduct {
+            name: "Acme AV".into(),
+            state: 397568,
+        };
+        assert_eq!(silent(vec![acme()])["product"], "Acme AV");
+        // Defender that answers, or is not installed, has no error to report.
+        for raw in [
+            RawAntivirus::default(),
+            RawAntivirus {
+                has_defender: true,
+                status: Some(json!({})),
+                ..Default::default()
+            },
+        ] {
+            assert!(antivirus_inventory(raw).get("status_error").is_none());
+        }
+    }
+
+    /// Runs the inventory script with stand-ins for the Defender cmdlets, so nothing is asked of this machine's Defender.
+    #[cfg(windows)]
+    async fn inventory_with(stand_ins: &str) -> RawAntivirus {
+        let script: &'static str = Box::leak(format!("{stand_ins}\n{ANTIVIRUS_SCRIPT}").into_boxed_str());
+        crate::ps::run_json(script, &[], Duration::from_secs(120))
+            .await
+            .expect("the script prints a report")
+    }
+
+    #[cfg(windows)]
+    const STATUS_STAND_IN: &str = r#"
+function Get-CimInstance { }
+function Get-MpPreference { [pscustomobject]@{ MAPSReporting = [byte]2; ScanAvgCPULoadFactor = [byte]50 } }
+function Get-MpComputerStatus {
+    [pscustomobject]@{
+        AMServiceEnabled = $on; AntivirusEnabled = $on; AntispywareEnabled = $on; RealTimeProtectionEnabled = $on
+        BehaviorMonitorEnabled = $on; IoavProtectionEnabled = $on; NISEnabled = $on; IsTamperProtected = $false
+        AMRunningMode = $mode; AMEngineVersion = '0.0.0.0'; AMProductVersion = '4.18.1.1'
+        AntivirusSignatureVersion = '0.0.0.0'; AntivirusSignatureLastUpdated = $null; AntivirusSignatureAge = $age
+        QuickScanEndTime = $null; FullScanEndTime = $null
+    }
+}
+"#;
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_defender_that_is_not_running_is_reported() {
+        for age in ["[uint32]4294967295", "[uint32]65535", "[uint16]65535", "$null"] {
+            let raw = inventory_with(&format!(
+                "$on = $false; $mode = 'Not running'; $age = {age}{STATUS_STAND_IN}"
+            ))
+            .await;
+            assert!(!raw.defender_unresponsive(), "{age}: {:?}", raw.status_error);
+            let report = antivirus_inventory(raw);
+            assert_eq!(report["product"], "Microsoft Defender");
+            assert_eq!(report["status"]["antivirus_enabled"], json!(false));
+            assert_eq!(report["status"]["running_mode"], "Not running");
+            assert!(report["status"]["signature_age_days"].is_null(), "{age}: {report}");
+        }
+        let raw = inventory_with(&format!(
+            "$on = $true; $mode = 'Normal'; $age = [uint32]3{STATUS_STAND_IN}"
+        ))
+        .await;
+        let report = antivirus_inventory(raw);
+        assert_eq!(report["status"]["signature_age_days"], json!(3));
+        assert_eq!(report["status"]["realtime_enabled"], json!(true));
+        assert_eq!(report["preferences"]["cloud_protection"], "advanced");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_defender_that_does_not_answer_is_told_from_one_that_does() {
+        for answer in ["throw 'Operation failed: 0x800106ba'", "return"] {
+            let raw = inventory_with(&format!(
+                "function Get-CimInstance {{ }}\nfunction Get-MpPreference {{ throw 'x' }}\nfunction Get-MpComputerStatus {{ {answer} }}"
+            ))
+            .await;
+            assert!(raw.defender_unresponsive(), "{answer}");
+        }
+        // A setting that cannot be read costs the settings, not the status.
+        let raw = inventory_with(&format!(
+            "$on = $true; $mode = 'Normal'; $age = [uint32]0{STATUS_STAND_IN}
+             function Get-MpPreference {{ [pscustomobject]@{{ ScanParameters = [uint32]4294967295 }} }}"
+        ))
+        .await;
+        assert!(raw.status.is_some() && raw.preferences.is_none());
     }
 
     #[test]

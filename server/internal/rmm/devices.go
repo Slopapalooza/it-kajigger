@@ -40,6 +40,15 @@ const deviceTypeSQL = `coalesce(d.type_override, ` + deviceDetectedTypeSQL + `)`
 // deviceTypes are the types a technician can choose for a device.
 var deviceTypes = map[string]bool{"laptop": true, "desktop": true, "server": true, "vm": true}
 
+// avRealtimeSQL is Defender's real-time protection as last reported; null when that is not known, also because the
+// antivirus report is overdue (av_report.go).
+const avRealtimeSQL = `(case when d.av_report_due_at < now() then null else (d.av -> 'status' ->> 'realtime_enabled')::boolean end)`
+
+// avReportCols are when a device last reported its antivirus, whether that report is too old to count, what that means
+// (setAvState completes it), and the other product known instead.
+const avReportCols = `d.av_reported_at, coalesce(d.av_report_due_at < now(), false) as av_report_overdue, ` + avStateSQL + ` as av_report_state,
+	` + avStandInSQL + ` as av_known_product, case when ` + avStandInSQL + ` is not null then ` + avOtherAtSQL + ` end as av_known_product_at`
+
 // Columns returned in device lists (the heavy inventory/av documents are left out).
 const deviceListCols = `d.id, d.client_id, d.hostname, d.display_name, d.description, d.role, d.os_family, d.os_name, d.os_version, d.os_build, d.arch,
 	d.type_override, ` + deviceTypeSQL + ` as device_type, ` + deviceDetectedTypeSQL + ` as device_type_detected,
@@ -52,7 +61,7 @@ const deviceListCols = `d.id, d.client_id, d.hostname, d.display_name, d.descrip
 	(select count(*) from alerts a where a.device_id = d.id and a.status <> 'resolved') as open_alerts,
 	(select count(*) from enrollment_claims e where e.device_id = d.id and e.state = 'waiting') as claims_waiting,
 	(select count(*) from device_threats t where t.device_id = d.id and t.status in ('active','failed')) as active_threats,
-	(d.av -> 'status' ->> 'realtime_enabled')::boolean as av_realtime,
+	` + avRealtimeSQL + ` as av_realtime,
 	d.av ->> 'product' as av_product,
 	(select array_agg(x.volume order by lower(x.volume)) from device_volume_exclusions x where x.device_id = d.id) as unmonitored_volumes, ` + remoteDeviceCols
 
@@ -220,7 +229,7 @@ func (m *module) getDevice(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	ctx := r.Context()
-	row, err := m.a.QueryMap(ctx, "select "+deviceListCols+`, d.machine_id, d.mac_addresses, d.timezone, d.last_inventory_at, d.notes, d.av, d.policy_overrides,
+	row, err := m.a.QueryMap(ctx, "select "+deviceListCols+`, d.machine_id, d.mac_addresses, d.timezone, d.last_inventory_at, d.notes, d.av, `+avReportCols+`, d.policy_overrides,
 		d.inventory, d.policy_version_applied, d.isolation_changed_at,
 		(select u.name from users u where u.id = d.isolation_changed_by) as isolation_changed_by_name,
 		(select count(*) from device_software s where s.device_id = d.id) as software_count,
@@ -236,6 +245,7 @@ func (m *module) getDevice(w http.ResponseWriter, r *http.Request) error {
 	}
 	crud.Scrub(row)
 	m.decorateRemote(ctx, row)
+	m.setAvState(row, id)
 	row["connected"] = m.hub.online(id)
 	if c := m.hub.get(id); c != nil {
 		row["safe_mode"] = c.safeMode
@@ -626,6 +636,9 @@ func (m *module) setIsolation(ctx context.Context, r *http.Request, id int64, is
 	m.a.LogActivity(ctx, app.Activity{DeviceID: id, UserID: u.ID, Kind: "lockdown.requested", Severity: "warning",
 		Message: fmt.Sprintf("%s by %s%s", verb, u.Name, map[bool]string{true: ": " + reason, false: ""}[reason != ""])})
 	m.hub.sendTo(id, map[string]any{"type": "state", "isolation_desired": isolate, "isolation_reason": reason})
+	if !isolate {
+		m.resolveAlert(ctx, id, lockdownLostKey, "The lockdown was released")
+	}
 	if isolate {
 		m.endGuestSessions(context.WithoutCancel(ctx), guestEndFilter{deviceID: id}, "The device was isolated, which ends guest sessions.")
 	}
@@ -1091,11 +1104,13 @@ func (m *module) listAntivirus(w http.ResponseWriter, r *http.Request) error {
 			d.isolation_actual, d.isolation_desired, d.av ->> 'product' as product, d.av -> 'status' as status, d.av -> 'other_products' as other_products,
 			jsonb_build_object('cloud_protection', d.av #> '{preferences,cloud_protection}', 'pua_protection', d.av #> '{preferences,pua_protection}',
 				'network_protection', d.av #> '{preferences,network_protection}') as preferences, d.av -> 'policy_locks' as policy_locks,
+			d.av ->> 'status_error' as status_error, `+avReportCols+`,
 			(select c.name from clients c where c.id = d.client_id) as client_name,
 			(select count(*) from device_threats t where t.device_id = d.id and t.status in ('active','failed')) as active_threats,
 			(select count(*) from device_threats t where t.device_id = d.id) as total_threats,
 			`+deviceFolderSQL+` as stack_folder_id, `+deviceClassSQL+` as stack_class, (d.policy_overrides #>> '{antivirus,manage}')::boolean as manage_override
-		from devices d where `+cond+` order by active_threats desc, (d.av -> 'status' ->> 'realtime_enabled')::boolean nulls first, 3
+		from devices d where `+cond+` order by active_threats desc, (`+avStateSQL+` = '`+avStateOverdue+`' and not d.online) or `+avStateSQL+` in ('`+avStateOther+`', '`+avStateOldAgent+`'),
+			`+avRealtimeSQL+` nulls first, 3
 		limit `+strconv.Itoa(httpx.QInt(r, "limit", 100, 1, 1000))+" offset "+strconv.Itoa(httpx.QInt(r, "offset", 0, 0, 1<<30)), args...)
 	if err != nil {
 		return err
@@ -1118,6 +1133,9 @@ func (m *module) listAntivirus(w http.ResponseWriter, r *http.Request) error {
 		}
 		it["defender_managed"] = on
 		delete(it, "manage_override")
+		if id, ok := it["id"].(int64); ok {
+			m.setAvState(it, id)
+		}
 	}
 	httpx.OK(w, httpx.List{Items: items, Total: total})
 	return nil

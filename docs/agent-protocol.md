@@ -125,7 +125,8 @@ connection or any other request with it `401` `unknown_device`, as for a key it 
 that is open with it. As `previous_key` or in `earlier_keys` the key still counts until 30 days after that call, by the
 server's clock. After that it proves nothing, whoever still has it. An agent that comes back with an ended key (the
 computer was restored to an earlier state) therefore enrolls again by itself within the 30 days, and waits for a
-technician later.
+technician later. A server restored to a backup from before the uninstall does not know of it: there the kept key is the
+device's again, and opens connections as well.
 
 **Without proof** the enrollment waits for a technician. The device is unchanged: its key stays valid, its agent stays
 connected, and its record, inventory, and approval are not touched, whatever the client's approval setting says. The
@@ -135,7 +136,7 @@ waiting computer's own. That key opens the WebSocket and nothing else: every oth
 `"claim": true`, and sends pings. The `deploy_id` in that `welcome` is the one of the client the computer enrolled for,
 also after a technician moved the device to another client. The server sends no policy, jobs, files, or remote control
 requests, no lockdown state (`isolation_desired` is left out, so a computer in lockdown stays in it), and ignores what
-the agent sends.
+the agent sends, except whether the computer is in lockdown (`isolation_actual` in `hello`).
 
 What the agent does: it runs as any agent that waits for approval (section 2.2), logs why, and `itkj-agent status` and
 the installer say that a technician has to accept the computer on the device's page. Agents before 0.1.44 ignore
@@ -144,11 +145,14 @@ the installer say that a technician has to accept the computer on the device's p
 **What technicians see.** The device's page lists each waiting computer: host name, serial number, model, Windows
 version, domain, and internet address beside the device's, which of them are the same, when it enrolled, whether it is
 connected, and until when the device had the key it offered, if it ever had it. The device gets one alert (kind
-`enroll_claim`): moderate, or major when the device's own agent is connected at the same time, since then there are two.
+`enroll_claim`): moderate, or major when the device's own agent is connected at the same time, since then there are two,
+or when the device is in lockdown and a computer that waits is not or is not connected ("Lockdown" below).
 A technician who may manage devices decides:
 
 - **Accept.** The waiting computer's key becomes the device's. The connection of the agent before it ends, with open
-  remote sessions and Ghost Shell workspaces. The device's approval stays as it is.
+  remote sessions and Ghost Shell workspaces. The device's approval stays as it is. The antivirus report of the agent
+  before it is dropped, because it says nothing about this computer: the device counts as not having reported until the
+  accepted agent sends its own, and the `av_health` alert follows when none came two hours after it connected.
 - **Reject.** The key is answered `403` with code `rejected` from then on. Installing the agent again makes a new
   request.
 - **Add as a separate device**, offered when the host names differ. The key is answered `unknown_device`, and the
@@ -157,6 +161,22 @@ A technician who may manage devices decides:
 The first decision counts. Someone who decides about the same computer at the same moment, or on a page that was not
 reloaded, gets `409` with who decided what. Removing the device drops its waiting computers too: they are refused
 (`device_removed`) until the agent is installed on them again.
+
+**Lockdown.** The order for a lockdown (section 4.1) belongs to the device's record; the firewall rules are on a computer.
+An installation can part the two, for example after a reset of Windows. No enrollment ends a lockdown:
+
+- A computer that proves to be the device or is accepted as it gets the device's lockdown with the next `welcome`
+  (`isolation_desired: true`). When the record orders none, a lockdown the computer still has ends there.
+- A computer that waits, was rejected, or became a separate device is not under the device's lockdown. The device's page,
+  the alert, and the record of the decision say so.
+- When an agent connects to a new record for the first time and says in `hello` that it is in lockdown, the server
+  takes that over as the record's order, also before the device is approved, instead of releasing it. The computer was
+  in lockdown as another device: it became a separate one, or its record was removed or lost in a restore. An
+  approved device gets the critical `lockdown` alert, and a technician releases it.
+- The critical alert `lockdown_lost` (kind `lockdown`) says that a device's lockdown may not hold any more: after
+  `POST /agent/v1/uninstalled`, since an uninstall releases the computer first, and when a computer got a record of its own
+  without a technician although it may be the device under another host name (the device is in lockdown and not
+  connected, and the serial numbers do not differ). It is resolved when the device is in lockdown again or released.
 
 **Limits.** At most 5 computers wait for one device, and at most 3 of them from one source address (for IPv6, one /64
 network). An address that has 3 replaces its own that has been silent longest, never one that is connected. When all 5
@@ -329,6 +349,9 @@ heartbeat to the next. The agent leaves out volumes Windows reports as removable
   policy_locks: [{feature, source: "group_policy"|"mdm", setting}] }`. `policy_locks` lists the machine policies that keep
   a protection from section 3.1 off (Group Policy, or Intune and other MDMs through the Policy CSP); `setting` is the
   registry value as `HKLM\...\Name = value`. Agents older than this field leave it out.
+  `status` is null when Defender is not installed, and when it does not answer; then `status_error` says why (at most
+  300 characters; agents up to 0.1.43 leave it out, see section 4.4). A Defender that is not running is reported with
+  the values Windows gives (`running_mode` "Not running") and without a `signature_age_days`.
 - `threats`: `{ items: [{threat_key, name, severity ("low"|"moderate"|"high"|"severe"|"unknown"), category,
   status ("active"|"quarantined"|"removed"|"allowed"|"failed"), resources[], process_name, user_name, action, detected_at}] }`.
   Detections from Defender's history of the last 30 days: active ones first, then the newest, at most 20 per threat
@@ -482,7 +505,7 @@ isolation the agent started itself that the server has not confirmed yet is rele
 with `isolation_desired: false` that arrives after the agent's next heartbeat on the same connection; a `welcome`
 never releases it. A server that repeats the release in answer to that heartbeat frees the device within about one
 heartbeat interval. Sending `isolation_desired: true` while the device is isolated confirms the isolation, and a later
-release then acts at once.
+release then acts at once. The first `welcome` for a new record never releases (section 1.1, "Lockdown").
 
 **`policy`** (sent after `welcome` when the agent's `policy_version` differs, and whenever the effective policy changes)
 
@@ -498,6 +521,9 @@ The agent persists the policy to disk, applies it, and reports the new version i
 ```json
 { "type": "state", "isolation_desired": true, "isolation_reason": "Threat detected: Trojan:Win32/..." }
 ```
+
+Every field is optional, and one that is absent changes nothing. `server_addresses` tells an isolated agent where the
+server is (section 4.1).
 
 **`job`**
 
@@ -1088,6 +1114,36 @@ at the next start (`isolation_changed`, severity `warning`, source `startup`, `i
 release of device isolation was finished at startup`); one cut off before that leaves the device isolated, and
 isolation is applied again.
 While isolated, the agent rebuilds the rules whenever the resolved address set changes (FQDN re-resolution, server address change).
+
+An isolated agent needs no DNS to come back. It connects to the server's allowed addresses directly, for the
+WebSocket as well as for uploads and downloads, and looks the server's name up only when a WebSocket connection fails
+at all of them. TLS still checks the certificate against the server's name.
+
+When the lockdown blocks DNS, the agent cannot see that the server's address changes. While an isolated agent is
+connected, the server therefore looks up its own name and sends the addresses in a `state` message
+(`{ "type": "state", "server_addresses": ["203.0.113.10"] }`): at a heartbeat, every 15 minutes, and only to an agent
+that uses that name. The agent keeps up to 8 of them (no loopback, link-local, or multicast address) and allows them
+next to those its own lookup found last, but only as long as a lookup of the name gives nothing. A new list replaces the
+one before.
+
+The address in use stays allowed, and is tried first, whatever a lookup or the server says: the end of the connection
+on which the server last welcomed the agent, over https with a certificate valid for its name. It closes once the server
+has welcomed the agent at another address, unless a lookup or the server still names it. When that other address is one
+from the message, the message's list also takes the place of what the last lookup found: the addresses from before the
+isolation close too, unless the server still names them. A lookup that works decides again.
+
+A private address (RFC 1918, 100.64.0.0/10, or fc00::/7) is another computer in every network but the server's. The agent
+takes one from the message only when its own lookup found it or it is the address in use. A device isolated in the
+server's own network therefore keeps working at the server's private address, also after a restart.
+
+Two changes of address leave an isolated device without a way to the server until it can look the name up: one while the
+device is not connected, and one to a new private address. The same happens to a laptop that was isolated in the office
+at the server's private address and has since reached the server from home at the public one: the private address is
+closed, because it may belong to another computer later, so back in the office the laptop connects only if the public
+address works from inside. With `allow_dns` off, put DNS servers the devices can use in each of these networks on the
+allow list, or release them before such a change. Agents up to 0.1.43 ignore the message, and they find the server
+only by name: they need those DNS servers, or an isolated agent does not come back after its connection ends.
+
 Lockdown state survives reboots: the agent re-applies it at startup before connecting, whatever the firewall shows,
 and reports `Device isolation re-applied at startup` (severity `warning`), followed by the ignored allow-list
 entries as in step 6.
@@ -1185,8 +1241,31 @@ The agent checks these once a minute and sends an `event` with `kind: "condition
 ### 4.4 Agent behaviors worth knowing
 
 - `threats` inventory is sent whenever the detection list or a threat's status changes, not only for new active threats.
-- `antivirus` inventory is retried and then withheld while Defender does not answer (during a platform update, for
-  example), so good data is not replaced by an empty status.
+- When Defender does not answer (during a platform update, for example), the agent tries four times and then holds the
+  `antivirus` section back, so a short outage does not replace good data. It asks for this section alone once more 20 to
+  25 minutes later, whatever `agent.inventory_minutes` is, and sends the answer as it is: with `status: null` and
+  `status_error` if Defender still does not answer. The question waits for a connection and survives a restart of the
+  agent. Time asleep does not count: after waking, the agent waits for what was left, and at least 5 minutes. After a
+  start of the computer the 20 minutes begin again, because Defender starts too, so a computer that is always shut down
+  sooner never sends this report; the server shows its last one as overdue. The section is sent at once when another
+  antivirus is on. Agents up to 0.1.43 hold it back for as long as Defender does not answer.
+- The server notes when a device last reported its `antivirus` section. The report counts for two inventory intervals
+  (`agent.inventory_minutes`) and two hours, four hours by default. After that the server shows the device's protection
+  as not known, and the `av_health` condition raises an alert once the device has been connected for two hours: enough
+  for a scan for updates and a first report that was held back. When the interval becomes shorter, the device has the new
+  limit from that moment, or what was left of the old one if that is less. A longer interval does not make an overdue
+  report current again; only the next report does.
+- Agents up to 0.1.43 send no `antivirus` section while Defender is off, which is how Windows leaves it beside another
+  antivirus product. An overdue report of such an agent raises an alert only when Defender was the active antivirus in
+  the last report, no other product is known, and that report arrived after the server began to note the time of reports
+  (migration 0325). Otherwise the server shows the other product, or that the agent must be updated to see the state. So a
+  Defender that was already off before that server update is shown as not known, without an alert, until the agent is
+  updated. An agent from 0.1.44 is alerted about in any case.
+- Another product is known from the last report (`other_products`, when on) or from the `software` section, for eight days
+  after it was last seen there. A program in the software list counts as an antivirus when Windows Security Center lists
+  it by that name (version, architecture, and a closing "Antivirus" aside) on an approved device of the same client, and
+  the device itself did not report it as off. Windows Server has no Security Center, so `other_products` is empty there;
+  with any agent, the software list stands in while Defender is off, passive, or does not answer.
 - When the online Windows Update scan fails (an isolated or offline device), `patches` inventory reports Windows
   Update's local results instead of an empty list, with `scans.os.state` `incomplete` (agent 0.1.44 and later). When the
   local search fails too, no `patches` inventory is sent.

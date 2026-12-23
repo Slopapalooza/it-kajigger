@@ -1,9 +1,11 @@
 //! The WebSocket session (protocol section 2): enroll when needed, connect,
 //! exchange frames, and reconnect with backoff.
 
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::stream::FuturesUnordered;
 use futures_util::{SinkExt, StreamExt};
 use kajigger_common::protocol::{
     AgentMessage, Approval, ErrorBody, Hello, JobUpdate, Section, ServerMessage, CAPABILITIES, CAPABILITY_JIT,
@@ -11,7 +13,7 @@ use kajigger_common::protocol::{
 };
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::http::{HeaderValue, Request};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
@@ -25,6 +27,10 @@ use crate::platform;
 type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// How much of it goes to the server's known addresses while the device is isolated, and to one of them once it has
+/// accepted the connection. The rest is left for looking the server's name up.
+const KNOWN_ADDRESSES_TIMEOUT: Duration = Duration::from_secs(20);
+const KNOWN_ADDRESS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const WELCOME_TIMEOUT: Duration = Duration::from_secs(30);
 /// How often an agent without key and token checks whether that changed.
 const IDLE_RECHECK: Duration = Duration::from_secs(60);
@@ -67,6 +73,54 @@ fn classify_handshake_failure(status: u16, body: Option<&[u8]>) -> ConnectError 
     }
 }
 
+/// Connects to the server at one of `addresses`, without looking its name up. `request` and the TLS connection carry
+/// the server's name as always, so another machine at one of the addresses cannot pass for the server; the next
+/// address is tried then. `None` when nothing that could be the server answered.
+async fn connect_known(
+    request: &Request<()>,
+    port: u16,
+    addresses: &[IpAddr],
+    ws_config: WebSocketConfig,
+    connector: &Connector,
+) -> Option<Result<Socket, ConnectError>> {
+    let deadline = Instant::now() + KNOWN_ADDRESSES_TIMEOUT;
+    let mut dials: FuturesUnordered<_> = addresses
+        .iter()
+        .map(|ip| SocketAddr::new(*ip, port))
+        .map(|to| async move { (to, tokio::net::TcpStream::connect(to).await) })
+        .collect();
+    let mut refused = None;
+    while let Ok(Some((to, dialed))) = tokio::time::timeout_at(deadline, dials.next()).await {
+        let stream = match dialed {
+            Ok(stream) => stream,
+            Err(e) => {
+                log::debug!(target: "session", "no connection to the server at {to}: {e}");
+                continue;
+            }
+        };
+        let _ = stream.set_nodelay(true);
+        let handshake = tokio_tungstenite::client_async_tls_with_config(
+            request.clone(),
+            stream,
+            Some(ws_config),
+            Some(connector.clone()),
+        );
+        let limit = deadline.min(Instant::now() + KNOWN_ADDRESS_HANDSHAKE_TIMEOUT);
+        match tokio::time::timeout_at(limit, handshake).await {
+            Ok(Ok((socket, _response))) => return Some(Ok(socket)),
+            Ok(Err(WsError::Http(response))) => {
+                match classify_handshake_failure(response.status().as_u16(), response.body().as_deref()) {
+                    ConnectError::UnknownDevice => return Some(Err(ConnectError::UnknownDevice)),
+                    other => refused = Some(Err(other)),
+                }
+            }
+            Ok(Err(e)) => log::debug!(target: "session", "{to} did not answer as the server: {e}"),
+            Err(_) => log::debug!(target: "session", "{to} accepted the connection but did not answer"),
+        }
+    }
+    refused
+}
+
 async fn connect(core: &Core, key: &Secret) -> Result<Socket, ConnectError> {
     let config = core.config();
     let url = config.server.websocket();
@@ -92,8 +146,21 @@ async fn connect(core: &Core, key: &Secret) -> Result<Socket, ConnectError> {
     } else {
         Connector::Plain
     };
+    let deadline = Instant::now() + CONNECT_TIMEOUT;
+    // An isolated device may have no DNS, but the lockdown knows (and allows) the server's addresses.
+    let known = core.lockdown.server_addresses();
+    if !known.is_empty() {
+        let port = config.server.port();
+        if let Some(result) = connect_known(&request, port, &known, ws_config, &connector).await {
+            return result;
+        }
+        log::info!(target: "session", "the server did not answer at its known addresses; looking its name up");
+    }
+    if crate::net::never_resolves(config.server.host()) {
+        return Err(other(format!("{} is not the name of a computer", config.server.host())));
+    }
     let attempt = tokio_tungstenite::connect_async_tls_with_config(request, Some(ws_config), true, Some(connector));
-    match tokio::time::timeout(CONNECT_TIMEOUT, attempt).await {
+    match tokio::time::timeout_at(deadline, attempt).await {
         Err(_) => Err(other("connecting timed out".to_string())),
         Ok(Ok((socket, _response))) => Ok(socket),
         Ok(Err(WsError::Http(response))) => Err(classify_handshake_failure(
@@ -303,6 +370,7 @@ pub async fn run(core: Arc<Core>) {
                 core.set_connected(true);
                 let end = connection(&core, socket).await;
                 core.set_connected(false);
+                core.lockdown.server_gone();
                 // A reconnect the relay asked for on this connection is done by this end, whatever ended it.
                 core.jit.relay.connection_ended();
                 // A session that failed right after a move may send the agent back to its previous address.
@@ -465,6 +533,16 @@ async fn send_outbox(core: &Core, socket: &mut Socket) -> Result<(), String> {
     }
 }
 
+/// The address of the machine at the other end.
+fn peer_address(socket: &Socket) -> Option<IpAddr> {
+    let stream = match socket.get_ref() {
+        MaybeTlsStream::Plain(stream) => stream,
+        MaybeTlsStream::Rustls(tls) => tls.get_ref().0,
+        _ => return None,
+    };
+    stream.peer_addr().ok().map(|a| a.ip())
+}
+
 async fn connection(core: &Arc<Core>, mut socket: Socket) -> SessionEnd {
     let mut welcomed = false;
     let mut welcomed_at: Option<Instant> = None;
@@ -577,6 +655,9 @@ async fn connection(core: &Arc<Core>, mut socket: Socket) -> SessionEnd {
                         if first {
                             // A move to this address is complete.
                             crate::relocate::session_welcomed(core, &connected_to);
+                            if let Some(address) = peer_address(&socket) {
+                                core.on_server_answered(address);
+                            }
                             // Releases held back and heartbeats sent on an earlier connection say nothing here.
                             core.release_gate().reset();
                             spawn_heartbeat(core);
@@ -611,9 +692,15 @@ async fn connection(core: &Arc<Core>, mut socket: Socket) -> SessionEnd {
                     ServerMessage::State(s) => {
                         if !core.is_approved() {
                             log::warn!(target: "session", "ignoring a state message while approval is pending");
-                        } else if let Some(desired) = s.isolation_desired {
-                            let c = core.clone();
-                            tokio::spawn(async move { c.on_server_isolation(desired, s.isolation_reason, false).await });
+                        } else {
+                            if let Some(desired) = s.isolation_desired {
+                                let c = core.clone();
+                                tokio::spawn(async move { c.on_server_isolation(desired, s.isolation_reason, false).await });
+                            }
+                            if let Some(told) = s.server_addresses {
+                                let c = core.clone();
+                                tokio::spawn(async move { c.on_server_addresses(&told).await });
+                            }
                         }
                     }
                     ServerMessage::Job(job) => {
@@ -894,6 +981,104 @@ INJECTED","x":1}"#;
             }
             other => panic!("unexpected {other:?}"),
         }
+        testing::cleanup(&core);
+    }
+
+    /// A core enrolled at `https://` or `http://rmm.invalid:port`, a name no lookup answers for.
+    fn enrolled_at_a_name(scheme: &str, port: u16) -> Arc<Core> {
+        let core = testing::core(false);
+        core.update_config(|c| {
+            c.server = crate::config::ServerUrl::parse(&format!("{scheme}://rmm.invalid:{port}")).expect("url");
+        });
+        core
+    }
+
+    /// An isolated device reaches the server without DNS: at the addresses its lockdown allows, one of which may no
+    /// longer be the server's. The request still names the server.
+    #[allow(clippy::result_large_err)]
+    #[tokio::test]
+    async fn an_isolated_device_connects_without_looking_the_server_up() {
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let mut host = String::new();
+            let ws = tokio_tungstenite::accept_hdr_async(stream, |request: &Request, response: Response| {
+                host = request.headers()["host"].to_str().unwrap_or_default().to_string();
+                Ok(response)
+            })
+            .await
+            .expect("handshake");
+            (host, ws)
+        });
+        let core = enrolled_at_a_name("http", port);
+        let key = Secret::new(format!("kjd_42_{}", "k".repeat(43)));
+        assert!(connect(&core, &key).await.is_err(), "the name must not resolve in this test");
+
+        core.lockdown.pretend_isolated_with(&["127.0.0.2", "127.0.0.1"]);
+        let socket = connect(&core, &key).await.expect("connected at a known address");
+        let (host, ws) = server.await.expect("server");
+        assert_eq!(host, format!("rmm.invalid:{port}"));
+        drop((socket, ws));
+        testing::cleanup(&core);
+    }
+
+    /// At a known address the TLS connection still asks for the server by its name, and a machine there that cannot
+    /// prove to be the server gets no request.
+    #[tokio::test]
+    async fn a_known_address_must_still_prove_to_be_the_server() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut hello = vec![0u8; 4096];
+            let n = stream.read(&mut hello).await.expect("client hello");
+            hello.truncate(n);
+            let _ = stream.write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n").await;
+            let mut more = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut more)).await;
+            hello.extend(more);
+            hello
+        });
+        let core = enrolled_at_a_name("https", port);
+        core.lockdown.pretend_isolated_with(&["127.0.0.1"]);
+        let key = Secret::new(format!("kjd_42_{}", "k".repeat(43)));
+        assert!(connect(&core, &key).await.is_err());
+        let seen = tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("the known address was tried")
+            .expect("server");
+        let has = |text: &[u8]| seen.windows(text.len()).any(|w| w == text);
+        assert_eq!(seen.first(), Some(&22), "a TLS handshake record");
+        assert!(has(b"rmm.invalid"), "the server name is asked for");
+        assert!(!has(b"kjd_42_"), "the device key was sent before the server proved itself");
+        testing::cleanup(&core);
+    }
+
+    /// Uploads and downloads of an isolated device go to the same addresses; other hosts are looked up as always.
+    #[tokio::test]
+    async fn an_isolated_device_uploads_and_downloads_without_dns() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = vec![0u8; 4096];
+                let _ = stream.read(&mut request).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+                    .await;
+            }
+        });
+        let core = enrolled_at_a_name("http", port);
+        let get = |host: &str| core.http.get(format!("http://{host}:{port}/file")).send();
+        assert!(get("rmm.invalid").await.is_err(), "the name must not resolve in this test");
+        core.lockdown.pretend_isolated_with(&["127.0.0.1"]);
+        let answer = get("rmm.invalid").await.expect("answer");
+        assert_eq!(answer.text().await.expect("body"), "ok");
+        assert!(get("other.invalid").await.is_err(), "only the server's addresses are known");
         testing::cleanup(&core);
     }
 
@@ -1236,6 +1421,37 @@ INJECTED","x":1}"#;
         assert_eq!(enrolled["reenroll"], true);
         assert_eq!(enrolled["previous_key"], known.as_str());
         assert_eq!(enrolled["earlier_keys"], json!(["kjd_42_before"]));
+        testing::cleanup(&core);
+    }
+
+    /// The lockdown knows where the server is from its welcome to the end of the session.
+    #[tokio::test]
+    async fn a_session_notes_where_the_server_answered() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let core = testing::core(true);
+        core.update_config(|c| {
+            c.server = crate::config::ServerUrl::parse(&format!("http://127.0.0.1:{port}")).expect("url");
+            c.device_id = Some(42);
+            c.device_key = Some(Secret::new(format!("kjd_42_{}", "k".repeat(43))));
+        });
+        let server = tokio::spawn(welcome_one(listener));
+        let session = tokio::spawn(run(core.clone()));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while core.lockdown.server_at().is_none() {
+            assert!(Instant::now() < deadline, "the address was not noted");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(core.lockdown.server_at(), Some(IpAddr::from([127, 0, 0, 1])));
+        assert!(core.is_approved(), "noted before the welcome");
+        core.stop.cancel();
+        for task in [server, tokio::spawn(async move { session.await.map(|()| Value::Null).expect("join") })] {
+            tokio::time::timeout(Duration::from_secs(30), task)
+                .await
+                .expect("the session ends")
+                .expect("join");
+        }
+        assert_eq!(core.lockdown.server_at(), None);
         testing::cleanup(&core);
     }
 

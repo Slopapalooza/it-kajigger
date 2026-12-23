@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -116,6 +117,9 @@ func (m *module) onHeartbeat(ctx context.Context, c *agentConn, raw []byte) erro
 	m.recomputeHealth(ctx, c.deviceID)
 	m.considerUpdateSoon(ctx, c)
 	m.offerAddressSoon(c)
+	if hb.IsolationActual != nil && *hb.IsolationActual {
+		m.tellAddressesSoon(c)
+	}
 	return nil
 }
 
@@ -140,7 +144,7 @@ func (m *module) onInventory(ctx context.Context, c *agentConn, raw []byte) erro
 	case "patches":
 		err = m.ingestPatches(ctx, c.deviceID, inv.Data)
 	case "antivirus":
-		_, err = m.a.DB.Exec(ctx, `update devices set av = $2::text::jsonb where id = $1`, c.deviceID, string(inv.Data))
+		err = m.ingestAntivirus(ctx, c.deviceID, inv.Data)
 		if err == nil {
 			m.evalConditions(ctx, c.deviceID, nil)
 		}
@@ -163,6 +167,17 @@ func (m *module) onInventory(ctx context.Context, c *agentConn, raw []byte) erro
 	_, _ = m.a.DB.Exec(ctx, `update devices set last_inventory_at = now() where id = $1`, c.deviceID)
 	m.recomputeHealth(ctx, c.deviceID)
 	return nil
+}
+
+// ingestAntivirus stores the antivirus report, when it arrived, and by when the next one is due (av_report.go).
+func (m *module) ingestAntivirus(ctx context.Context, deviceID int64, data json.RawMessage) error {
+	ep, err := m.cachedPolicy(ctx, deviceID)
+	if err != nil {
+		ep = nil // the default interval
+	}
+	_, err = m.a.DB.Exec(ctx, `update devices set av = $2::text::jsonb, av_reported_at = now(), av_report_due_at = now() + make_interval(secs => $3)
+		where id = $1`, deviceID, string(data), avReportLimit(ep).Seconds())
+	return err
 }
 
 func (m *module) ingestSystem(ctx context.Context, deviceID int64, data json.RawMessage) error {
@@ -311,6 +326,9 @@ func (m *module) ingestSoftware(ctx context.Context, deviceID int64, data json.R
 	if err != nil {
 		return nil, err
 	}
+	if err := m.noteInstalledAntivirus(ctx, deviceID, names); err != nil {
+		slog.Warn("look for an antivirus in the software list", "device", deviceID, "err", err)
+	}
 	m.enforceSoftware(ctx, deviceID)
 	return hashes, nil
 }
@@ -437,6 +455,7 @@ func (m *module) onEvent(ctx context.Context, c *agentConn, raw []byte) error {
 		}
 		m.a.LogActivity(ctx, app.Activity{DeviceID: c.deviceID, Kind: kind, Severity: ev.Severity, Message: nonEmpty(ev.Message, "Network isolation changed"), Data: boundEventData(ev.Data)})
 		if isolated {
+			m.resolveAlert(ctx, c.deviceID, lockdownLostKey, "The device is in lockdown")
 			m.raiseAlert(ctx, alertInput{DeviceID: c.deviceID, Key: "lockdown", Kind: "lockdown", Severity: "critical",
 				Title: "Device is in lockdown", Message: nonEmpty(reason, ev.Message), Notify: true})
 		} else {
@@ -483,9 +502,9 @@ func nonEmpty(a, b string) string {
 	return b
 }
 
-// recomputeHealth derives the device health badge from its current state. Real-time protection being off counts
-// only while Windows reports no other active antivirus and the policy has Defender alerts on, as for the av_health
-// condition.
+// recomputeHealth derives the device health badge from its current state. Real-time protection being off, or Microsoft
+// Defender not answering, counts only while no other antivirus is known to be active; that and an overdue antivirus
+// report (av_report.go) count only while the policy has Defender alerts on, as for the av_health condition.
 func (m *module) recomputeHealth(ctx context.Context, deviceID int64) {
 	defenderAlerts := true
 	if ep, err := m.cachedPolicy(ctx, deviceID); err == nil {
@@ -501,11 +520,13 @@ func (m *module) recomputeHealth(ctx context.Context, deviceID int64) {
 			when exists (select 1 from alerts a where a.device_id = d.id and a.status <> 'resolved' and a.severity in ('minor','moderate')) then 'attention'
 			when d.reboot_pending then 'attention'
 			when exists (select 1 from device_patches p where p.device_id = d.id and p.status = 'failed') then 'attention'
-			when $2 and coalesce((d.av -> 'status' ->> 'realtime_enabled')::boolean, true) = false
+			when $2 and $3 and d.os_family = 'windows' and `+avStateSQL+` = '`+avStateOverdue+`' then 'attention'
+			when $2 and `+avStandInSQL+` is null and (coalesce((d.av -> 'status' ->> 'realtime_enabled')::boolean, true) = false
+					or (d.av ->> 'status' is null and (coalesce(d.av ->> 'status_error', '') <> '' or d.av -> 'other_products' -> 0 is not null)))
 				and not exists (select 1 from jsonb_array_elements(case when jsonb_typeof(d.av -> 'other_products') = 'array'
 					then d.av -> 'other_products' else '[]'::jsonb end) o where coalesce((o ->> 'enabled')::boolean, true)) then 'attention'
 			else 'healthy' end
-		where d.id = $1`, deviceID, defenderAlerts)
+		where d.id = $1`, deviceID, defenderAlerts, m.avReportExpected(deviceID, time.Now()))
 }
 
 // deviceLocation returns the device's time zone for schedule evaluation (UTC when unknown or not IANA).

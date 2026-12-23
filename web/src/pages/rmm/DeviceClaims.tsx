@@ -1,11 +1,11 @@
 // Computers whose agent enrolled as this device without proving that it holds the device's key: what each says about
 // itself beside what the server knows, and the decision.
-import { MonitorCheck, MonitorX, SplitSquareHorizontal } from "lucide-react";
+import { Lock, MonitorCheck, MonitorX, SplitSquareHorizontal } from "lucide-react";
 import { useState } from "react";
 import { Badge, Button, Card, cx, useFeedback } from "@/components/ui";
 import { api, errorMessage } from "@/lib/api";
 import { fmtDateTime } from "@/lib/format";
-import { CLAIM_FIELD_LABEL, CLAIM_MATCH_LABEL, claimReason, claimRows } from "./claimFacts";
+import { CLAIM_FIELD_LABEL, CLAIM_MATCH_LABEL, claimLockdown, claimLockdownEffect, claimReason, claimRows } from "./claimFacts";
 import { Ago } from "./parts";
 import { deviceName, type ClaimFact, type DeviceClaim, type DeviceDetail } from "./types";
 
@@ -35,20 +35,22 @@ function Claim({ device, claim: c, canManage, onDone }: { device: DeviceDetail; 
   const { toast, confirm } = useFeedback();
   const [busy, setBusy] = useState<Decision | null>(null);
   const name = deviceName(device);
+  const lockdown = claimLockdown(device, c);
+  const locked = claimLockdownEffect({ isolation_desired: device.isolation_desired, name }, c);
   const ask = {
     accept: {
       title: `Accept this computer as ${name}?`, confirmLabel: "Accept", danger: device.connected,
       message: `From now on this computer is ${name}: it gets the device's policy, jobs, and remote control${device.approval === "approved" ? "" : " once the device is approved"}. ${device.connected
         ? "The agent that is connected now is disconnected, open remote sessions end, and it can only return if you accept it again."
-        : "The agent this device had before can no longer connect."}`,
+        : "The agent this device had before can no longer connect."}${locked.accept}`,
     },
     reject: {
       title: `Reject ${c.hostname}?`, confirmLabel: "Reject", danger: true,
-      message: `${name} stays as it is. The rejected agent is turned away; to try again, someone has to run the install command on that computer.`,
+      message: `${name} stays as it is. The rejected agent is turned away; to try again, someone has to run the install command on that computer.${locked.reject}`,
     },
     separate: {
       title: `Add ${c.hostname} as a separate device?`, confirmLabel: "Add as a separate device", danger: false,
-      message: `${name} stays as it is, and ${c.hostname} gets a device record of its own within a few minutes. Choose this for computers made from the same disk image or virtual machine.`,
+      message: `${name} stays as it is, and ${c.hostname} gets a device record of its own within a few minutes. Choose this for computers made from the same disk image or virtual machine.${locked.separate}`,
     },
   };
   const done = { accept: `Computer accepted as ${name}`, reject: `${c.hostname} rejected`, separate: `${c.hostname} becomes a separate device within a few minutes` };
@@ -88,6 +90,7 @@ function Claim({ device, claim: c, canManage, onDone }: { device: DeviceDetail; 
           </div>
         )}
       </div>
+      {lockdown && <p className="mt-1.5 flex items-start gap-1.5 text-[13px] font-medium text-ink-900"><Lock size={14} className="mt-0.5 shrink-0 text-red-600" aria-hidden />{lockdown}</p>}
       <div className="mt-2 overflow-x-auto">
         <table className="w-full min-w-[34rem] text-left text-[13px]">
           <thead className="text-[12px] text-ink-500">

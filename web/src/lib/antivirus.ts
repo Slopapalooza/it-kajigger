@@ -1,5 +1,7 @@
 // Microsoft Defender protections that can be found off, and the vocabulary of the av_enable job that turns them back
 // on (docs/agent-protocol.md section 3). Shared by the antivirus pages and the job drawer.
+import { overdueText, type ReportState } from "./antivirusFacts";
+import { fmtDateTime } from "./format";
 
 /** Protections the agent can turn on, in the agent's order. */
 export const AV_FEATURES = [
@@ -107,6 +109,32 @@ export function showDefender(status: AvStatusLike | null | undefined, managedByP
 export function defenderCanTurnOn(status: AvStatusLike | null | undefined): boolean {
   return !!status && !passive(status) && status.antivirus_enabled !== false;
 }
+
+/** Shown when the agent reports that Microsoft Defender is installed but gives no answer, and nothing else is active. */
+export const DEFENDER_SILENT = "Microsoft Defender does not answer";
+
+/** What the server says about the age of a device's antivirus report (AvRow and DeviceDetail). */
+export type AvReportAge = {
+  av_reported_at?: string | null; av_report_overdue?: boolean; av_report_state?: ReportState;
+  av_known_product?: string | null; av_known_product_at?: string | null;
+};
+
+/**
+ * Why the stored antivirus state no longer counts, or null when it does or another product is known. The server marks a
+ * report overdue when the next one should have arrived long ago; what the device reported then may no longer be so.
+ */
+export function overdueReport(r: AvReportAge): string | null {
+  if (!r.av_report_overdue || r.av_known_product) return null;
+  return overdueText(r.av_report_state, r.av_reported_at ? fmtDateTime(r.av_reported_at) : "");
+}
+
+/** When a known product was last seen, to follow its name. */
+export const knownProductSeen = (r: AvReportAge): string => r.av_known_product_at ? `last seen ${fmtDateTime(r.av_known_product_at)}` : "from an earlier report";
+
+/** Why the server knows a product but not whether it is on. */
+export const knownProductNote = (r: AvReportAge): string => r.av_report_overdue
+  ? "This version of the agent does not report while another product keeps Microsoft Defender off. Update the agent to see the product's state."
+  : "Windows Server does not list antivirus products. This one is in the installed software; whether it is on is not known.";
 
 /** Problems with the antivirus products other than Defender, for devices that do not use Defender. */
 export function otherProductProblems(others: { name: string; enabled?: boolean; up_to_date?: boolean }[] | null | undefined): string[] {

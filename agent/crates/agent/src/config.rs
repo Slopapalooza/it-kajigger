@@ -411,6 +411,9 @@ pub struct AgentState {
     pub av_applied_at: Option<String>,
     /// Policy version the Defender preferences were last applied for.
     pub av_applied_version: Option<u64>,
+    /// When to ask for the antivirus again, after a report that was held back because Defender did not answer (Unix
+    /// seconds; see defender/silence.rs).
+    pub av_ask_again_at: Option<i64>,
     /// When the server first refused this device's own re-enrollment with an unknown deployment ID (Unix
     /// seconds): it keeps trying for 30 days from then (session.rs, `REENROLL_RETRY`).
     pub reenroll_refused_since: Option<u64>,

@@ -251,7 +251,7 @@ export default function AntivirusSection() {
           path="defender_alerts"
           fallback={true}
           label="Alert when Defender is off"
-          help="The Antivirus health condition raises an alert when Defender is disabled, real-time protection is off, or its definitions are old. Devices where Windows reports another active antivirus never get these alerts. Turn this off for devices protected by a product Windows does not report."
+          help="The Antivirus health condition raises an alert when Defender is disabled or does not answer, real-time protection is off, its definitions are old, or a device that is online no longer reports its antivirus. Devices where Windows reports another active antivirus get none of these alerts while they report. Turn this off for devices protected by a product Windows does not report."
         />
         <ChoiceSetting
           path="on_threat.lockdown"

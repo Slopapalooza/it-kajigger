@@ -180,8 +180,10 @@ func (m *module) agentUninstalled(w http.ResponseWriter, r *http.Request) error 
 	}
 	ctx := r.Context()
 	var at time.Time
-	// The key counts as used: the one before it proves nothing any more.
-	err = m.a.DB.QueryRow(ctx, `update devices set ended_key_hash = agent_key_hash, key_ended_at = now(), key_used_at = coalesce(key_used_at, now())
+	// The key counts as used: the one before it proves nothing any more. An uninstall releases the computer from a
+	// lockdown before it calls; the order for one stays with the device.
+	err = m.a.DB.QueryRow(ctx, `update devices set ended_key_hash = agent_key_hash, key_ended_at = now(), key_used_at = coalesce(key_used_at, now()),
+			isolation_actual = false
 		where id = $1 and agent_key_hash = $2 returning key_ended_at`, dev.ID, dev.keyHash).Scan(&at)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return agentErr(http.StatusUnauthorized, "unknown_device", "this device is not enrolled")
@@ -194,6 +196,12 @@ func (m *module) agentUninstalled(w http.ResponseWriter, r *http.Request) error 
 	m.a.LogActivity(ctx, app.Activity{ClientID: dev.ClientID, DeviceID: dev.ID, Kind: "device.uninstalled", Severity: "info",
 		Message: "The agent on " + dev.Hostname + " was uninstalled. Installed again on the same computer by " + until.Format("2006-01-02 15:04 UTC") +
 			", it is recognized as this device; after that a technician has to accept it."})
+	m.resolveAlert(ctx, dev.ID, "lockdown", "The agent was uninstalled, which ends a lockdown on the computer")
+	if dev.Isolation {
+		m.lockdownLost(ctx, dev.ID, "The agent on "+dev.Hostname+" was uninstalled, which ended the lockdown on the computer. "+
+			"The device is locked down again when the agent is installed again and recognized or accepted as this device.")
+	}
+	m.recomputeHealth(ctx, dev.ID)
 	httpx.OK(w, map[string]any{"proves_until": until})
 	return nil
 }

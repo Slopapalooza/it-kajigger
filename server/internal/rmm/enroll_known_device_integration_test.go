@@ -35,6 +35,7 @@ type enrollFixture struct {
 	userID   int64
 	deploy   string
 	from     string // the source address of enrollments, if not this computer's
+	isolated bool   // the agents that connect say that they are in lockdown
 }
 
 func newEnrollFixture(t *testing.T) *enrollFixture {
@@ -149,8 +150,8 @@ func (f *enrollFixture) dial(key string) (*websocket.Conn, int) {
 
 func (f *enrollFixture) hello(ws *websocket.Conn) *fakeAgent {
 	f.t.Helper()
-	mustDo(f.t, ws.Write(f.ctx, websocket.MessageText, []byte(`{"type":"hello","agent_version":"0.1.43","hostname":"X","policy_version":0,
-		"isolation_actual":false,"capabilities":["script","remote","ghost_shell"]}`)))
+	mustDo(f.t, ws.Write(f.ctx, websocket.MessageText, []byte(fmt.Sprintf(`{"type":"hello","agent_version":"0.1.43","hostname":"X","policy_version":0,
+		"isolation_actual":%t,"capabilities":["script","remote","ghost_shell"]}`, f.isolated))))
 	a := &fakeAgent{ws: ws, frames: make(chan map[string]any, 256)}
 	go func() {
 		defer close(a.frames)

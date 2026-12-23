@@ -116,6 +116,7 @@ func makeRoom(waiting []waitingClaim, source string, now time.Time) (drop int64,
 // claimConn is the connection of an agent that waits.
 type claimConn struct {
 	id, deviceID int64
+	isolated     bool // it says that it is in lockdown
 	done         chan struct{}
 	once         sync.Once
 }
@@ -155,6 +156,17 @@ func (h *claimConns) ids() []int64 {
 	out := make([]int64, 0, len(h.conns))
 	for id := range h.conns {
 		out = append(out, id)
+	}
+	return out
+}
+
+// isolated tells for each claim whose agent is connected whether its computer is in lockdown.
+func (h *claimConns) isolated() map[int64]bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := make(map[int64]bool, len(h.conns))
+	for id, c := range h.conns {
+		out[id] = c.isolated
 	}
 	return out
 }
@@ -304,22 +316,27 @@ func (m *module) claimSocket(w http.ResponseWriter, r *http.Request, dev *agentD
 		return
 	}
 	var hello struct {
-		Type          string `json:"type"`
-		AgentVersion  string `json:"agent_version"`
-		PolicyVersion int    `json:"policy_version"`
+		Type            string `json:"type"`
+		AgentVersion    string `json:"agent_version"`
+		PolicyVersion   int    `json:"policy_version"`
+		IsolationActual bool   `json:"isolation_actual"`
 	}
 	if json.Unmarshal(raw, &hello) != nil || hello.Type != "hello" {
 		ws.Close(websocket.StatusPolicyViolation, "expected hello")
 		return
 	}
-	c := &claimConn{id: dev.ClaimID, deviceID: dev.ID, done: make(chan struct{})}
+	c := &claimConn{id: dev.ClaimID, deviceID: dev.ID, isolated: hello.IsolationActual, done: make(chan struct{})}
 	m.claims.add(c)
 	defer m.claims.remove(c)
 	// Decided while the hello was on its way: that closed the connections it found, and this one came after.
-	tag, err := m.a.DB.Exec(ctx, `update enrollment_claims set last_seen_at = now(), agent_version = coalesce($3, agent_version)
-		where id = $1 and key_hash = $2 and state = 'waiting'`, dev.ClaimID, dev.keyHash, nz(truncate(hello.AgentVersion, 64)))
-	if err != nil || tag.RowsAffected() == 0 {
+	var locked bool
+	if m.a.DB.QueryRow(ctx, `update enrollment_claims c set last_seen_at = now(), agent_version = coalesce($3, c.agent_version)
+		from devices d where c.id = $1 and c.key_hash = $2 and c.state = 'waiting' and d.id = c.device_id returning d.isolation_desired`,
+		dev.ClaimID, dev.keyHash, nz(truncate(hello.AgentVersion, 64))).Scan(&locked) != nil {
 		return
+	}
+	if locked {
+		m.noteClaims(ctx, dev.ID) // now it is known whether the computer is in lockdown like the device
 	}
 	slog.Info("agent waits for a technician", "device", dev.ID, "claim", dev.ClaimID, "host", dev.Hostname)
 	// No lockdown fields: the state the computer is in stays.
@@ -414,6 +431,7 @@ type deviceClaim struct {
 	Connected    bool        `json:"connected"`
 	HeldKeyUntil *time.Time  `json:"held_key_until"`
 	CanSeparate  bool        `json:"can_separate"` // another host name than the device: it can become a device of its own
+	Isolated     *bool       `json:"isolated"`     // it says that it is in lockdown; null while it is not connected
 	Facts        []claimFact `json:"facts"`
 }
 
@@ -430,10 +448,7 @@ func compareFact(field, known, claimed string) claimFact {
 
 // waitingClaims lists a device's enrollments that wait for a technician, newest first.
 func (m *module) waitingClaims(ctx context.Context, deviceID int64) ([]deviceClaim, error) {
-	connected := map[int64]bool{}
-	for _, id := range m.claims.ids() {
-		connected[id] = true
-	}
+	connected := m.claims.isolated()
 	rows, err := m.a.DB.Query(ctx, `select c.id, c.hostname, c.address, coalesce(c.agent_version, ''), c.created_at, c.last_seen_at, c.held_key_until,
 			coalesce(c.serial, ''), concat_ws(' ', c.manufacturer, c.model), concat_ws(' ', c.os_name, c.os_version), coalesce(c.domain, ''),
 			d.hostname, coalesce(d.serial, ''), concat_ws(' ', d.manufacturer, d.model), concat_ws(' ', d.os_name, d.os_version), coalesce(d.domain, ''),
@@ -451,7 +466,9 @@ func (m *module) waitingClaims(ctx context.Context, deviceID int64) ([]deviceCla
 			&dHost, &dSerial, &dModel, &dOS, &dDomain, &dAddress); err != nil {
 			return nil, err
 		}
-		c.Connected = connected[c.ID]
+		if isolated, ok := connected[c.ID]; ok {
+			c.Connected, c.Isolated = true, &isolated
+		}
 		c.CanSeparate = !strings.EqualFold(strings.TrimSpace(dHost), strings.TrimSpace(c.Hostname))
 		for _, f := range []claimFact{compareFact("hostname", dHost, c.Hostname), compareFact("serial", dSerial, serial), compareFact("model", dModel, model),
 			compareFact("os", dOS, os), compareFact("domain", dDomain, domain), compareFact("address", dAddress, publicAddress(c.Address))} {
@@ -488,6 +505,9 @@ func describeClaim(c deviceClaim) string {
 	if c.HeldKeyUntil != nil {
 		s += " It holds the key this device had until " + c.HeldKeyUntil.UTC().Format("2006-01-02 15:04 UTC") + "."
 	}
+	if c.Isolated != nil && *c.Isolated {
+		s += " It is in lockdown."
+	}
 	return s
 }
 
@@ -509,6 +529,12 @@ func (m *module) noteClaims(ctx context.Context, deviceID int64) {
 		msg = "An agent enrolled as this device while the device's own agent is connected, and did not prove that it holds the device's key."
 	}
 	msg += " It gets nothing until a technician accepts or rejects it on the device's page, and the device is unchanged."
+	if text, atLarge := claimLockdown(m.lockdownWanted(ctx, deviceID), claims); text != "" {
+		msg += text
+		if atLarge {
+			severity = "major"
+		}
+	}
 	ids := make([]int64, 0, len(claims))
 	for _, c := range claims {
 		msg += "\n" + describeClaim(c)
@@ -585,9 +611,14 @@ func (m *module) decideClaim(decision string) httpx.Handler {
 			"reject":   "Rejected the computer %s that wanted to connect as this device",
 			"separate": "The computer %s that wanted to connect as this device becomes a device of its own",
 		}[decision]
-		summary = fmt.Sprintf(summary, claimed)
+		locked := m.lockdownWanted(ctx, id)
+		summary = fmt.Sprintf(summary, claimed) + decidedLockdown(decision, locked)
+		severity := "info"
+		if locked && decision != "accept" {
+			severity = "warning"
+		}
 		m.a.Audit(r, "claim_"+decision, "device", id, dev.ClientID, dev.Name+": "+summary)
-		m.a.LogActivity(ctx, app.Activity{DeviceID: id, UserID: u.ID, Kind: "device.claim_" + decision, Message: summary, Data: map[string]any{"claim_id": claimID}})
+		m.a.LogActivity(ctx, app.Activity{DeviceID: id, UserID: u.ID, Kind: "device.claim_" + decision, Severity: severity, Message: summary, Data: map[string]any{"claim_id": claimID}})
 		m.noteClaims(ctx, id)
 		if decision == "accept" {
 			go m.syncNetBox(id)
@@ -621,7 +652,9 @@ func takeClaim(ctx context.Context, tx pgx.Tx, deviceID, claimID int64) (host, a
 }
 
 // acceptClaim makes the waiting agent the device's agent: its key replaces the device's, and the connection, remote
-// sessions, and Ghost Shell workspaces of the agent before it end. The device's approval stays as it is.
+// sessions, and Ghost Shell workspaces of the agent before it end. The device's approval stays as it is, and so does a
+// lockdown: the accepted agent is told at its next connection. What the agent before it reported about the antivirus says
+// nothing about this computer, so the report counts as due until the accepted agent sends one (av_report.go).
 func (m *module) acceptClaim(ctx context.Context, dev *deviceBrief, claimID int64) (string, error) {
 	var host string
 	err := pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
@@ -634,7 +667,7 @@ func (m *module) acceptClaim(ctx context.Context, dev *deviceBrief, claimID int6
 				previous_key_hash = case when d.key_used_at is null then d.previous_key_hash else d.agent_key_hash end,
 				hostname = c.hostname, os_name = coalesce(c.os_name, d.os_name), os_version = coalesce(c.os_version, d.os_version),
 				os_build = coalesce(c.os_build, d.os_build), arch = coalesce(c.arch, d.arch), agent_version = coalesce(c.agent_version, d.agent_version),
-				updated_at = now()
+				av = '{}', av_reported_at = null, av_report_due_at = now(), av_installed = null, av_installed_at = null, updated_at = now()
 			from enrollment_claims c where c.id = $2 and c.device_id = d.id and d.id = $1`, dev.ID, claimID); err != nil {
 			return err
 		}

@@ -16,6 +16,38 @@ export function claimReason(device: { connected: boolean }, claims: Pick<DeviceC
   return "That is normal after the agent was installed again or Windows was reset.";
 }
 
+type Locked = { isolation_desired: boolean };
+type Waiting = Pick<DeviceClaim, "isolated">;
+
+/** What to know about lockdown before deciding: the device's lockdown does not reach a computer that waits. Null when neither is in one. */
+export function claimLockdown(device: Locked, claim: Waiting): string | null {
+  if (!device.isolation_desired) {
+    return claim.isolated ? "The waiting computer is in lockdown, and this device is not." : null;
+  }
+  if (claim.isolated) return "This device is in lockdown, and so is the waiting computer.";
+  if (claim.isolated === false) return "This device is in lockdown, but the waiting computer is not: it can use the network until you accept it.";
+  return "This device is in lockdown. Whether the waiting computer is will show when it connects.";
+}
+
+/** What each decision does about lockdown, for its confirmation; empty when neither is in one. */
+export function claimLockdownEffect(device: Locked & { name: string }, claim: Waiting & { hostname: string }): Record<"accept" | "reject" | "separate", string> {
+  if (device.isolation_desired) {
+    return {
+      accept: " The device's lockdown applies to this computer from then on.",
+      reject: claim.isolated ? " It stays in lockdown until the agent is uninstalled there."
+        : ` The lockdown of ${device.name} does not apply to it, so make sure that nobody uses it if it is the same computer.`,
+      separate: claim.isolated ? " It stays in lockdown until you release it on its own page."
+        : ` ${device.name} stays in lockdown, and ${claim.hostname} is not in one: lock it down on its own page if it needs that.`,
+    };
+  }
+  if (!claim.isolated) return { accept: "", reject: "", separate: "" };
+  return {
+    accept: " Its lockdown ends, because this device is not in one.",
+    reject: " It stays in lockdown until the agent is uninstalled there.",
+    separate: " It stays in lockdown until you release it on its own page.",
+  };
+}
+
 /** The rows to show: what differs first, then what is the same, then what one side does not know. */
 export function claimRows(facts: ClaimFact[] | null | undefined): ClaimFact[] {
   const rank = { different: 0, same: 1, unknown: 2 };

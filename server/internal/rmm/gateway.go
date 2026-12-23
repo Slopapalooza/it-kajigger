@@ -280,6 +280,9 @@ func (m *module) enroll(w http.ResponseWriter, r *http.Request) error {
 		m.noteReadmitted(ctx, readmitted, in.DeployID, clientID, deviceID, storedMachine, in.Hostname, httpx.ClientIP(r))
 	}
 	m.a.LogActivity(ctx, app.Activity{ClientID: clientID, DeviceID: deviceID, Kind: "device.enrolled", Severity: severity, Message: msg})
+	if copyOf != "" {
+		m.noteSeparateFromLockdown(ctx, clientID, in.MachineID, in.Hostname, in.Serial)
+	}
 	m.revokeConn(deviceID) // the old key is no longer valid
 	go m.syncNetBox(deviceID)
 	answer := map[string]any{"device_id": deviceID, "device_key": key, "approval": approval, "server_time": time.Now().UTC()}
@@ -467,6 +470,9 @@ func (m *module) agentSocket(w http.ResponseWriter, r *http.Request) {
 	}
 	c.policyVer.Store(int64(hello.PolicyVersion))
 	m.hub.add(c)
+	if hello.IsolationActual && !dev.Isolation {
+		m.keepLockdown(ctx, dev) // before the key counts as used below
+	}
 	// The key was checked before the hello, which may take its time. A key that was replaced since closed the
 	// connections it found; this one registered after that, so it looks again.
 	if tag, err := m.a.DB.Exec(ctx, `update devices set key_used_at = coalesce(key_used_at, now()) where id = $1 and agent_key_hash = $2
@@ -504,6 +510,8 @@ func (m *module) agentSocket(w http.ResponseWriter, r *http.Request) {
 		m.pushPolicy(ctx, c)
 		if dev.Isolation != hello.IsolationActual {
 			c.push(map[string]any{"type": "state", "isolation_desired": dev.Isolation, "isolation_reason": dev.IsoReason})
+		} else if dev.Isolation {
+			m.noteLockdownAtConnect(ctx, dev)
 		}
 		// The version it reports settles any update in progress (jobs wait while one is), then jobs go
 		// out, then see whether another update is due.
