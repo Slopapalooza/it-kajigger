@@ -93,7 +93,8 @@ volumes taken out of disk space monitoring on this device, or null; see "Volumes
 - `patch_summary`: `{last_scan_at, software_scan_at, last_install_at, pending, approved, failed, rejected, scans?: {os: {state, error?}, software: {state, error?}}}`.
   `last_scan_at` and `software_scan_at` are the last searches for Windows and for third-party updates that every source answered.
   `scans` is the latest search: `state` is `complete`, `incomplete` (what is missing may not be listed; `error` says why), or `absent`
-  (third-party only: the device has no Chocolatey). Agents up to 0.1.43 do not report it.
+  (third-party only: the device has no Chocolatey, so its pending, approved, and failed third-party updates were removed). Agents
+  up to 0.1.43 do not report it.
 
 `GET /rmm/devices/{id}` adds: `machine_id, mac_addresses[], timezone, last_inventory_at, notes, av, inventory, policy_version_applied,
 isolation_changed_at, isolation_changed_by_name, software_count, patches_pending, patches_approved, patches_failed, jobs_active, open_tickets,

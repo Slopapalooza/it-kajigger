@@ -422,6 +422,8 @@ pub enum Answer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutdatedScan {
     pub packages: Vec<Outdated>,
+    /// Installed packages that no source has, by id. An update of one of these may still be missing.
+    pub not_found: Vec<String>,
     pub answer: Answer,
 }
 
@@ -429,6 +431,7 @@ impl OutdatedScan {
     fn unknown(reason: impl Into<String>) -> Self {
         OutdatedScan {
             packages: Vec::new(),
+            not_found: Vec::new(),
             answer: Answer::Incomplete(reason.into()),
         }
     }
@@ -445,6 +448,7 @@ pub async fn list_outdated() -> OutdatedScan {
         Ok(None) => {
             return OutdatedScan {
                 packages: Vec::new(),
+                not_found: Vec::new(),
                 answer: Answer::NotInstalled,
             }
         }
@@ -474,8 +478,7 @@ pub async fn list_outdated() -> OutdatedScan {
 /// reached, and only the text tells. `installed` is the number of installed packages, when known.
 fn read_outdated(exit_code: Option<i32>, output: &str, installed: Option<usize>) -> OutdatedScan {
     let listed = parse_outdated(output);
-    let not_found = listed.iter().filter(|p| p.not_found()).count();
-    let packages: Vec<Outdated> = listed.into_iter().filter(|p| !p.not_found()).collect();
+    let (missing, packages): (Vec<Outdated>, Vec<Outdated>) = listed.into_iter().partition(Outdated::not_found);
     let problem = match exit_code {
         None => Some(format!(
             "Chocolatey did not finish looking for updates within {} minutes",
@@ -487,13 +490,15 @@ fn read_outdated(exit_code: Option<i32>, output: &str, installed: Option<usize>)
     };
     let problem = problem.or_else(|| {
         // Not knowing how many are installed is no reason to trust it.
-        (not_found > 0 && packages.is_empty() && installed.is_none_or(|n| not_found >= n)).then(|| {
+        (!missing.is_empty() && packages.is_empty() && installed.is_none_or(|n| missing.len() >= n)).then(|| {
             "None of the installed packages was found in the package sources, so something else may be answering for them"
                 .to_string()
         })
     });
     OutdatedScan {
         packages,
+        // The agent offers no update for a pinned package, so there is none to keep.
+        not_found: missing.into_iter().filter(|p| !p.pinned).map(|p| p.id).collect(),
         answer: problem.map_or(Answer::Complete, |p| {
             Answer::Incomplete(clean_text(&p, MAX_REASON, false))
         }),
@@ -909,6 +914,7 @@ mod tests {
             read_outdated(Some(0), "", None),
             OutdatedScan {
                 packages: vec![],
+                not_found: vec![],
                 answer: Answer::Complete
             }
         );
@@ -919,6 +925,24 @@ mod tests {
             scan.packages.len(),
             1,
             "a package that was not found has no update: {scan:?}"
+        );
+        assert_eq!(scan.not_found, ["old"]);
+    }
+
+    #[test]
+    fn a_scan_names_the_packages_no_source_has() {
+        // One of two sources is a web page, without an error: only the package from the other one was found.
+        let out =
+            "git|2.45.1|2.45.1|false\r\n7zip|24.8.0|24.8.0|false\r\nourapp|1.0|1.1|false\r\nheld|3.0|3.0|true\r\n";
+        let scan = read_outdated(Some(0), out, Some(5));
+        assert_eq!(scan.answer, Answer::Complete);
+        assert_eq!(scan.packages.len(), 1);
+        // A pinned package has no update to keep: the agent offers none for it.
+        assert_eq!(scan.not_found, ["git", "7zip"]);
+        // They count among the reasons for an incomplete search as before.
+        assert_eq!(
+            read_outdated(Some(0), REFUSED_SOURCE, Some(2)).not_found,
+            ["git", "7zip"]
         );
     }
 

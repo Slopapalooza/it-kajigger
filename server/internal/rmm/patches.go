@@ -126,11 +126,30 @@ type patchScan struct {
 	State string `json:"state"`
 	// Error is why the search was not complete, as a sentence without its period.
 	Error string `json:"error,omitempty"`
+	// NotFound are the installed packages that no source has (software only), by id. The search says nothing about
+	// them, a complete one included: a source that is a web page for the moment gives no error, only no packages.
+	NotFound []string `json:"not_found,omitempty"`
 }
 
 func (s *patchScan) complete() bool { return s != nil && s.State == "complete" }
 
-// clean makes the entry fit to store: a state this server does not know is not a complete search.
+// absent reports whether the device said that it has no Chocolatey. A Chocolatey that is there and not used, or a
+// device that was told not to ask it, is an incomplete search instead.
+func (s *patchScan) absent() bool { return s != nil && s.State == "absent" }
+
+// notFound is NotFound in lower case, for the ids in device_patches; never nil.
+func (s *patchScan) notFound() []string {
+	out := []string{}
+	if s != nil {
+		for _, id := range s.NotFound {
+			out = append(out, strings.ToLower(id))
+		}
+	}
+	return out
+}
+
+// clean makes the entry fit to store: a state this server does not know is not a complete search. What was not found
+// only matters while the report is taken in.
 func (s *patchScan) clean() *patchScan {
 	if s == nil {
 		return &patchScan{State: "incomplete"}
@@ -144,7 +163,7 @@ func (s *patchScan) clean() *patchScan {
 		}
 		return r
 	}, s.Error), 1000)}
-	if s.State == "absent" {
+	if s.absent() {
 		out.State = "absent"
 	}
 	return out
@@ -183,6 +202,9 @@ func (m *module) ingestPatches(ctx context.Context, deviceID int64, data json.Ra
 	// A Windows Update scan lists a few hundred updates at most; anything beyond this is not a real report.
 	if len(in.Missing) > maxPatchReport || len(in.Installed) > maxPatchReport {
 		return fmt.Errorf("patch report lists %d missing and %d installed updates; the limit is %d each", len(in.Missing), len(in.Installed), maxPatchReport)
+	}
+	if in.Scans != nil && in.Scans.Software != nil && len(in.Scans.Software.NotFound) > maxPatchReport {
+		return fmt.Errorf("patch report lists %d packages that were not found; the limit is %d", len(in.Scans.Software.NotFound), maxPatchReport)
 	}
 	okSeverity := map[string]bool{"critical": true, "important": true, "moderate": true, "low": true}
 	return pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
@@ -268,18 +290,26 @@ func (m *module) ingestPatches(ctx context.Context, deviceID int64, data json.Ra
 		}
 		// Anything we were tracking that a complete search no longer lists was installed or superseded. A search that
 		// did not reach its source says nothing about what it leaves out: those rows stay as they are.
-		osComplete, swComplete := in.Scans == nil, false
+		osComplete, swComplete, swAbsent := in.Scans == nil, false, false
+		notFound := []string{}
 		if in.Scans != nil {
-			osComplete, swComplete = in.Scans.OS.complete(), in.Scans.Software.complete()
+			osComplete, swComplete, swAbsent = in.Scans.OS.complete(), in.Scans.Software.complete(), in.Scans.Software.absent()
+			notFound = in.Scans.Software.notFound()
 		}
 		if osComplete {
-			if err := closeUnlistedPatches(ctx, tx, deviceID, "os", osIDs); err != nil {
+			if err := closeUnlistedPatches(ctx, tx, deviceID, "os", osIDs, nil); err != nil {
 				return err
 			}
 		}
 		if swComplete {
-			err = closeUnlistedPatches(ctx, tx, deviceID, "software", swIDs)
+			if err := closeUnlistedPatches(ctx, tx, deviceID, "software", swIDs, notFound); err != nil {
+				return err
+			}
+		}
+		if swAbsent {
+			err = dropPackageUpdates(ctx, tx, deviceID, swIDs)
 		} else {
+			// After a complete search only the packages no source has are left for this.
 			err = closeInstalledPackages(ctx, tx, deviceID, swIDs)
 		}
 		if err != nil {
@@ -315,9 +345,19 @@ func nullBytes(b []byte) *string {
 }
 
 // closeUnlistedPatches ends the tracking of a kind's updates that a complete search no longer lists: approved and
-// failed ones were installed (or superseded), and an undecided or rejected one has nothing left to decide.
-func closeUnlistedPatches(ctx context.Context, tx pgx.Tx, deviceID int64, kind string, listed []string) error {
-	return closePatches(ctx, tx, deviceID, `kind = $2 and not (update_id = any($3))`, kind, listed)
+// failed ones were installed (or superseded), and an undecided or rejected one has nothing left to decide. The updates
+// in unknown (ids in lower case) stay: the search could not look them up.
+func closeUnlistedPatches(ctx context.Context, tx pgx.Tx, deviceID int64, kind string, listed, unknown []string) error {
+	return closePatches(ctx, tx, deviceID, `kind = $2 and not (update_id = any($3)) and not (lower(update_id) = any(coalesce($4::text[], '{}')))`, kind, listed, unknown)
+}
+
+// dropPackageUpdates ends the third-party updates of a device without Chocolatey. Nothing can install them, so an
+// approved one would fail in every install window and keep the device at "Needs attention". A rejection stays: it is a
+// decision for the day Chocolatey is back.
+func dropPackageUpdates(ctx context.Context, tx pgx.Tx, deviceID int64, listed []string) error {
+	_, err := tx.Exec(ctx, `delete from device_patches where device_id = $1 and kind = 'software'
+		and status in ('pending','approved','failed') and not (update_id = any($2))`, deviceID, listed)
+	return err
 }
 
 // closePatches ends the tracking of the device's updates that cond selects (its arguments start at $2).
@@ -331,9 +371,9 @@ func closePatches(ctx context.Context, tx pgx.Tx, deviceID int64, cond string, a
 	return err
 }
 
-// closeInstalledPackages is closeUnlistedPatches for third-party updates when the report does not say that every
-// package source answered: a source could not be reached, or the agent is too old to say (it sends the same empty list
-// when nothing is outdated and when nothing answered). The software inventory, which is read on the device itself,
+// closeInstalledPackages is closeUnlistedPatches for third-party updates the report says nothing about: a source could
+// not be reached, no source has the package, or the agent is too old to say (it sends the same empty list when nothing
+// is outdated and when nothing answered). The software inventory, which is read on the device itself,
 // then has to show that an unlisted update is done: the package has the new version, or it is gone. Without the
 // second, the next install window would put a package back that someone removed ("choco upgrade" installs a package
 // that is not there). Everything else stays as it is, a rejection too.

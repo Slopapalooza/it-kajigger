@@ -253,7 +253,7 @@ fn scan_state(state: &str, error: Option<String>) -> Value {
 /// Builds the `patches` inventory document from the two sources. `os_problem` says why Windows Update was not asked,
 /// when `scan` holds only what it knew already.
 fn build_inventory(scan: RawScan, os_problem: Option<String>, outdated: OutdatedScan) -> Value {
-    let scans = json!({
+    let mut scans = json!({
         "os": match os_problem {
             None => scan_state("complete", None),
             Some(e) => scan_state("incomplete", Some(e)),
@@ -264,6 +264,8 @@ fn build_inventory(scan: RawScan, os_problem: Option<String>, outdated: Outdated
             Answer::NotInstalled => scan_state("absent", Some("Chocolatey is not installed on this device".to_string())),
         },
     });
+    // Whether these have an update is not known, however well the search went for the others.
+    scans["software"]["not_found"] = json!(outdated.not_found);
     let mut missing: Vec<Value> = scan.missing.into_iter().filter_map(os_update_json).collect();
     for p in outdated.packages.into_iter().filter(|p| !p.pinned) {
         missing.push(json!({
@@ -497,17 +499,16 @@ mod tests {
             None,
             OutdatedScan {
                 packages: outdated,
+                not_found: vec!["ourapp".into()],
                 answer: Answer::Complete,
             },
         );
         assert!(v["scanned_at"].is_string());
-        for kind in ["os", "software"] {
-            assert_eq!(
-                v["scans"][kind],
-                json!({ "state": "complete", "error": null }),
-                "{kind}"
-            );
-        }
+        assert_eq!(v["scans"]["os"], json!({ "state": "complete", "error": null }));
+        assert_eq!(
+            v["scans"]["software"],
+            json!({ "state": "complete", "error": null, "not_found": ["ourapp"] })
+        );
         assert!(scan_problems(&v).is_empty());
         let missing = v["missing"].as_array().expect("missing");
         assert_eq!(missing.len(), 3, "invalid ids and pinned packages are left out");
@@ -560,6 +561,7 @@ mod tests {
             None,
             OutdatedScan {
                 packages: Vec::new(),
+                not_found: Vec::new(),
                 answer: Answer::Complete,
             },
         );
@@ -580,6 +582,7 @@ mod tests {
             Some(format!("Windows Update could not be reached ({})", "x".repeat(1000))),
             OutdatedScan {
                 packages: vec![git],
+                not_found: Vec::new(),
                 answer: Answer::Incomplete("Chocolatey could not reach the package source packages.example.com".into()),
             },
         );
@@ -599,6 +602,7 @@ mod tests {
             None,
             OutdatedScan {
                 packages: Vec::new(),
+                not_found: Vec::new(),
                 answer: Answer::NotInstalled,
             },
         );

@@ -192,7 +192,7 @@ heartbeat to the next. The agent leaves out volumes Windows reports as removable
 - `software`: `{ items: [{name, version, publisher, install_date ("YYYY-MM-DD" or null), source ("registry"|"choco"|"appx"), package_id, size_bytes, icon}] }`.
   `icon` is the lowercase hex SHA-256 of the program's icon as a PNG, or null (section 2.4).
   This is the full list; the server replaces what it had.
-- `patches`: `{ scanned_at, scans: { os: { state, error }, software: { state, error } }, missing: [{update_id, kind ("os"|"software"), kb, title, severity ("critical"|"important"|"moderate"|"low"|"unspecified"),
+- `patches`: `{ scanned_at, scans: { os: { state, error }, software: { state, error, not_found[] } }, missing: [{update_id, kind ("os"|"software"), kb, title, severity ("critical"|"important"|"moderate"|"low"|"unspecified"),
   category, size_bytes, released_at, current_version, new_version, reboot_required, optional}], recently_installed: [{update_id, kind, kb, title, installed_at}] }`.
   `category` is one of `security`, `critical`, `definition`, `rollup`, `service_pack`, `feature_pack`, `upgrade`, `driver`,
   `tool`, `update`, `other`, or `software`. `missing` is the full list of updates not yet installed. OS updates come from the Windows Update Agent
@@ -210,6 +210,13 @@ heartbeat to the next. The agent leaves out volumes Windows reports as removable
   listed and leaves every other update of that kind as it is, with its decision. Third-party updates have one exception,
   because the `software` inventory is read on the device itself: an unlisted update is closed when the inventory shows
   its package at the new version or a later one, and removed when the inventory lists Chocolatey packages but not that one.
+  `not_found` lists the installed packages that no source has, by id, without the pinned ones. A search says nothing about
+  them even when it is `complete`: a source that is a web page for the moment gives no error, only no packages, while
+  another source answers. The server treats their updates as after an `incomplete` search, and the search counts as
+  `complete` for the others, so one package that was installed from a file does not make every search `incomplete`.
+  After `absent` the server removes the device's third-party updates that are pending, approved, or failed, because
+  nothing can install them, and keeps the rejected ones for the day Chocolatey is back. So `absent` means only that:
+  a Chocolatey that is there and not used, or not asked for any other reason, is `incomplete`.
   A report without `scans` (agents up to 0.1.43, which send the same empty list when nothing is outdated and when no
   source answered) counts as `complete` for Windows and as `incomplete` for third-party updates.
   A device's `patch_summary` keeps the time of the last `complete` search of each kind and the latest `scans`.
@@ -1016,7 +1023,8 @@ The agent checks these once a minute and sends an `event` with `kind: "condition
   local search fails too, no `patches` inventory is sent.
 - `choco outdated` ends with exit code 0 whether its sources answered or not. The agent (0.1.44 and later) reads its
   output for sources that did not answer. When it says that not one installed package was found, something answered in the
-  source's place (a sign-in page of a guest network, for example), and the search counts as `incomplete` too. The reason
+  source's place (a sign-in page of a guest network, for example), and the search counts as `incomplete` too. When only
+  some were not found, they are named in `scans.software.not_found` (section 2.3). The reason
   names the source by its host only.
 - `reboot_pending` comes from the Windows Update and Component Based Servicing markers; pending file rename operations
   alone do not count.

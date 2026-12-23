@@ -7,10 +7,13 @@
 package rmm
 
 import (
+	"context"
 	"encoding/json"
 	"maps"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // TestPatchScansThatDidNotFinish: only a search that asked every source may close the updates it does not list. When
@@ -130,11 +133,9 @@ func TestPatchScansThatDidNotFinish(t *testing.T) {
 	expect("without an answer from Windows Update", want)
 	sameTime("last_scan_at", summaryNow().LastScanAt, day(-2))
 
-	// Chocolatey is gone, or a state a later agent may send: not a full search either.
-	for _, state := range []string{"absent", "something new"} {
-		report(day(0), map[string]any{"os": complete, "software": map[string]any{"state": state}}, os("os-b", "os-c"))
-		expect("software search "+state, want)
-	}
+	// A state a later agent may send: not a full search either.
+	report(day(0), map[string]any{"os": complete, "software": map[string]any{"state": "something new"}}, os("os-b", "os-c"))
+	expect("a software search in a new state", want)
 	if got := summaryNow().Scans["software"].State; got != "incomplete" {
 		t.Errorf("an unknown state is stored as %q", got)
 	}
@@ -171,4 +172,109 @@ func TestPatchScansThatDidNotFinish(t *testing.T) {
 	delete(want, "os-c")
 	expect("after a full search", want)
 	sameTime("software_scan_at", summaryNow().SoftwareScanAt, day(0))
+}
+
+// TestPatchScanWithPackagesNoSourceHas: a search that went well for some packages says nothing about those no source
+// has. Theirs stay with their decisions until the software inventory shows that they are done; the others follow the
+// search.
+func TestPatchScanWithPackagesNoSourceHas(t *testing.T) {
+	ctx, m, stamp := reviewDB(t)
+	deviceID := patchTestDevice(t, ctx, m, stamp)
+	for id, version := range map[string]string{"chocolatey": "2.6.0", "git": "1.0", "zoom": "1.0", "7zip": "1.0", "vlc": "1.0", "ourapp": "1.0"} {
+		mustExec(t, ctx, m.a.DB, `insert into device_software(device_id, name, version, source, package_id) values($1, $2, $3, 'choco', $2)`, deviceID, id, version)
+	}
+	report := func(notFound []string, packages ...string) {
+		t.Helper()
+		missing := []map[string]any{}
+		for _, id := range packages {
+			missing = append(missing, map[string]any{"update_id": id, "kind": "software", "title": id, "severity": "unspecified", "category": "software", "current_version": "1.0", "new_version": "2.0"})
+		}
+		b, _ := json.Marshal(map[string]any{"missing": missing, "recently_installed": []any{}, "scans": map[string]any{
+			"os": map[string]any{"state": "complete"}, "software": map[string]any{"state": "complete", "error": nil, "not_found": notFound}}})
+		mustDo(t, m.ingestPatches(ctx, deviceID, b))
+	}
+	expect := func(when string, want map[string]string) {
+		t.Helper()
+		if got := patchStates(t, ctx, m, deviceID); !maps.Equal(got, want) {
+			t.Errorf("%s:\n got %v\nwant %v", when, got, want)
+		}
+	}
+	report(nil, "Git", "zoom", "7zip", "vlc")
+	for id, status := range map[string]string{"Git": "approved", "zoom": "rejected", "7zip": "failed"} {
+		mustExec(t, ctx, m.a.DB, `update device_patches set status = $3 where device_id = $1 and update_id = $2`, deviceID, id, status)
+	}
+	// Only the source of ourapp answered as a package source. vlc is neither listed nor among the packages without an
+	// answer, so it is up to date.
+	report([]string{"git", "zoom", "7zip"}, "ourapp")
+	expect("after a search that found one package", map[string]string{"Git": "approved", "zoom": "rejected", "7zip": "failed", "ourapp": "pending"})
+	// What the device shows as installed is done all the same.
+	mustExec(t, ctx, m.a.DB, `update device_software set version = '2.0' where device_id = $1 and package_id = '7zip'`, deviceID)
+	report([]string{"git", "zoom", "7zip"}, "ourapp")
+	expect("after 7zip was updated", map[string]string{"Git": "approved", "zoom": "rejected", "7zip": "installed", "ourapp": "pending"})
+	// The names serve the report only.
+	var stored string
+	mustDo(t, m.a.DB.QueryRow(ctx, `select patch_summary->'scans'->>'software' from devices where id = $1`, deviceID).Scan(&stored))
+	if stored != `{"state": "complete"}` {
+		t.Errorf("the stored search: %s", stored)
+	}
+	// Every package was found again: the search decides alone.
+	report([]string{}, "ourapp")
+	expect("after a search that found every package", map[string]string{"Git": "installed", "7zip": "installed", "ourapp": "pending"})
+}
+
+// TestPatchScanWithoutChocolatey: a device that says it has no Chocolatey has no third-party update to install, so
+// none is left to fail in the install windows. Rejections stay, Windows updates are not touched, and a Chocolatey that
+// is there but not used changes nothing.
+func TestPatchScanWithoutChocolatey(t *testing.T) {
+	ctx, m, stamp := reviewDB(t)
+	deviceID := patchTestDevice(t, ctx, m, stamp)
+	report := func(software map[string]any, packages ...string) {
+		t.Helper()
+		missing := []map[string]any{{"update_id": "os-a", "kind": "os", "title": "os-a", "severity": "unspecified", "category": "drivers"}}
+		for _, id := range packages {
+			missing = append(missing, map[string]any{"update_id": id, "kind": "software", "title": id, "severity": "unspecified", "category": "software", "current_version": "1.0", "new_version": "2.0"})
+		}
+		b, _ := json.Marshal(map[string]any{"missing": missing, "recently_installed": []any{},
+			"scans": map[string]any{"os": map[string]any{"state": "complete"}, "software": software}})
+		mustDo(t, m.ingestPatches(ctx, deviceID, b))
+	}
+	report(map[string]any{"state": "complete"}, "git", "zoom", "7zip", "vlc", "putty")
+	mustExec(t, ctx, m.a.DB, `update device_patches set status = 'approved' where device_id = $1 and update_id in ('git', 'os-a')`, deviceID)
+	mustExec(t, ctx, m.a.DB, `update device_patches set status = 'rejected' where device_id = $1 and update_id = 'zoom'`, deviceID)
+	mustExec(t, ctx, m.a.DB, `update device_patches set status = 'failed', failed_tries = 4, last_failed_at = now() where device_id = $1 and update_id = '7zip'`, deviceID)
+	mustExec(t, ctx, m.a.DB, `update device_patches set status = 'installed', installed_at = now() where device_id = $1 and update_id = 'putty'`, deviceID)
+	before := map[string]string{"os-a": "approved", "git": "approved", "zoom": "rejected", "7zip": "failed", "vlc": "pending", "putty": "installed"}
+
+	// Chocolatey is there and not used (someone who is not an administrator can change its folder): an administrator
+	// repairs that, and the updates go on.
+	report(map[string]any{"state": "incomplete", "error": "Chocolatey is not used"})
+	if got := patchStates(t, ctx, m, deviceID); !maps.Equal(got, before) {
+		t.Errorf("with a Chocolatey that is not used:\n got %v\nwant %v", got, before)
+	}
+
+	report(map[string]any{"state": "absent", "error": "Chocolatey is not installed on this device"})
+	want := map[string]string{"os-a": "approved", "zoom": "rejected", "putty": "installed"}
+	if got := patchStates(t, ctx, m, deviceID); !maps.Equal(got, want) {
+		t.Errorf("without Chocolatey:\n got %v\nwant %v", got, want)
+	}
+	var failed, state string
+	mustDo(t, m.a.DB.QueryRow(ctx, `select coalesce(patch_summary->>'failed', '0'), patch_summary->'scans'->'software'->>'state' from devices where id = $1`, deviceID).Scan(&failed, &state))
+	if failed != "0" || state != "absent" {
+		t.Errorf("the summary: %s failed, software search %q", failed, state)
+	}
+}
+
+// patchStates is the status of each update the device has, by update id.
+func patchStates(t *testing.T, ctx context.Context, m *module, deviceID int64) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	rows, err := m.a.DB.Query(ctx, `select update_id, status from device_patches where device_id = $1`, deviceID)
+	mustDo(t, err)
+	var id, status string
+	_, err = pgx.ForEachRow(rows, []any{&id, &status}, func() error {
+		out[id] = status
+		return nil
+	})
+	mustDo(t, err)
+	return out
 }
