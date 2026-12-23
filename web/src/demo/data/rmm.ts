@@ -699,7 +699,10 @@ for (const d of devices) {
   }
 }
 
-const patchRow = (p: PatchRow) => ({ ...p, ...deviceRef(devById(p.device_id)!) });
+/** The severity an update counts as (migration 0321): an unrated security update is important, a critical one critical. */
+const ratedSeverity = (p: PatchRow) => (p.kind === "os" && p.severity === "unspecified" && (p.category === "security" ? "important" : p.category === "critical" && "critical")) || p.severity;
+
+const patchRow = (p: PatchRow) => ({ ...p, rated_severity: ratedSeverity(p), ...deviceRef(devById(p.device_id)!) });
 
 /** One row per update across devices, as the Patching page lists them. */
 function patchUpdates(rows: PatchRow[]) {
@@ -714,12 +717,12 @@ function patchUpdates(rows: PatchRow[]) {
     const count = (s: string) => g.filter((p) => p.status === s).length;
     const waiting = g.filter((p) => p.status === "pending" && p.auto_approve_at).map((p) => p.auto_approve_at!).sort();
     return {
-      kind: f.kind, update_id: f.update_id, kb: f.kb, title: f.title, severity: f.severity, category: f.category, optional: g.some((p) => !!p.optional),
+      kind: f.kind, update_id: f.update_id, kb: f.kb, title: f.title, severity: f.severity, rated_severity: ratedSeverity(f), category: f.category, optional: g.some((p) => !!p.optional),
       new_version: f.new_version, released_at: f.released_at,
       devices: g.length, pending: count("pending"), approved: count("approved"), rejected: count("rejected"), installed: count("installed"), failed: count("failed"),
       waiting: waiting.length, auto_approve_from: waiting[0] ?? null, auto_approve_until: waiting[waiting.length - 1] ?? null,
     };
-  }).sort((a, b) => sevRank.indexOf(a.severity) - sevRank.indexOf(b.severity) || a.title.localeCompare(b.title));
+  }).sort((a, b) => sevRank.indexOf(a.rated_severity) - sevRank.indexOf(b.rated_severity) || a.title.localeCompare(b.title));
 }
 
 // Patching > Auto approve and Blocked.
@@ -1998,12 +2001,12 @@ export function register() {
     const rows = patches.filter((p) => {
       const d = devById(p.device_id)!;
       return inClient(c, d.client_id) && (!deviceId || p.device_id === deviceId) && (!updateId || p.update_id === updateId)
-        && (kind !== "os" && kind !== "software" || p.kind === kind) && (!statuses || statuses.includes(p.status)) && (!severities || severities.includes(p.severity))
+        && (kind !== "os" && kind !== "software" || p.kind === kind) && (!statuses || statuses.includes(p.status)) && (!severities || severities.includes(ratedSeverity(p)))
         && (!text || `${p.title} ${p.kb ?? ""} ${p.update_id}`.toLowerCase().includes(text));
     });
     if (deviceId || updateId) {
       const sevRank = ["critical", "important", "moderate", "low", "unspecified"];
-      return paged([...rows].sort((a, b) => sevRank.indexOf(a.severity) - sevRank.indexOf(b.severity) || a.title.localeCompare(b.title) || a.id - b.id).map(patchRow), c);
+      return paged([...rows].sort((a, b) => sevRank.indexOf(ratedSeverity(a)) - sevRank.indexOf(ratedSeverity(b)) || a.title.localeCompare(b.title) || a.id - b.id).map(patchRow), c);
     }
     return paged(patchUpdates(rows), c);
   });

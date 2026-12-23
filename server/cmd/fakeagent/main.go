@@ -496,7 +496,8 @@ func (a *agent) sendInventory(ctx context.Context) {
 			a.missing = a.missing[1:]
 		}
 	}
-	inv("patches", map[string]any{"scanned_at": time.Now().UTC(), "missing": a.missing, "recently_installed": []any{}})
+	complete := map[string]any{"state": "complete", "error": nil}
+	inv("patches", map[string]any{"scanned_at": time.Now().UTC(), "scans": map[string]any{"os": complete, "software": complete}, "missing": a.missing, "recently_installed": []any{}})
 	rt := a.p.trait != "avoff"
 	age := 0.4
 	if a.p.trait == "avoff" {

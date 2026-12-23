@@ -90,7 +90,11 @@ volumes taken out of disk space monitoring on this device, or null; see "Volumes
   the agent reports a laptop chassis (agent 0.1.37 and later) or, when it reports none or cannot tell, when the model's name is a laptop line
   (Latitude, EliteBook, ThinkPad, MacBook, and the like), else `desktop`. The type never changes which policies apply; the role does.
 - `metrics`: `{cpu_percent, mem_total, mem_used, uptime_seconds, volumes: [{name,label,fs,total,free}], net_rx_bps, net_tx_bps, logged_in_users[], last_user, reboot_pending}`
-- `patch_summary`: `{last_scan_at, last_install_at, pending, approved, failed, rejected}`
+- `patch_summary`: `{last_scan_at, software_scan_at, last_install_at, pending, approved, failed, rejected, scans?: {os: {state, error?}, software: {state, error?}}}`.
+  `last_scan_at` and `software_scan_at` are the last searches for Windows and for third-party updates that every source answered.
+  `scans` is the latest search: `state` is `complete`, `incomplete` (what is missing may not be listed; `error` says why), or `absent`
+  (third-party only: the device has no Chocolatey, so its pending, approved, and failed third-party updates were removed). Agents
+  up to 0.1.43 do not report it.
 
 `GET /rmm/devices/{id}` adds: `machine_id, mac_addresses[], timezone, last_inventory_at, notes, av, inventory, policy_version_applied,
 isolation_changed_at, isolation_changed_by_name, software_count, patches_pending, patches_approved, patches_failed, jobs_active, open_tickets,
@@ -1114,10 +1118,13 @@ status, data, ticket_id, ticket_number, triggered_at, acknowledged_at, acknowled
 
 ## Patching
 
-`GET /rmm/patches` filters `client_id, kind (os|software), status (comma list of pending,approved,rejected,installed,failed), severity (comma list), q`.
+`GET /rmm/patches` filters `client_id, kind (os|software), status (comma list of pending,approved,rejected,installed,failed), severity (comma list, compared with `rated_severity`), q`. The highest `rated_severity` comes first.
 
-- Without `device_id`: one row per update: `kind, update_id, kb, title, severity (critical|important|moderate|low|unspecified), category, optional, new_version, released_at, devices, pending, approved, rejected, installed, failed, waiting, auto_approve_from, auto_approve_until`, and for third-party updates `icon_hash` (the icon of the installed program whose name starts with the update's title, on the devices listed) when a device reported one.
-- With `device_id` (or `update_id` to list the devices needing one update): `id, device_id, device_name, device_online, client_id, client_name, update_id, kind, kb, title, severity, category, optional, current_version, new_version, size_bytes, released_at, status, decided_by, reboot_required, error, failed_tries, last_failed_at, retry_after, detected_at, installed_at, auto_approve_at`.
+- Without `device_id`: one row per update: `kind, update_id, kb, title, severity (critical|important|moderate|low|unspecified), rated_severity, category, optional, new_version, released_at, devices, pending, approved, rejected, installed, failed, waiting, auto_approve_from, auto_approve_until`, and for third-party updates `icon_hash` (the icon of the installed program whose name starts with the update's title, on the devices listed) when a device reported one.
+- With `device_id` (or `update_id` to list the devices needing one update): `id, device_id, device_name, device_online, client_id, client_name, update_id, kind, kb, title, severity, rated_severity, category, optional, current_version, new_version, size_bytes, released_at, status, decided_by, reboot_required, error, failed_tries, last_failed_at, retry_after, detected_at, installed_at, auto_approve_at`.
+
+`severity` is Microsoft's rating. `rated_severity` is what the update counts as in approvals, the `patch_failed` alert, and reports:
+an unrated security update counts as `important`, an unrated critical update as `critical`; third-party updates are `unspecified`.
 
 `auto_approve_at` is set on a `pending` update that waits out its deferral: the time the deferral ends, when the policy or a rule
 approves it. It is null for an update that waits for a technician, and for every other status. On the rows per update, `waiting`

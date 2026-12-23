@@ -124,7 +124,8 @@ function makeDevice(clientId: number, code: string, p: Profile, index: number, i
       logged_in_users: p.role === "server" ? [] : [user], last_user: user, reboot_pending: trait === "reboot",
     } : null,
     patch_summary: {
-      last_scan_at: online ? hoursAgo(3 + (id % 6)) : daysAgo(1), last_install_at: daysAgo(3 + (id % 4)),
+      last_scan_at: online ? hoursAgo(3 + (id % 6)) : daysAgo(1), software_scan_at: online ? hoursAgo(3 + (id % 6)) : daysAgo(1),
+      scans: { os: { state: "complete" as const }, software: { state: "complete" as const } }, last_install_at: daysAgo(3 + (id % 4)),
       pending: trait === "patchfail" ? 2 : id % 3, approved: id % 4 === 0 ? 1 : 0, failed: trait === "patchfail" ? 1 : 0, rejected: 0,
     },
     netbox_object_type: p.virtual ? "virtualization.virtualmachine" : null, netbox_object_id: null, tags: p.role === "server" ? ["server"] : [],

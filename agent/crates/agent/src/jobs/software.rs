@@ -13,6 +13,7 @@ use serde_json::json;
 use super::output::Outcome;
 use super::{JobCtx, JobResult};
 use crate::choco;
+use crate::choco_first;
 use crate::proc::{Command, Ended};
 use crate::safety::SystemChange;
 use crate::uninstall;
@@ -34,14 +35,28 @@ pub fn choco_outcome(ended: Ended) -> Outcome {
     }
 }
 
-/// Returns the Chocolatey executable, installing Chocolatey first when it is missing.
+/// Returns the Chocolatey executable, installing Chocolatey first when it is missing. One job at a time: another one that
+/// needs it meanwhile waits, and then finds it.
 async fn ensure_choco(ctx: &JobCtx, permit: &SystemChange) -> Result<PathBuf, JobResult> {
-    match choco::locate() {
-        Ok(Some(path)) => return Ok(path),
-        Ok(None) => {}
-        // A choco.exe that a user could have planted: neither run it nor install over it.
-        Err(e) => return Err(JobResult::failed(format!("{e:#}"))),
+    // A choco.exe that a user could have planted is an error here: neither run it nor install over it.
+    let locate = || choco::locate().map_err(|e| JobResult::failed(format!("{e:#}")));
+    let waiting = || {
+        ctx.reporter
+            .line("Another job is looking for Chocolatey or installing it. Waiting for that job...")
+    };
+    // Looks again after the installation: that judges the folder and everything directly in it, now that Chocolatey is
+    // in it, before the agent runs it.
+    match choco_first::find_or_install(locate, install_choco(ctx, permit), waiting).await? {
+        Some(path) => Ok(path),
+        None => Err(JobResult::failed(format!(
+            "Chocolatey's installer ended without an error, but {} has no choco.exe. The installer's own messages are in the job's output",
+            choco::install_folder().unwrap_or_default().display()
+        ))),
     }
+}
+
+/// Runs Chocolatey's installer. Only for [`ensure_choco`], which lets one job at a time do this.
+async fn install_choco(ctx: &JobCtx, permit: &SystemChange) -> Result<(), JobResult> {
     if let Err(e) = choco::check_install_folders() {
         return Err(JobResult::failed(format!("{e:#}")));
     }
@@ -49,16 +64,32 @@ async fn ensure_choco(ctx: &JobCtx, permit: &SystemChange) -> Result<PathBuf, Jo
     let bootstrap = choco::bootstrap_command(permit, &ctx.core.http, &ctx.core.paths.tmp_dir())
         .await
         .map_err(|e| JobResult::failed(format!("could not prepare the Chocolatey installer: {e:#}")))?;
+    let target = &bootstrap.target;
     if !bootstrap.other_copies.is_empty() {
-        let ours = choco::install_folder().map_or_else(|| "its own folder".to_string(), |p| p.display().to_string());
         ctx.reporter.line(&format!(
-            "Another copy of Chocolatey is in this device's PATH ({}). It stays as it is: IT-Kajigger installs its own in {ours} and uses only that one.",
-            bootstrap.other_copies.join(", ")
+            "Another copy of Chocolatey is in this device's PATH ({}). It stays as it is: IT-Kajigger installs its own in {} and uses only that one.",
+            bootstrap.other_copies.join(", "),
+            target.display()
         ));
     }
-    let ended = ctx.run_process(bootstrap.command).await;
+    // Again right before the installer runs: the download and the check of its signature took a while.
+    if let Err(e) = choco::check_install_folders().and_then(|()| choco_first::check_free(target)) {
+        return Err(JobResult::failed(format!("{e:#}")));
+    }
+    // The agent makes the folder while the installer prepares itself, closed from the first moment, and judges it before
+    // the installer puts anything in it or runs anything from it.
+    let ended = choco_first::run(
+        target,
+        &bootstrap.area.work_folder(),
+        choco_first::make_closed,
+        choco::check_folder,
+        ctx.run_process(bootstrap.command),
+    )
+    .await;
+    // Whatever way that ended. The installer's processes end with its run; without its script, one that should still be
+    // starting has nothing to do.
     drop(bootstrap.script);
-    match ended {
+    match ended.map_err(|e| JobResult::failed(format!("Chocolatey was not installed: {e:#}")))? {
         Ok(Ended::Exited(0)) => {}
         Ok(other) => {
             let mut outcome = Outcome::from_ended(other);
@@ -74,13 +105,7 @@ async fn ensure_choco(ctx: &JobCtx, permit: &SystemChange) -> Result<PathBuf, Jo
             )))
         }
     }
-    match choco::locate() {
-        Ok(Some(path)) => Ok(path),
-        Ok(None) => Err(JobResult::failed(
-            "Chocolatey was installed but its executable was not found",
-        )),
-        Err(e) => Err(JobResult::failed(format!("{e:#}"))),
-    }
+    Ok(())
 }
 
 /// The installed Chocolatey for uninstall and upgrade, with the reason when one exists but is not used.

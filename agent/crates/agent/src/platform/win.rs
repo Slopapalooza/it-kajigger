@@ -501,6 +501,32 @@ fn open_for_security(path: &Path, directory: bool) -> io::Result<std::fs::File> 
     Ok(file)
 }
 
+/// Gives a folder of a test the rules in `sddl`.
+#[cfg(test)]
+pub fn set_folder_rules(path: &Path, sddl: &str) -> io::Result<()> {
+    const WRITE_DACL: u32 = 0x4_0000;
+    let handle = {
+        let path_w = wide(path);
+        // SAFETY: plain CreateFileW call with a NUL-terminated path; the handle is owned by `File` below.
+        unsafe {
+            CreateFileW(
+                path_w.as_ptr(),
+                READ_CONTROL | WRITE_DACL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                null_mut(),
+            )
+        }
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `handle` is a valid handle that `File` now owns and closes.
+    set_dacl(&unsafe { std::fs::File::from_raw_handle(handle as _) }, sddl)
+}
+
 /// Replaces the DACL of an open file or folder (protected from inheritance).
 fn set_dacl(file: &std::fs::File, sddl: &str) -> io::Result<()> {
     let sddl_w = wide(sddl);
@@ -875,13 +901,7 @@ fn check_chain(plain: &Path, first: u32, want_dir: bool) -> io::Result<()> {
             _ => ANCESTOR_CHANGES,
         };
         if let Some(who) = untrusted_writer(&file, rights, &mut owner_is_administrator)? {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "{} can be changed by {who}, who is not an administrator",
-                    component.display()
-                ),
-            ));
+            return Err(super::ChangeableBy::new(component, who).into());
         }
         held.push(file);
     }
@@ -921,6 +941,44 @@ pub fn check_trusted_folder(path: &Path) -> io::Result<()> {
         ));
     }
     check_chain(&plain, FOLDER_CHANGES, true)
+}
+
+/// Checks every file and folder directly in `dir`: nobody but SYSTEM, Administrators, and TrustedInstaller (and an owner
+/// who is a member of Administrators, see [`untrusted_writer`]) may own it, change it, or, for a folder, add to it. For
+/// a folder another program filled before the agent uses it. [`check_trusted_folder`] goes first: it judges `dir` and
+/// the folders above, and only once it passed can nobody else add an entry while this one looks.
+///
+/// A link is judged itself, and then by what it leads to: an administrator may have moved a folder to another drive.
+pub fn check_folder_entries(dir: &Path) -> io::Result<()> {
+    let mut members: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    let mut owner_is_administrator = |sid: &str| {
+        *members
+            .entry(sid.to_string())
+            .or_insert_with(|| is_administrators_member(sid))
+    };
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        let (file, info) = match open_component(&path) {
+            Ok(opened) => opened,
+            // Gone since the folder was listed.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("{} could not be checked ({e})", path.display()),
+                ))
+            }
+        };
+        let is_dir = info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+        let rights = if is_dir { FOLDER_CHANGES } else { FILE_CHANGES };
+        if let Some(who) = untrusted_writer(&file, rights, &mut owner_is_administrator)? {
+            return Err(super::ChangeableBy::new(&path, who).into());
+        }
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            check_chain(&resolved(&path)?, rights, is_dir)?;
+        }
+    }
+    Ok(())
 }
 
 /// Whether `path` is on a fixed local drive (`C:\...` with a hard disk behind the letter). Anything else, a network
@@ -2343,6 +2401,63 @@ mod tests {
         assert!(trusted_program_path(&dir.join("missing.exe")).is_err());
         assert!(trusted_program_path(&dir).is_err(), "a folder is not a program");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every file and folder directly in a folder is judged on its own owner and rules, whatever the folder's rules
+    /// are: an item that was there first keeps its own when an installer closes the folder around it.
+    #[test]
+    fn an_entry_a_user_can_change_is_found_in_a_closed_folder() {
+        // With icacls, which an ordinary user may run on their own files: this test needs no elevation.
+        let icacls = |path: &Path, args: &[&str]| {
+            let out = std::process::Command::new(system_dir().join("icacls.exe"))
+                .arg(path)
+                .args(args)
+                .output()
+                .expect("icacls");
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+        };
+        let me = process_token().and_then(|t| token_user_sid(t.raw())).expect("own sid");
+        let own = format!("*{me}:(OI)(CI)F");
+        // The test's own files pass when its account is an administrator, and never when it is an ordinary user.
+        let owner_passes = is_administrators_member(&me);
+        for planted in ["choco.exe.config", "extensions"] {
+            let dir = scratch_dir("entries");
+            let closed = [
+                "/inheritance:r",
+                "/grant:r",
+                "*S-1-5-18:(OI)(CI)F",
+                "*S-1-5-32-544:(OI)(CI)F",
+                &own,
+            ];
+            icacls(&dir, &closed);
+            std::fs::create_dir(dir.join("helpers")).expect("mkdir");
+            std::fs::write(dir.join("LICENSE.txt"), b"x").expect("write");
+            let before = check_folder_entries(&dir);
+            assert_eq!(before.is_ok(), owner_passes, "{before:?}");
+
+            let item = dir.join(planted);
+            if planted.contains('.') {
+                std::fs::write(&item, b"x").expect("write");
+                icacls(&item, &["/grant", "*S-1-5-32-545:M"]);
+            } else {
+                std::fs::create_dir(&item).expect("mkdir");
+                icacls(&item, &["/grant", "*S-1-5-32-545:(OI)(CI)M"]);
+            }
+            let err = check_folder_entries(&dir).expect_err("an item every user may change");
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+            assert!(err.to_string().contains("not an administrator"), "{err}");
+            if owner_passes {
+                assert!(err.to_string().contains(planted), "{err}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn the_entries_of_a_windows_folder_pass() {
+        let dir = system_dir().join(r"WindowsPowerShell\v1.0");
+        check_trusted_folder(&dir).expect("administrators only");
+        check_folder_entries(&dir).expect("nothing in it belongs to a user");
     }
 
     /// `C:\Documents and Settings` is a junction to `C:\Users` on every Windows since Vista. A check that followed it

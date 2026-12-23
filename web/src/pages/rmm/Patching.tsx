@@ -13,9 +13,9 @@ import { fmtDate, plural } from "@/lib/format";
 import { useCan, useInvalidate, useScope } from "@/lib/scope";
 import { decidePatches, deviceAction } from "./actions";
 import { putParam, useAll, usePatchParams } from "./lists";
-import { Ago, dash, DeviceLink, LabelBadge, TabBar } from "./parts";
+import { Ago, dash, DeviceLink, LabelBadge, SeverityBadge, TabBar } from "./parts";
 import {
-  autoApproveNote, autoApproveTip, decidedBy, failedTriesNote, OPTIONAL_ONE, PATCH_SEVERITIES, PATCH_STATUS_HELP, PATCH_STATUSES, patchActionLabel, patchCategoryLabel, patchSeverityTone, patchStatusLabel,
+  autoApproveNote, autoApproveTip, decidedBy, failedTriesNote, OPTIONAL_ONE, PATCH_SEVERITIES, PATCH_STATUS_HELP, PATCH_STATUSES, patchActionLabel, patchCategoryLabel, patchStatusLabel,
   patchStatusTone, ruleTabLabel, SEVERITY_HELP, updateKindLabel, waitingNote,
 } from "./patchTerms";
 import { PatchRules, ScopePicker, scopeReady, type RuleScope } from "./PatchRules";
@@ -200,7 +200,7 @@ function UpdateDrawer({ update, onClose }: { update: UpdateRow | null; onClose: 
           {update.kind === "os" ? (
             <>
               {update.kb && !update.title.includes(update.kb) && <span className="tabular-nums">{update.kb}</span>}
-              <LabelBadge value={update.severity} tones={patchSeverityTone} />
+              <SeverityBadge update={update} />
               {patchCategoryLabel(update.category) && <span>{patchCategoryLabel(update.category)}</span>}
               {update.optional && <Badge tone="gray">{OPTIONAL_ONE}</Badge>}
               {update.released_at && <span>Released {fmtDate(update.released_at)}</span>}
@@ -340,7 +340,7 @@ function Updates({ kind }: { kind: "os" | "software" }) {
     },
     // The same order as a device's Patching tab: severity (Windows) or version (third-party), release date, status.
     ...(kind === "os" ? [
-      { key: "severity", header: "Severity", help: SEVERITY_HELP, cell: (u: UpdateRow) => <LabelBadge value={u.severity} tones={patchSeverityTone} /> },
+      { key: "severity", header: "Severity", help: SEVERITY_HELP, cell: (u: UpdateRow) => <SeverityBadge update={u} /> },
       { key: "released_at", header: "Released", className: "hidden min-[1400px]:table-cell", cell: (u: UpdateRow) => (u.released_at ? <span className="whitespace-nowrap tabular-nums">{fmtDate(u.released_at)}</span> : dash) },
     ] : [
       { key: "new_version", header: "New version", cell: (u: UpdateRow) => (u.new_version ? <span className="whitespace-nowrap tabular-nums">{u.new_version}</span> : dash) },

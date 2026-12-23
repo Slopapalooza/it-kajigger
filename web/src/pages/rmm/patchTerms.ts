@@ -112,10 +112,10 @@ export const PATCH_SEVERITIES = [
 export const patchSeverityLabel: Record<string, string> = Object.fromEntries(PATCH_SEVERITIES.map((s) => [s.key, s.label]));
 export const patchSeverityTone: Record<string, Tone> = { critical: "red", important: "yellow", moderate: "blue", low: "gray", unspecified: "gray" };
 
-export const SEVERITY_HELP = "The rating Microsoft gives a Windows update. Unspecified means no rating, which includes most updates that are not security updates.";
 export const UNSPECIFIED_HELP = "Updates Microsoft gave no severity rating, which includes most updates that are not security updates.";
 /** How an unrated update in the two rated categories counts, wherever severity decides. */
 export const UNRATED_COUNTS_AS = "An unrated security update counts as Important, an unrated critical update as Critical.";
+export const SEVERITY_HELP = `The rating Microsoft gives a Windows update. ${UNRATED_COUNTS_AS} Unspecified means no rating, which includes most updates that are not security updates.`;
 
 // ---- Windows Update category -----------------------------------------------------------------------------------
 

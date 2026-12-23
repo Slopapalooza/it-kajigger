@@ -6,10 +6,11 @@ use std::time::Duration;
 use anyhow::{bail, Result};
 use kajigger_common::protocol::PatchInstallResultItem;
 use kajigger_common::timefmt::now_rfc3339;
-use kajigger_common::validate::normalize_guid;
+use kajigger_common::validate::{clean_text, normalize_guid};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::choco::{Answer, OutdatedScan, MAX_REASON};
 use crate::proc::Command;
 use crate::safety::SystemChange;
 
@@ -243,10 +244,30 @@ fn os_update_json(u: RawUpdate) -> Option<Value> {
     }))
 }
 
-/// Builds the `patches` inventory document from the two sources.
-fn build_inventory(scan: RawScan, outdated: Vec<crate::choco::Outdated>) -> Value {
+/// How far one kind of update was looked for: an entry of `scans` in the `patches` inventory (protocol section 2.3).
+/// Only after `complete` may the server read "not listed" as "not missing".
+fn scan_state(state: &str, error: Option<String>) -> Value {
+    json!({ "state": state, "error": error.map(|e| clean_text(&e, MAX_REASON, false)) })
+}
+
+/// Builds the `patches` inventory document from the two sources. `os_problem` says why Windows Update was not asked,
+/// when `scan` holds only what it knew already.
+fn build_inventory(scan: RawScan, os_problem: Option<String>, outdated: OutdatedScan) -> Value {
+    let mut scans = json!({
+        "os": match os_problem {
+            None => scan_state("complete", None),
+            Some(e) => scan_state("incomplete", Some(e)),
+        },
+        "software": match outdated.answer {
+            Answer::Complete => scan_state("complete", None),
+            Answer::Incomplete(e) => scan_state("incomplete", Some(e)),
+            Answer::NotInstalled => scan_state("absent", Some("Chocolatey is not installed on this device".to_string())),
+        },
+    });
+    // Whether these have an update is not known, however well the search went for the others.
+    scans["software"]["not_found"] = json!(outdated.not_found);
     let mut missing: Vec<Value> = scan.missing.into_iter().filter_map(os_update_json).collect();
-    for p in outdated.into_iter().filter(|p| !p.pinned) {
+    for p in outdated.packages.into_iter().filter(|p| !p.pinned) {
         missing.push(json!({
             "update_id": p.id,
             "kind": "software",
@@ -276,7 +297,36 @@ fn build_inventory(scan: RawScan, outdated: Vec<crate::choco::Outdated>) -> Valu
             }))
         })
         .collect();
-    json!({ "scanned_at": now_rfc3339(), "missing": missing, "recently_installed": recently_installed })
+    json!({ "scanned_at": now_rfc3339(), "scans": scans, "missing": missing, "recently_installed": recently_installed })
+}
+
+/// What the `scans` part of a `patches` document says could not be looked for in full, for a job's output.
+pub fn scan_problems(data: &Value) -> Vec<String> {
+    [("os", "Windows updates"), ("software", "Third-party updates")]
+        .into_iter()
+        .filter(|(key, _)| data["scans"][key]["state"] == "incomplete")
+        .map(|(key, what)| {
+            format!(
+                "{what} could not be checked in full: {}.",
+                data["scans"][key]["error"]
+                    .as_str()
+                    .unwrap_or("no reason given")
+                    .trim_end_matches('.')
+            )
+        })
+        .collect()
+}
+
+/// Why the online search failed, without the words about the PowerShell process that ran it.
+fn search_error(e: &anyhow::Error) -> String {
+    let text = format!("{e:#}");
+    match text
+        .strip_prefix("PowerShell exited with code ")
+        .and_then(|rest| rest.split_once(": "))
+    {
+        Some((_, reason)) => reason.to_string(),
+        None => text,
+    }
 }
 
 /// Scans Windows Update and Chocolatey and returns the `patches` inventory.
@@ -286,28 +336,31 @@ pub async fn scan(online: bool) -> Result<Value> {
         let env = [("KJ_ONLINE", if online { "1" } else { "0" }.to_string())];
         crate::ps::run_json::<RawScan>(SCAN_SCRIPT, &env, Duration::from_secs(1800)).await
     };
-    let scan = match run(online).await {
-        Ok(scan) => scan,
+    let (scan, os_problem) = match run(online).await {
+        Ok(scan) if online => (scan, None),
+        Ok(scan) => (scan, Some("Only what Windows Update already knew was read".to_string())),
         Err(e) if online => {
             // The update service cannot be reached (the device is isolated or
             // offline, or the service is down). What Windows Update already
             // knows locally is still the truth about this machine; an empty
-            // list would tell the server that nothing is missing.
+            // list would tell the server that nothing is missing. The server is
+            // told that the list may lack newer updates.
             log::warn!(target: "updates", "online Windows Update scan failed ({e:#}); using the local results");
-            run(false)
+            let known = run(false)
                 .await
-                .map_err(|offline| offline.context("Windows Update could not be queried"))?
+                .map_err(|offline| offline.context("Windows Update could not be queried"))?;
+            (
+                known,
+                Some(format!("Windows Update could not be reached ({})", search_error(&e))),
+            )
         }
         Err(e) => return Err(e.context("Windows Update could not be queried")),
     };
-    let outdated = match crate::choco::list_outdated().await {
-        Ok(list) => list.unwrap_or_default(),
-        Err(e) => {
-            log::warn!(target: "updates", "choco outdated failed: {e:#}");
-            Vec::new()
-        }
-    };
-    Ok(build_inventory(scan, outdated))
+    let outdated = crate::choco::list_outdated().await;
+    if let Answer::Incomplete(reason) = &outdated.answer {
+        log::warn!(target: "updates", "third-party updates could not be checked in full: {reason}");
+    }
+    Ok(build_inventory(scan, os_problem, outdated))
 }
 
 /// Validates the requested ids and builds the install command. Ids that are
@@ -441,8 +494,22 @@ mod tests {
                 pinned: true,
             },
         ];
-        let v = build_inventory(scan, outdated);
+        let v = build_inventory(
+            scan,
+            None,
+            OutdatedScan {
+                packages: outdated,
+                not_found: vec!["ourapp".into()],
+                answer: Answer::Complete,
+            },
+        );
         assert!(v["scanned_at"].is_string());
+        assert_eq!(v["scans"]["os"], json!({ "state": "complete", "error": null }));
+        assert_eq!(
+            v["scans"]["software"],
+            json!({ "state": "complete", "error": null, "not_found": ["ourapp"] })
+        );
+        assert!(scan_problems(&v).is_empty());
         let missing = v["missing"].as_array().expect("missing");
         assert_eq!(missing.len(), 3, "invalid ids and pinned packages are left out");
         assert_eq!(missing[0]["update_id"], "0f8fad5b-d9cb-469f-a165-70867728950e");
@@ -489,8 +556,69 @@ mod tests {
             "missing": [{ "update_id": "0F8FAD5B-D9CB-469F-A165-70867728950E", "title": "Update", "category_names": ["Updates"] }]
         }))
         .expect("raw");
-        let v = build_inventory(scan, Vec::new());
+        let v = build_inventory(
+            scan,
+            None,
+            OutdatedScan {
+                packages: Vec::new(),
+                not_found: Vec::new(),
+                answer: Answer::Complete,
+            },
+        );
         assert_eq!(v["missing"][0]["optional"], false);
+    }
+
+    /// A list from a source that did not answer says so, with the reason, and keeps what was found anyway.
+    #[test]
+    fn inventory_says_which_lists_are_not_complete() {
+        let git = crate::choco::Outdated {
+            id: "git".into(),
+            current: "2.45.1".into(),
+            available: "2.46.0".into(),
+            pinned: false,
+        };
+        let v = build_inventory(
+            RawScan::default(),
+            Some(format!("Windows Update could not be reached ({})", "x".repeat(1000))),
+            OutdatedScan {
+                packages: vec![git],
+                not_found: Vec::new(),
+                answer: Answer::Incomplete("Chocolatey could not reach the package source packages.example.com".into()),
+            },
+        );
+        assert_eq!(v["scans"]["os"]["state"], "incomplete");
+        assert_eq!(v["scans"]["os"]["error"].as_str().map(str::len), Some(MAX_REASON));
+        assert_eq!(v["scans"]["software"]["state"], "incomplete");
+        assert_eq!(v["missing"][0]["update_id"], "git");
+        let problems = scan_problems(&v);
+        assert_eq!(problems.len(), 2);
+        assert_eq!(
+            problems[1],
+            "Third-party updates could not be checked in full: Chocolatey could not reach the package source packages.example.com."
+        );
+
+        let v = build_inventory(
+            RawScan::default(),
+            None,
+            OutdatedScan {
+                packages: Vec::new(),
+                not_found: Vec::new(),
+                answer: Answer::NotInstalled,
+            },
+        );
+        assert_eq!(v["scans"]["software"]["state"], "absent");
+        assert!(
+            scan_problems(&v).is_empty(),
+            "a device without Chocolatey is nothing to report"
+        );
+    }
+
+    #[test]
+    fn search_errors_leave_out_the_process() {
+        let e = anyhow::anyhow!("PowerShell exited with code 1: Exception from HRESULT: 0x8024402C");
+        assert_eq!(search_error(&e), "Exception from HRESULT: 0x8024402C");
+        let e = anyhow::anyhow!("PowerShell did not finish within 1800 seconds");
+        assert_eq!(search_error(&e), "PowerShell did not finish within 1800 seconds");
     }
 
     #[test]

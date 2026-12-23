@@ -28,6 +28,10 @@ import (
 // softwareFailureDays is how long a failure is listed when nothing tries the package again.
 const softwareFailureDays = 14
 
+// softwareReasonMax is the longest job error shown as a reason. Why an existing Chocolatey is not used comes with the
+// commands that repair it, which are worth nothing cut short.
+const softwareReasonMax = 1000
+
 type swFailure struct {
 	DeviceID   int64     `json:"device_id"`
 	DeviceName string    `json:"device_name"`
@@ -104,7 +108,7 @@ func softwareFailureReason(pkg, status, jobErr, output, agentVersion string) str
 	case status == "timeout":
 		return "It ran longer than its time limit and was stopped."
 	case strings.Contains(jobErr, chocoBlockedError):
-		return clipText(jobErr, 500) // the agent could not put out-of-step packages back in step: it says which
+		return clipText(jobErr, softwareReasonMax) // the agent could not put out-of-step packages back in step: it says which
 	}
 	if reason, _ := chocoOutOfStep(output); reason != "" {
 		return reason
@@ -113,7 +117,7 @@ func softwareFailureReason(pkg, status, jobErr, output, agentVersion string) str
 		return f
 	}
 	if jobErr != "" {
-		return clipText(jobErr, 500)
+		return clipText(jobErr, softwareReasonMax)
 	}
 	return "The job failed without saying why."
 }

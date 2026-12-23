@@ -29,6 +29,9 @@ pub async fn scan(ctx: &JobCtx) -> JobResult {
         Ok(data) => {
             let missing = data["missing"].as_array().map(Vec::len).unwrap_or(0);
             ctx.reporter.line(&format!("{missing} updates are missing."));
+            for problem in crate::updates::scan_problems(&data) {
+                ctx.reporter.line(&problem);
+            }
             JobResult::done(Outcome::success().with_result(json!({ "missing": missing })))
         }
         Err(e) => JobResult::failed(format!("the scan failed: {e:#}")),
