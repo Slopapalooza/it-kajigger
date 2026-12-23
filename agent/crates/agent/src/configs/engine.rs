@@ -33,6 +33,7 @@ pub(super) mod firewall_watch;
 mod report;
 mod stage3;
 pub use firewall_watch::{restore_firewall, watch_firewall, Looked, Way};
+pub(super) use report::may_be_secret;
 #[allow(unused_imports)]
 pub use stage3::{blocks_agent, blocks_dhcp, generate_password, restart_due, rule_name, verify_self_signed};
 
@@ -603,7 +604,7 @@ impl Pass<'_> {
                 .find(|r| r.same_place(&d.path, d.name.as_deref()) && r.prior == Prior::Unrestorable)
                 .map(|r| {
                     format!(
-                        "the earlier value of {} could not be kept (too large, or of another type); removing this configuration deletes it",
+                        "the earlier value of {} could not be kept (too large, of another type, or possibly a secret); removing this configuration deletes it",
                         r.name.as_deref().unwrap_or(&r.path)
                     )
                 });

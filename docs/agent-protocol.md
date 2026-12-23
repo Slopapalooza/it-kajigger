@@ -216,6 +216,17 @@ sealed like it. The key of a computer that waits is not one of them until an app
   completes. Without another installation the file stays, because nothing of the agent is left to delete it, but after
   30 days the server accepts the key in it for nothing. If the server does not confirm (it cannot be reached within 20
   seconds, is older, or does not know the key), nothing is left, and a technician decides about a new installation.
+- When it left the key, the uninstall also keeps the record of what configurations changed on the computer (16.32), which
+  it does not undo, in `configurations-kept.json` in the same folder: with the server, the machine ID, and the device ID of
+  the key, and without anything that may be a secret. An installation that found no key it may use, and replaces no other
+  installation, deletes the file. Otherwise the agent takes the record up at its first pass, which waits for an approved
+  `welcome`, if server, machine ID, and device ID are the same, and deletes the file. So
+  - a computer that waits keeps the file unused, and goes on with it once it is accepted;
+  - a rejected one keeps it unused, too, for an installation that is accepted after all, until the agent is uninstalled;
+  - one that became another device, or a separate one, deletes it and starts with an empty record;
+  - so does an agent that has changed something already.
+
+  An agent up to 0.1.43 leaves the file alone. A computer without one starts with an empty record.
 - `uninstall --forget` leaves no file and does not call the server; use it on a computer that becomes a disk image or
   goes to someone else. An uninstall the server orders does the same.
 - After a reset of Windows, a new disk, or a reinstall with an older agent there is no proof. A technician decides if the
@@ -1499,7 +1510,8 @@ itkj-agent install --server <url> --deploy <ID>      Install to %ProgramFiles%\I
                                                       --token <kje_...> in place of --deploy for an enrollment token.
 itkj-agent uninstall [--forget]                       Stop and remove the service, tray autostart, and data. The device's key stays
                                                       in one file, for administrators only, and proves for 30 days that a new
-                                                      installation is the same device (section 1.1). --forget leaves no file.
+                                                      installation is the same device (section 1.1). What configurations
+                                                      changed stays, and so does the record of it. --forget leaves no file.
 itkj-agent service                                    Entry point used by the Windows service manager.
 itkj-agent run --server <url> [--deploy <ID> | --token <kje_...>] [--data-dir <dir>] [--safe]
                                                           Run in the foreground (development).
@@ -4456,8 +4468,8 @@ profiles), per user for user scope, plus the `once` writes it made.
   type writes, 16.7) of at most 1 KiB (for a list subkey: at
   most 1,000 such values). Anything else (a user can put a huge value in their own hive) is recorded as
   `unrestorable`: undo then deletes the value (or empties the list subkey), and the item carries the warning `the
-  earlier value of <name> could not be kept (too large, or of another type); removing this configuration deletes
-  it`, prefixed with the account for user scope.
+  earlier value of <name> could not be kept (too large, of another type, or possibly a secret); removing this
+  configuration deletes it`, prefixed with the account for user scope.
 - In a user's hive the agent opens each key one step at a time without following registry links, and refuses a key
   that is a link, so a user cannot point its writes at a key of the machine's.
 
@@ -4478,6 +4490,10 @@ profiles), per user for user scope, plus the `once` writes it made.
   can no longer undo earlier changes); if it cannot be set aside, nothing runs. One that cannot be read for another
   reason (in use, say) is never replaced: no pass runs, every item is reported `failed` with `detail` saying so, and
   the agent tries to read it again a minute later.
+- **After an uninstall** (section 1.1) the ledger is kept for the same device, but not what may be a secret: the random key
+  and the HMACs of the Wi-Fi keys (the networks count as not confirmed, so the next pass asks the server for the password
+  and sets them again), and values from before whose name or text says that they may be one, by the rules for a detail
+  (16.38). These become `unrestorable`. Unfinished rotations settle as after a restart (16.21).
 - Drift corrections count toward `contested` (16.34) separately for each user in user scope, so three users who each
   change their own value once do not make a key contested.
 

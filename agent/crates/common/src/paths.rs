@@ -228,9 +228,13 @@ impl Paths {
         self.data_dir.join("jit-state.json")
     }
     /// The configurations ledger (protocol section 16.32): what configurations changed and what was there before. No
-    /// secrets.
+    /// passwords, but values that were there before can be anything.
     pub fn configurations_file(&self) -> PathBuf {
         self.data_dir.join("configurations.json")
+    }
+    /// The ledger an uninstall kept for an installation that follows, without anything secret.
+    pub fn kept_configurations_file(&self) -> PathBuf {
+        self.data_dir.join("configurations-kept.json")
     }
     /// The SNMP trap relay's settings as the server last sent them, and the firewall rule made for them. Not secret.
     /// Help requests each account sent in the last hour, so a restart does not reset the limit.

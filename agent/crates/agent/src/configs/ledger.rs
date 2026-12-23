@@ -2,8 +2,9 @@
 //! configuration can be undone and a changed value told apart from one the agent wrote.
 //!
 //! It is kept in the agent's data folder (SYSTEM and Administrators only) and written before each change it
-//! records, with `confirmed: false`, and again once the change is made. It holds no secret: a Wi-Fi key is kept only
-//! as an HMAC under a random key of the ledger's own.
+//! records, with `confirmed: false`, and again once the change is made. It holds no password: a Wi-Fi key is kept only
+//! as an HMAC under a random key of the ledger's own. A value that was there before can be anything, so an uninstall
+//! keeps the ledger without the ones that may be a secret ([`super::kept`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;

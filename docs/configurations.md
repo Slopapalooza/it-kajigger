@@ -48,7 +48,7 @@ A configuration has a section for each kind of setting. A section it does not co
 | Security | **Features and services** | Windows optional features on or off, and how services start and whether they run. Services Windows and IT-Kajigger need are refused. | One | The device |
 | Advanced | **Group Policy settings** | Any Group Policy setting by its name, Enabled or Disabled, with the options its template offers, from Microsoft's templates or a software vendor's (below). Settings another section covers are refused with that section's name. | Up to 50 sets of up to 200 settings | The device or each user |
 | Advanced | **Registry values** | Values to set or delete, in the device's hive or each user's, for what no other section covers. Places other sections own, and the ones Windows sign-in, the antivirus, the firewall, and IT-Kajigger depend on, are refused. | Up to 50 sets of up to 100 values | The device or each user |
-| Advanced | **Check and fix scripts** | A PowerShell check that runs every hour or day on the device by itself, and a fix that runs only when the check fails. Removing it undoes nothing. | Up to 50 | The device (as SYSTEM) or each signed-in user |
+| Advanced | **Check and fix scripts** | A PowerShell check that runs every hour or day on the device by itself, and a fix that runs only when the check fails. Removing it undoes nothing. These scripts get no custom fields; scripts that run as jobs do. | Up to 50 | The device (as SYSTEM) or each signed-in user |
 
 Each section needs an agent that supports it; sections after the first three come with later agent releases, and a
 device whose agent does not support a section shows it as **Agent too old**.
@@ -256,6 +256,22 @@ from a configuration, such as one network, undoes only that part. Some things st
 - a local admin password: the account stays, with its last password kept here, and is no longer rotated;
 - members a Local groups part removed are not added back, so nobody regains administrator rights unnoticed;
 - folders OneDrive already backed up stay in OneDrive, and the default printer stays.
+
+**Uninstalling the agent leaves configurations in place.** Everything they set stays on the computer, including firewall
+rules and the local admin account. To undo them, take them off the device first and wait until its **Configurations** tab
+no longer lists them.
+
+An agent that is installed again and recognized as the same device goes on with them: it keeps them applied, rotates the
+password, and can still undo them. The one exception is an earlier value that may have been a secret, such as a stored
+password: undoing deletes the setting instead of putting that value back.
+
+The new agent does not know what the one before it changed if that one was uninstalled from IT-Kajigger or with
+`--forget`, or if the computer becomes another device. A local admin account it finds there then counts as someone else's,
+and the part fails unless **Manage an existing account of this name** is on.
+
+When you **accept** a computer as an existing device, the results of the computer before are cleared, and each part counts
+as not reported until the accepted one reports. The stored local admin password is that of the computer before until the accepted
+one rotates it.
 
 ## What each device shows
 

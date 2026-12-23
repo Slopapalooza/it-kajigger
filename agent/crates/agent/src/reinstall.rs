@@ -9,6 +9,8 @@
 //! for 30 days by the server's clock. When the server does not confirm that, no file is written. The installation that
 //! follows uses the file only on the computer it was written on, under the name it had (a copy made from a disk image
 //! gets a name of its own), and the first one that completes deletes it whatever it holds.
+//!
+//! What configurations changed on the computer is kept beside it, for the same device ([`crate::configs::kept`]).
 
 use anyhow::{Context, Result};
 use kajigger_common::files::write_json_atomic;
@@ -113,8 +115,13 @@ pub fn kept(paths: &Paths, server: &ServerUrl) -> Option<Secret> {
 }
 
 /// Removes what an uninstall left, once the installation has a configuration of its own. Not before: an installation
-/// that is refused (a mistyped deployment ID) is started again, and still has to prove which device this is.
-pub fn discard(paths: &Paths) {
+/// that is refused (a mistyped deployment ID) is started again, and still has to prove which device this is. The record of
+/// configurations stays for an installation that may be the same device (`proves`: it has the key an uninstall left, or
+/// replaces another installation): only the server's answer to the running agent tells.
+pub fn discard(paths: &Paths, proves: bool) {
+    if !proves {
+        crate::configs::kept::discard(&paths.kept_configurations_file());
+    }
     let file = paths.reinstall_file();
     match std::fs::remove_file(&file) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
@@ -225,9 +232,15 @@ mod tests {
         assert_eq!(key.expect("kept").expose(), "kjd_42_ended");
         // Still there for an installation that was refused and starts again; gone after one that completed.
         assert!(kept_at(&paths, &server, &here("guid", "PC-1", 1000 * day)).is_some());
-        discard(&paths);
-        discard(&paths);
+        let record = paths.kept_configurations_file();
+        std::fs::write(&record, b"{}").expect("write");
+        discard(&paths, true);
+        discard(&paths, true);
         assert!(kept_at(&paths, &server, &here("guid", "PC-1", 1000 * day)).is_none());
+        // What configurations changed waits for the server's answer, unless this cannot be the same device.
+        assert!(record.exists());
+        discard(&paths, false);
+        assert!(!record.exists());
 
         for (why, server, here) in [
             (

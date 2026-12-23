@@ -9,6 +9,7 @@
 pub mod desires;
 pub mod desires3;
 pub mod engine;
+pub mod kept;
 pub mod ledger;
 mod reach;
 pub mod readonly;
@@ -65,6 +66,8 @@ pub const SAFE_MODE_DETAIL: &str = "skipped: agent is in safe mode";
 /// The configurations of the running agent.
 pub struct Configs {
     ledger_path: PathBuf,
+    /// Where an uninstall kept the ledger of the agent before.
+    kept_path: PathBuf,
     /// `None` while the ledger file cannot be read: then nothing runs, and nothing is saved over the file.
     ledger: Arc<Mutex<Option<Ledger>>>,
     system: Arc<dyn System + Send + Sync>,
@@ -240,6 +243,7 @@ impl Configs {
             .unwrap_or_default();
         Configs {
             ledger_path,
+            kept_path: paths.kept_configurations_file(),
             ledger: Arc::new(Mutex::new(ledger)),
             system,
             run_lock: tokio::sync::Mutex::new(()),
@@ -338,6 +342,10 @@ impl Configs {
             }
         }
         let _one = self.run_lock.lock().await;
+        if let Err(e) = self.take_up_kept(core).await {
+            self.publish(core, engine::skipped_reports(&section.items, None, &unreadable_detail(&e))).await;
+            return;
+        }
         let Ok(permit) = core.safe.authorize("apply configurations") else {
             let reports = {
                 let slot = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
@@ -373,13 +381,8 @@ impl Configs {
             let ledger = match loaded(&mut slot, &path) {
                 Ok(l) => l,
                 Err(e) => {
-                    let detail = clean_text(
-                        &format!("the configurations record on this device cannot be read right now ({e}); nothing is changed until it can"),
-                        300,
-                        false,
-                    );
                     return engine::Outcome {
-                        reports: engine::skipped_reports(&items, None, &detail),
+                        reports: engine::skipped_reports(&items, None, &unreadable_detail(&e)),
                         ..Default::default()
                     };
                 }
@@ -411,6 +414,22 @@ impl Configs {
         self.ask_trays(outcome.tray);
         self.publish(core, outcome.reports).await;
         self.restart_check(core).await;
+    }
+
+    /// Goes on with the ledger an uninstall kept, if there is one for the device this agent is now ([`kept`]).
+    async fn take_up_kept(&self, core: &Arc<Core>) -> Result<(), String> {
+        let (server, device_id) = {
+            let config = core.config();
+            (config.server.clone(), config.device_id)
+        };
+        let (ledger, path, file) = (self.ledger.clone(), self.ledger_path.clone(), self.kept_path.clone());
+        tokio::task::spawn_blocking(move || {
+            let mut slot = ledger.lock().unwrap_or_else(|e| e.into_inner());
+            let machine_id = || crate::platform::machine_id().unwrap_or_default();
+            kept::take_up(&mut slot, &path, &file, &server, device_id, &machine_id)
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()))
     }
 
     /// Asks users' trays what the pass left for them (16.23, 16.24); the answers reach the next pass.
@@ -673,6 +692,15 @@ impl Configs {
             core.send_inventory(&[Section::Configurations]).await;
         }
     }
+}
+
+/// The detail of items while the ledger cannot be read.
+fn unreadable_detail(e: &str) -> String {
+    clean_text(
+        &format!("the configurations record on this device cannot be read right now ({e}); nothing is changed until it can"),
+        300,
+        false,
+    )
 }
 
 /// The ledger, read now if it could not be read before. An error leaves the slot empty: the caller runs nothing.

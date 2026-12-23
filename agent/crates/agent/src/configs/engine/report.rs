@@ -1156,8 +1156,13 @@ const SECRET_WORDS: [&str; 9] = [
 ];
 
 fn secret_name(d: &Desire) -> Secret {
-    let last = d.path.rsplit('\\').next().unwrap_or("").to_lowercase();
-    let name = value_name(d).to_lowercase();
+    named_secret(&d.path, d.name.as_deref())
+}
+
+/// `name`: `None` for a key that is written as a whole.
+fn named_secret(path: &str, name: Option<&str>) -> Secret {
+    let last = path.rsplit('\\').next().unwrap_or("").to_lowercase();
+    let name = name.map_or_else(|| last.clone(), str::to_lowercase);
     if name == "pin" || SECRET_WORDS.iter().any(|w| name.ends_with(w)) {
         Secret::All
     } else if name.ends_with("key") || SECRET_WORDS.iter().any(|w| name.contains(w) || last.contains(w)) {
@@ -1192,6 +1197,23 @@ fn data_text(data: &RegData, secret: &Secret) -> Option<String> {
             number(u64::from_le_bytes(bytes))
         }
         RegData::Raw { .. } => None,
+    }
+}
+
+/// Whether a value may be a secret: one a detail does not show, and binary data and lists of texts by the same rules.
+pub(in crate::configs) fn may_be_secret(path: &str, name: Option<&str>, data: &RegData) -> bool {
+    let secret = named_secret(path, name);
+    match data {
+        // REG_MULTI_SZ: every text, not only the first.
+        RegData::Raw { ty: 7, hex } => {
+            let texts = super::hex_decode(hex).map(|b| {
+                let units: Vec<u16> = b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+                String::from_utf16_lossy(&units)
+            });
+            secret != Secret::No || texts.is_none_or(|t| t.split('\0').any(secret_text))
+        }
+        RegData::Raw { ty, .. } if ![2, 11].contains(ty) => secret != Secret::No,
+        _ => data_text(data, &secret).is_none(),
     }
 }
 

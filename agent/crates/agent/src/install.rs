@@ -720,6 +720,7 @@ mod imp {
         // The installation this one replaces: its keys prove that this is the device the server knows (section 1.1).
         let previous = AgentConfig::load(&paths).ok().flatten();
         let kept = crate::reinstall::kept(&paths, &server);
+        let proves = previous.is_some() || kept.is_some();
         let proof = crate::reinstall::proof(previous.as_ref(), &server, kept);
         // The server this device used before (B-21): a pin for it is kept when enrolling fails for a moment.
         let previous_server = previous.map(|c| c.server);
@@ -781,7 +782,7 @@ mod imp {
             }
         }
         config.save(&paths)?;
-        crate::reinstall::discard(&paths);
+        crate::reinstall::discard(&paths, proves);
         // Before the service starts and checks them.
         hand_to_administrators(&paths);
 
@@ -815,8 +816,8 @@ mod imp {
     }
 
     /// `itkj-agent uninstall`: reverses everything `install` did. Unless `forget`, the server ends the device's key, and
-    /// the key stays in one file only administrators can read: for 30 days an agent installed again proves with it that
-    /// it is the same device.
+    /// the key stays in a file only administrators can read: for 30 days an agent installed again proves with it that
+    /// it is the same device. The record of what configurations changed stays beside it: an uninstall does not undo them.
     pub fn uninstall(forget: bool) -> Result<()> {
         require_elevation()?;
         let paths = Paths::resolve(None);
@@ -928,19 +929,38 @@ mod imp {
         let ended = config
             .filter(|c| !c.approved_keys().is_empty())
             .map(|c| (end_key(&c), c.server));
+        // Read before the folder goes.
+        let record = match &ended {
+            Some((Ok(key), _)) => crate::configs::kept::read(&paths, key),
+            _ => Ok(None),
+        };
         if paths.data_dir.exists() {
             if let Err(e) = std::fs::remove_dir_all(&paths.data_dir) {
                 problems.push(format!("could not remove {}: {e}", paths.data_dir.display()));
             }
         }
         if let Some((ended, server)) = ended {
-            match ended.and_then(|key| keep_key(&paths, &server, &key)) {
-                Ok(()) => println!(
-                    "Installed again on this computer within 30 days, the agent is recognized as the same device. The key it proves \
-                     that with is in {}, for administrators only; the server accepts it for nothing else, and not at all after \
-                     30 days. The next installation deletes the file. Without one it stays, and you can delete it.",
-                    paths.reinstall_file().display()
-                ),
+            match ended.and_then(|key| keep_key(&paths, &server, &key).map(|()| key)) {
+                Ok(key) => {
+                    println!(
+                        "Installed again on this computer within 30 days, the agent is recognized as the same device. The key it proves \
+                         that with is in {}, for administrators only; the server accepts it for nothing else, and not at all after \
+                         30 days. The next installation deletes the file. Without one it stays, and you can delete it.",
+                        paths.reinstall_file().display()
+                    );
+                    match record.map_err(|e| anyhow!(e)).and_then(|r| keep_record(&paths, &server, &key, r)) {
+                        Ok(true) => println!(
+                            "What configurations changed on this computer stays as it is. The record of it is in {}, for an agent \
+                             that is installed again and recognized.",
+                            paths.kept_configurations_file().display()
+                        ),
+                        Ok(false) => {}
+                        Err(e) => println!(
+                            "What configurations changed on this computer stays as it is, but the record of it was not kept ({e:#}), \
+                             so an agent installed again cannot undo it."
+                        ),
+                    }
+                }
                 Err(e) => println!(
                     "Nothing was kept to recognize this device by ({e:#}). A technician may have to confirm a new installation."
                 ),
@@ -996,6 +1016,20 @@ mod imp {
         // Whichever administrator installs next trusts the folder.
         hand_to_administrators(paths);
         Ok(())
+    }
+
+    /// Leaves the record of what configurations changed beside the key ([`crate::configs::kept`]). `false` when there is
+    /// nothing to keep.
+    fn keep_record(
+        paths: &Paths,
+        server: &ServerUrl,
+        ended: &Secret,
+        record: Option<crate::configs::ledger::Ledger>,
+    ) -> Result<bool> {
+        let Some(record) = record else { return Ok(false) };
+        crate::configs::kept::keep(paths, server, ended, record)?;
+        hand_to_administrators(paths);
+        Ok(true)
     }
 
     /// Used by the `uninstall_agent` job, which removes a device's record: the service cannot delete itself

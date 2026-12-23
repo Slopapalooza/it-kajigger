@@ -1473,6 +1473,7 @@ fn a_ledger_that_cannot_be_read_now_is_tried_again_and_never_replaced() {
 }
 
 mod firewall_profiles;
+mod kept;
 mod report;
 mod stage2;
 mod firewall_watch;
