@@ -69,8 +69,18 @@ func (f *enrollFixture) inUse(machine, host string, extra map[string]any) enroll
 		f.t.Fatalf("the first connection: HTTP %d", status)
 	}
 	_ = a.ws.CloseNow()
-	f.wait("the device to go offline", func() bool { return !f.m.hub.online(dev.DeviceID) })
+	f.offline(dev.DeviceID)
 	return dev
+}
+
+// offline waits until a closed connection is written to the database too, which sets the last contact once more.
+func (f *enrollFixture) offline(device int64) {
+	f.t.Helper()
+	f.wait("the device to go offline", func() bool {
+		online := true
+		_ = f.m.a.DB.QueryRow(f.ctx, `select online from devices where id = $1`, device).Scan(&online)
+		return !online && !f.m.hub.online(device)
+	})
 }
 
 // silent makes a device's last contact an hour old. Until two minutes after it, a computer with another host name is

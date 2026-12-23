@@ -371,7 +371,9 @@ func TestFirstRunRestoreClosesThePage(t *testing.T) {
 		t.Errorf("the restored server started with the page %v", got)
 	}
 
-	// Another restore is refused, also when the database has no accounts.
+	// Another restore is refused, also when the database has no accounts. Its backup is a later one: backup folders are
+	// named after the second.
+	u.clock = func() time.Time { return time.Now().Add(time.Minute) }
 	_, archive := newServer(t, u, "1.2.0")
 	firstRunRequest(t, u, "first-again", release.PhaseRestore, upload(t, u, archive), oldServerKey)
 	u.poll(context.Background())
