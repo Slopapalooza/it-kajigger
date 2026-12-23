@@ -453,6 +453,8 @@ function agreementRow(a: Row): Row {
     ...rest, client_name: clientName(a.client_id), starts_on: D(a.starts_on), ends_on: D(a.ends_on), next_bill_on: D(a.next_bill_on), last_billed_on: D(a.last_billed_on),
     device_count: devices.filter((d) => d.client_id === a.client_id).length, contact_count: contacts.filter((c) => c.client_id === a.client_id && !c.archived_at).length,
     period_amount: money(periodCents(a)), invoice_count: invoices.filter((i) => i.agreement_id === a.id).length,
+    invoiced_through: a.last_billed_on ? D(addDays(a.next_bill_on, -1)) : null,
+    still_covering: a.status === "ended" && a.covers_time && !!a.ends_on && a.ends_on > today() && (a.next_bill_on ?? a.starts_on) <= a.ends_on,
   };
 }
 function agreementDetail(a: Row) {
@@ -674,7 +676,7 @@ function unbilled(clientId: number | null, resolvedOnly: boolean) {
       status: t?.status ?? null, resolved: !!t && ["resolved", "closed"].includes(t.status), minutes, hours: Math.round(hours * 100) / 100,
       hourly_rate: rateOf(clientId), rate: hours ? Math.round((money(amount) / hours) * 100) / 100 : 0, amount: money(amount),
       last_worked_at: gs.flatMap((g) => g.entries).map((e) => e.started_at).sort().pop() ?? null,
-      entry_ids: gs.flatMap((g) => g.entries.map((e) => e.id)).sort((a, b) => a - b),
+      entry_ids: gs.flatMap((g) => g.entries.map((e) => e.id)).sort((a, b) => a - b), bill_by_hand: false,
       work_types: parts.map((p) => ({ ...p, hours: p.hours.toFixed(2), rate: p.rate.toFixed(2), amount: money(p.amount).toFixed(2) })),
     };
   });
@@ -1011,10 +1013,11 @@ export function register() {
   get("/billing/agreements", (c) => {
     const status = c.query.get("status");
     const cid = Number(c.query.get("client_id")) || null;
-    const rows = agreements.filter((a) => (!status || a.status === status) && (!cid || a.client_id === cid)).map(agreementRow);
+    const rows = agreements.filter((a) => (!status || a.status === status) && (!cid || a.client_id === cid)).map(agreementRow)
+      .filter((a) => c.query.get("still_covering") !== "1" || a.still_covering);
     const active = rows.filter((a) => a.status === "active");
     const perMonth = (a: Row) => a.period_amount / (a.frequency === "quarterly" ? 3 : a.frequency === "annual" ? 12 : 1);
-    return { ...list(rows, without(c, "status"), { search: ["name", "client_name"], defaultSort: "client_name" }), active_count: active.length, monthly_amount: Math.round(active.reduce((n, a) => n + perMonth(a), 0) * 100) / 100 };
+    return { ...list(rows, without(c, "status", "still_covering"), { search: ["name", "client_name"], defaultSort: "client_name" }), active_count: active.length, still_covering_count: rows.filter((a) => a.still_covering).length, monthly_amount: Math.round(active.reduce((n, a) => n + perMonth(a), 0) * 100) / 100 };
   });
   get("/billing/agreements/:id", (c) => agreementDetail(find(agreements, c.params.id!, "agreement")));
   get("/billing/agreements/:id/preview", (c) => {
@@ -1218,6 +1221,7 @@ export function register() {
     billing: { card_enabled: settings.card_enabled, ach_enabled: settings.ach_enabled, card_fee_enabled: settings.card_fee_enabled, stripe_configured: settings.stripe_configured },
     review: { client: null, vendor: null },
     connection: { company: "", connected_at: null, connected_by: "", last_pass_at: null, last_error: "", qbwc_at: null },
+    company: null, new_company: null,
   }));
   get("/accounting/records", () => ({ items: [], total: 0 }));
   get("/accounting/catalog", () => ({ items: [], total: 0 }));

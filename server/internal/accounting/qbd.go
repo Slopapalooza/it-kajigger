@@ -49,6 +49,7 @@ type qbdSession struct {
 	steps    int
 	catalog  bool
 	lastErr  string
+	file     string // the company file this session may work with (checkFile)
 	majorVer int
 	rv       *resolver
 }
@@ -168,7 +169,7 @@ func (m *module) qbwc(w http.ResponseWriter, r *http.Request) {
 		ticket, status := m.qbdAuthenticate(ctx, call.StrUserName, call.StrPassword)
 		soapReply(w, method, "<string>"+esc(ticket)+"</string><string>"+esc(status)+"</string>")
 	case "sendRequestXML":
-		soapReply(w, method, esc(m.qbdSend(ctx, call.Ticket, call.QBXMLMajorVers)))
+		soapReply(w, method, esc(m.qbdSend(ctx, call.Ticket, call.StrCompanyFileName, call.QBXMLMajorVers)))
 	case "receiveResponseXML":
 		soapReply(w, method, fmt.Sprint(m.qbdReceive(ctx, call.Ticket, call.Response, call.HResult, call.Message)))
 	case "connectionError":
@@ -345,7 +346,7 @@ func qbxml(major int, body string) string {
 	return `<?xml version="1.0" encoding="utf-8"?><?qbxml version="` + ver + `"?><QBXML><QBXMLMsgsRq onError="continueOnError">` + body + `</QBXMLMsgsRq></QBXML>`
 }
 
-func (m *module) qbdSend(ctx context.Context, ticket string, major int) string {
+func (m *module) qbdSend(ctx context.Context, ticket, file string, major int) string {
 	s := sessions.get(ticket)
 	if s == nil {
 		return ""
@@ -353,6 +354,10 @@ func (m *module) qbdSend(ctx context.Context, ticket string, major int) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.majorVer = major
+	if err := m.checkFile(ctx, s, file); err != nil {
+		s.lastErr = err.Error()
+		return ""
+	}
 	step := s.next
 	s.next = nil
 	if step == nil {
