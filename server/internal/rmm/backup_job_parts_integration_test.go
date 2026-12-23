@@ -256,14 +256,21 @@ func TestBackupJobsWithOneName(t *testing.T) {
 // the failures around it are in a row.
 func TestBackupJobsUnrecognized(t *testing.T) {
 	l := newBackupLab(t)
-	id := l.monitor("Protection plan", byEmail("acronis"))
-	l.email(id, "[Backup failed] Device: PC-07 Plan: Servers", "", 5*time.Hour)
-	l.email(id, "[Malware is detected and blocked] Device: PC-07 Plan: Servers", "Severity: Warning\nThe file was successfully quarantined.", 4*time.Hour)
-	l.expect("a message about malware", id, "failed", true, "PC-07 (Servers) failed")
-	l.email(id, "[Backup succeeded] Device: PC-07 Plan: Servers", "", 3*time.Hour)
-	l.expect("a good backup", id, "ok", false, "")
-	l.email(id, "[Malware is detected and blocked] Device: PC-07 Plan: Servers", "", 2*time.Hour)
-	l.expect("without a failure", id, "warning", false, "PC-07 (Servers) finished with warnings")
+	var id int64
+	for _, alert := range []string{"%s Device: PC-07 Plan: Backup to cloud", "[%s] Device: PC-07 Plan: Backup to cloud"} {
+		id = l.monitor("Protection plan", byEmail("acronis"))
+		send := func(name, body string, ago time.Duration) { l.email(id, fmt.Sprintf(alert, name), body, ago) }
+		send("Backup failed", "", 6*time.Hour)
+		send("Malware is detected and blocked", "Severity: Warning\nThe file was successfully quarantined.", 5*time.Hour)
+		l.expect(alert+": a message about malware", id, "failed", true, "PC-07 (Backup to cloud) failed")
+		send("Patches installed successfully", "", 4*time.Hour)
+		send("Backup validation succeeded", "", 4*time.Hour)
+		l.expect(alert+": patches and a validation", id, "failed", true, "PC-07 (Backup to cloud) failed")
+		send("Backup succeeded", "", 3*time.Hour)
+		l.expect(alert+": a good backup", id, "ok", false, "")
+		send("Malware is detected and blocked", "", 2*time.Hour)
+		l.expect(alert+": without a failure", id, "warning", false, "PC-07 (Backup to cloud) finished with warnings")
+	}
 
 	// A monitor for one job counts messages that name no job.
 	settings := byEmail("veeam_br")

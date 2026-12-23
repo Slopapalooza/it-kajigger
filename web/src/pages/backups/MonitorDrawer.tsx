@@ -500,7 +500,7 @@ function RuleEditor({ m, channel, preset }: { m: BackupMonitor; channel: "email"
       {list("running", "Running when", "any rule matches (a start, not a result)", "border-blue-200 bg-blue-50/30")}
       {list("success", "Success when", "any rule matches", "border-emerald-200 bg-emerald-50/40")}
       <div className="grid gap-3 sm:grid-cols-2">
-        <label className="block text-[13px]"><span className="font-medium text-ink-700">When no rule matches</span>
+        <label className="block text-[13px]"><span className="inline-flex items-center gap-1 font-medium text-ink-700">When no rule matches<HelpTip>A warning counted this way does not end a failure: the message does not say that the backup ran.</HelpTip></span>
           <Select className="mt-1" value={rs.otherwise || "warning"} onChange={(e) => setRs({ ...rs, otherwise: e.target.value })}>
             <option value="warning">Count it as a warning</option><option value="failed">Count it as a failure</option><option value="ignore">Skip it</option>
           </Select>

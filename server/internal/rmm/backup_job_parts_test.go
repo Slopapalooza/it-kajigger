@@ -67,6 +67,7 @@ var backupWordings = []struct{ source, failure, failureBody, success, successBod
 	{"proxmox_bs", "Garbage Collect Datastore 'store1' failed", "Datastore: store1\n\nGarbage collection failed: no space", "Garbage Collect Datastore 'store1' successful",
 		"Datastore: store1\nTask ID:   UPID:pbs"},
 	{"acronis", "[Backup did not start] Device: PC-07 Plan: Servers", "", "[Backup succeeded] Device: PC-07 Plan: Servers", ""},
+	{"acronis", "Backup failed Device: PC-07 Plan: Backup to cloud", "", "Backup succeeded Device: PC-07 Plan: Backup to cloud", ""},
 	{"datto", "Backup alert", "We were unable to backup SERVER01 from your account. The last screenshot verification succeeded for SERVER01.", "Backup alert", "Backup succeeded: backup of SERVER01"},
 	{"datto", "Screenshot verification succeeded for SERVER01", "Host: SERVER01\n\nThe last backup failed.", "Backup alert", "Backup succeeded: backup of SERVER01"},
 	{"datto", "Backup alert", "The backup of SERVER01 failed.\nThe last screenshot verification succeeded for SERVER01.", "Backup alert", "Backup completed: backup of SERVER01"},
@@ -105,8 +106,6 @@ func TestBackupOtherSuccesses(t *testing.T) {
 		{"datto", "Unable to back up FS01", "Backup warning", "Host: FS01"},
 		{"synology", "Backup task Office on NAS01 failed", "Integrity check of backup task Office on NAS01 completed", ""},
 		{"synology", "Backup task Office on NAS01 failed", "NAS01", "Version rotation of backup task Office has completed"},
-		{"acronis", "[Backup failed] Device: PC-07 Plan: Servers", "[Malware is detected and blocked] Device: PC-07 Plan: Servers", "Severity: Warning\nThe file was successfully quarantined."},
-		{"acronis", "[Backup failed] Device: BACKUP-1 Plan: Backup to cloud", "[Patches installed successfully] Device: BACKUP-1 Plan: Backup to cloud", ""},
 		{"veeam_br", "[Failed] SQL (2019) (3 objects) 1 failed", "[Success] SQL (2022) (3 objects)", ""},
 	} {
 		rs := backupSourceByKey[c.source].Email
@@ -118,23 +117,62 @@ func TestBackupOtherSuccesses(t *testing.T) {
 			t.Errorf("%s: %q (%s) ends the failure of %q", c.source, c.subject, other.Reason, c.failure)
 		}
 	}
-	// What says that the backup succeeded still does.
-	for subject, body := range map[string]string{
-		"[Backup succeeded] Device: PC-07 Plan: Servers": "",
-		"[Success] Device: PC-07 Plan: Servers":          "",
-		"[Activity ended] Device: PC-07 Plan: Servers":   "Backup plan 'Servers' completed successfully.",
-		"PC-07 Servers": "Result: success",
-		"Successful backup Device: PC-07 Plan: Servers":   "",
-		"[Backup] Device: PC-07 Plan: Servers, succeeded": "The backup was successful.",
+}
+
+// TestBackupAcronisAlerts: one address gets alerts of every kind for a device and plan, and the plan or the device can be
+// called "Backup". Only what says how the backup went counts for it, with and without brackets around the alert's name.
+func TestBackupAcronisAlerts(t *testing.T) {
+	rs := backupSourceByKey["acronis"].Email
+	places := []string{" Device: PC-07 Plan: Servers", " Device: PC-07 Plan: Backup to cloud", " Device: BACKUP-1 Plan: Backup plan servers", " Device: Backup Plan: Backup"}
+	for _, c := range []struct{ status, name, body string }{
+		{"success", "Backup succeeded", ""},
+		{"success", "Backup completed successfully", ""},
+		{"success", "Successful backup", ""},
+		{"success", "Success", ""},
+		{"success", "Activity ended", "Backup plan 'Servers' completed successfully."},
+		{"success", "Information", "Severity: Information\n\nThe backup was successful."},
+		{"success", "Information", "Backup of PC-07 succeeded"},
+		{"warning", "Backup succeeded with warnings", ""},
+		{"warning", "Backup succeeded", "Warnings: 3"},
+		{"warning", "Backup is waiting", ""},
+		{"warning", "Backup status is unknown", "Severity: Warning"},
+		{"warning", "Activity ended", "Severity: Warning\nThe backup completed with warnings."},
+		{"failed", "Backup failed", ""},
+		{"failed", "Backup did not start", "The last backup succeeded."},
+		{"", "Malware is detected and blocked", ""},
+		{"", "Malware is detected and blocked", "The file was successfully quarantined."},
+		{"", "Malware is detected and blocked", "Severity: Warning\nPlan: Backup\nStatus: Success"},
+		{"", "Malware scan is waiting", ""},
+		{"", "Patches installed successfully", ""},
+		{"", "Patch installation succeeded", "Severity: Warning\nBackup before the update: successful"},
+		{"", "Interaction required", "Restart the computer to finish the update."},
+		{"", "Backup validation succeeded", ""},
+		{"", "Backup validation finished with warnings", "Severity: Warning"},
+		{"", "Backup successfully validated", ""},
+		{"", "Successful backup validation", ""},
+		{"", "Validation of the backup succeeded", "Validation of the backup completed successfully."},
+		{"", "Validation of 3 backups succeeded", ""},
+		{"", "Backup replication succeeded", ""},
+		{"", "Something new", "Everything finished successfully."},
 	} {
-		if out := backupSourceByKey["acronis"].Email.evaluate(email(subject, "", body)); out.Status != "success" {
-			t.Errorf("acronis %q: %+v", subject, out)
+		for _, place := range places {
+			for _, subject := range []string{c.name + place, "[" + c.name + "]" + place, "FW: [EXTERNAL] " + c.name + place} {
+				if c.name == "Success" && strings.HasPrefix(subject, "FW:") {
+					continue // a word by itself has to be the whole name
+				}
+				out := rs.evaluate(email(subject, "", c.body))
+				if want := c.status; out.Status != nonEmpty(want, "warning") || out.unread() != (want == "") {
+					t.Errorf("%q, %q: %s, %s; want %s", subject, c.body, out.Status, out.Reason, nonEmpty(want, "not recognized"))
+				}
+			}
 		}
 	}
-	for subject, body := range map[string]string{"[Backup succeeded with warnings] Device: PC-07 Plan: Servers": "", "[Backup is waiting] Device: PC-07 Plan: Servers": "",
-		"[Backup status is unknown] Device: PC-07 Plan: Servers": "Severity: Warning"} {
-		if out := backupSourceByKey["acronis"].Email.evaluate(email(subject, "", body)); out.Status != "warning" || !out.Explicit {
-			t.Errorf("acronis %q: %+v", subject, out)
+	// A subject of one's own.
+	for subject, want := range map[string]string{"PC-07 - Backup succeeded - Servers": "success", "Acronis (Backup succeeded with warnings) PC-07": "warning",
+		"PC-07 - Backup validation succeeded": "", "PC-07 Servers": "", "PC-07 patched successfully": ""} {
+		out := rs.evaluate(email(subject, "", "The task ended successfully."))
+		if out.Status != nonEmpty(want, "warning") || out.unread() != (want == "") {
+			t.Errorf("%q: %s, %s; want %s", subject, out.Status, out.Reason, nonEmpty(want, "not recognized"))
 		}
 	}
 }

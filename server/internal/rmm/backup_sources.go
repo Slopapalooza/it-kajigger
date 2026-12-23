@@ -152,7 +152,15 @@ const (
 	dattoFailed = `unable to back ?up|backup failed|backup of (?:[^.\n]|\.\S){1,200}? failed|critical error|has not been taken`
 	dattoOther  = `(?s)\A(?:.*\b(?:` + dattoFailed + `)\b|.*?\b(warning|missed)\b|.*?\b(verification)\s+(?:failed|succeeded)\b)`
 
-	acronisSuccess = `(?:succeeded|successful(?:ly)?|success)`
+	// Acronis sends alerts about malware, patches, and validation to the same address, for the same device and plan. Its
+	// subject is the alert's name, "Device: ", and "Plan: ", where the names can contain "backup" too. So a message counts
+	// only when the alert's name, or a line of the text, begins with the backup and says how it went.
+	acronisName  = `\A\s*(?:(?:fwd?|re):\s*)*(?:[^\n:]*(?:[\])|,;-][ \t]+|[\[(]))?(?:the[ \t]+)?`
+	acronisLine  = `^\W*(?:(?:the|your)[ \t]+)?`
+	acronisJob   = `back ?ups?(?:[ \t:=-]+(?:plan|task|job|activity|status|result|is|was|has|been|(?:of|on|for)[ \t]+\S+|'[^'\n]*'|"[^"\n]*"))*`
+	acronisGood  = acronisJob + `[ \t:=-]+(?:succeeded\b|successfully[ \t]+(?:completed|finished|created)\b|(?:completed|finished|ended)[ \t]+successfully\b|success(?:ful)?` + acronisEnd + `)`
+	acronisEnd   = `[ \t]*(?:device:|[^\pL \t]|$)`
+	acronisState = acronisJob + `[ \t]+(?:is|was|has|did|status|succeeded|completed|finished|ended|cancell?ed)\b`
 )
 
 var backupSources = []*backupSource{
@@ -421,18 +429,19 @@ EXEC msdb.dbo.sp_update_job @job_name = N'{{JOB}}', @notify_level_email = 3, @no
 		Summary:  "Acronis Cyber Protect or Cyber Protect Cloud protection plans, from alert email.",
 		Channels: []string{"email"},
 		JobLabel: "Device or plan", JobHint: `The device name from the subject ("Device: <name>"). Leave it empty for every device. Each plan of a device keeps its own state.`,
-		OnePer:   map[string]string{"email": "Device and plan are read from the default subject. With any other subject, use one monitor per device and plan. Only a message that speaks of a backup counts as its success, so an alert can stay open too long: test the rules with a real success message."},
+		OnePer:   map[string]string{"email": "Device and plan are read from the default subject. With any other subject, use one monitor per device and plan. Only a message that says how the backup went ends a failure, so an alert can stay open too long: test the rules with a real success message."},
 		Schedule: daily,
 		Email: &backupRuleSet{
 			Failure: []backupRule{bkRule("any", "matches", `\b(backup failed|failed|did not start|is corrupted|corrupt|quota exceeded|error)\b`)},
-			Warning: []backupRule{bkRule("any", "matches", `\b(is waiting|interaction required)\b`),
-				bkRule("any", "matches", `(?s)\bback ?ups?\b.*\bwarnings?\b|\bwarnings?\b.*\bback ?ups?\b`)},
-			// A protection plan also scans, patches, and blocks. The alert's name, or a line of the text, has to say that a
-			// backup succeeded; with a subject that has no alert name in brackets, any word of success counts.
+			Warning: []backupRule{
+				bkRule("subject", "matches", acronisName+acronisJob+`(?:[ \t]+(?:succeeded|completed|finished|ended|with))*[ \t]+(?:waiting|interaction required|warnings?)\b`),
+				bkRule("any", "matches", acronisName+acronisState+`[^\n]*\n(?s:.*)\bwarnings?\b`),
+				bkRule("body", "matches", acronisLine+acronisState+`(?s:.*)\bwarnings?\b|\bwarnings?\b(?s:.*)`+acronisLine+acronisState),
+			},
 			Success: []backupRule{
-				bkRule("any", "matches", `\bback ?ups?\b[^\]\n]*\b`+acronisSuccess+`\b|\b`+acronisSuccess+`\b[^\]\n]*\bback ?ups?\b`),
-				bkRule("subject", "matches", `^\s*\[\s*`+acronisSuccess+`\s*\]`),
-				bkRule("any", "matches", `\A[^\[\n]*(?:\n(?s:.*))?\b`+acronisSuccess+`\b`),
+				bkRule("subject", "matches", acronisName+`(?:`+acronisGood+`|successful[ \t]+back ?ups?`+acronisEnd+`)`),
+				bkRule("subject", "matches", `\A\W*(?:succeeded|successful|success)\W*device:`),
+				bkRule("body", "matches", acronisLine+acronisGood),
 			},
 			Otherwise:    "warning",
 			JobField:     "subject",
@@ -453,7 +462,7 @@ EXEC msdb.dbo.sp_update_job @job_name = N'{{JOB}}', @notify_level_email = 3, @no
 		Summary:  "Datto SIRIS, ALTO, and Endpoint Backup alert email. Datto sends problems (and screenshot results), not every successful backup, so a problem clears itself after a quiet period.",
 		Channels: []string{"email"},
 		JobLabel: "Protected machine", JobHint: "The protected machine (agent) name as Datto shows it. Leave it empty for every machine on the appliance.",
-		OnePer:   map[string]string{"email": "One monitor can take all of Datto's alerts: a good screenshot does not end the alert of a backup that failed. Datto does not document its messages, so an alert can stay open longer than the problem, until the quiet period ends. Two monitors, one for backup alerts and one for screenshot alerts, are clearer."},
+		OnePer:   map[string]string{"email": "One monitor can take all of Datto's alerts: a good screenshot does not end the alert of a backup that failed. Datto does not document its messages, so an alert can stay open longer than the problem: until the quiet period ends or, with another schedule, until a message says only that the backup succeeded. Two monitors, one for backup alerts and one for screenshot alerts, are clearer."},
 		Schedule: problemOnly,
 		Email: &backupRuleSet{
 			Only:         []backupRule{bkRule("subject", "not_contains", "weekly backup report"), bkRule("subject", "not_contains", "log digest")},
@@ -775,7 +784,7 @@ DECLARE @failure nvarchar(max) = N'powershell.exe -NoProfile -NonInteractive -Ex
 IF NOT EXISTS (SELECT 1 FROM dbo.sysjobs WHERE name = @job)
     THROW 50000, 'No SQL Server Agent job has that name.', 1;
 IF EXISTS (SELECT 1 FROM dbo.sysjobsteps s JOIN dbo.sysjobs j ON j.job_id = s.job_id WHERE j.name = @job AND s.step_name LIKE N'Report % to IT-Kajigger')
-    THROW 50000, 'The job already has the IT-Kajigger report steps.', 1;
+    THROW 50000, 'The job already has the IT-Kajigger report steps. Delete both, then run this again.', 1;
 SELECT @last = MAX(s.step_id) FROM dbo.sysjobsteps s JOIN dbo.sysjobs j ON j.job_id = s.job_id WHERE j.name = @job;
 
 EXEC dbo.sp_add_jobstep @job_name = @job, @step_name = N'Report success to IT-Kajigger', @subsystem = N'CmdExec',
