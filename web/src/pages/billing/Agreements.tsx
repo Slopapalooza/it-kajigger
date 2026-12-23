@@ -362,8 +362,8 @@ export default function Agreements() {
         onRowClick={(a) => setViewing(a.id)}
         searchPlaceholder={scope.clientId ? "Search agreements…" : "Search agreements or clients…"}
         empty={
-          <EmptyState icon={FileSignature} title={list.q ? "No agreements match" : "No agreements yet"} action={!list.q ? newButton || undefined : undefined}>
-            {list.q ? "Try a different search." : "Agreements bill a client every period: a flat fee, a price per managed device or per contact, and the labor they cover."}
+          <EmptyState icon={FileSignature} title={list.q || onlyCovering ? "No agreements match" : "No agreements yet"} action={!list.q && !onlyCovering ? newButton || undefined : undefined}>
+            {list.q ? "Try a different search." : onlyCovering ? "Show all agreements to see the others." : "Agreements bill a client every period: a flat fee, a price per managed device or per contact, and the labor they cover."}
           </EmptyState>
         }
       />
