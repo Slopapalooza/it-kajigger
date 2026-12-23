@@ -913,7 +913,7 @@ impl Secrets for Live {
 
     fn reaches_server(&self, within: Duration) -> bool {
         let Ok(handle) = tokio::runtime::Handle::try_current() else { return false };
-        let route = reach::ToServer::new(&self.core.config().server, self.core.lockdown.is_isolated());
+        let route = reach::ToServer::of(&self.core);
         handle.block_on(reach::reaches(&route, within))
     }
 }

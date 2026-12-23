@@ -4064,7 +4064,8 @@ Stage 3 extends `wifi` (16.2) with two `security` values and an `eap` object; ev
   which can look up for 90 seconds after packets stop), tried for up to 30 seconds. Before each try the agent makes
   Windows forget the names it looked up (`ipconfig /flushdns`; not when the server is given by its IP address, and
   not while the device is isolated, since lockdown can block name lookups), so a rule that blocks name lookups shows in
-  the check and not hours later. While the server is not reached, the rules are
+  the check and not hours later. An isolated device tries the addresses its lockdown knows for the server first, then the
+  name, as for its connection (4.1). While the server is not reached, the rules are
   `waiting_network` (`added once the agent reaches the server`). Before adding them, the agent records them in the
   ledger as unverified. Afterwards it tries fresh connections for up to 120 seconds; the first that works clears the
   record. If none does, it deletes those rules again and reports them `failed` (`removed again: the agent could not

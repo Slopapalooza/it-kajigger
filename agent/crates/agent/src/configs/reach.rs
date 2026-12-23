@@ -3,6 +3,8 @@
 //! Not the same as being connected: the live connection outlasts a rule that blocks new ones, and Windows remembers the
 //! server's address, so a rule that blocks name lookups shows only once that memory runs out.
 
+use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// How long one attempt may take, and the pause before the next.
@@ -39,14 +41,40 @@ pub(super) struct ToServer {
     /// Whether each try starts with a new name lookup: not when the server is given by its address, and not while the
     /// device is isolated, since lockdown can block name lookups.
     pub forget: bool,
+    /// Where the lockdown knows the server to be; empty unless the device is isolated.
+    pub known: Vec<IpAddr>,
 }
 
 impl ToServer {
-    pub fn new(server: &crate::config::ServerUrl, isolated: bool) -> ToServer {
+    /// The way the agent's connection takes too (`session::connect`).
+    pub fn of(core: &crate::core::Core) -> ToServer {
+        let lockdown = &core.lockdown;
+        ToServer {
+            known: lockdown.server_addresses(),
+            ..ToServer::new(&core.config().server, lockdown.is_isolated())
+        }
+    }
+
+    fn new(server: &crate::config::ServerUrl, isolated: bool) -> ToServer {
         let host = server.host().trim_start_matches('[').trim_end_matches(']');
         ToServer {
             url: format!("{}/", server.as_str()),
-            forget: !isolated && host.parse::<std::net::IpAddr>().is_err(),
+            forget: !isolated && host.parse::<IpAddr>().is_err(),
+            known: Vec::new(),
+        }
+    }
+
+    /// No pooled connection is reused. Any HTTP answer means the way to the server is open.
+    async fn request(&self, known: Vec<IpAddr>, timeout: Duration) -> bool {
+        let client = crate::net::client_builder(Arc::new(move |_| known.clone())).and_then(|b| {
+            Ok(b.connect_timeout(timeout).timeout(timeout).pool_max_idle_per_host(0).build()?)
+        });
+        match client {
+            Ok(c) => c.get(&self.url).send().await.is_ok(),
+            Err(e) => {
+                log::warn!(target: "configs", "could not check the connection to the server: {e:#}");
+                false
+            }
         }
     }
 }
@@ -68,25 +96,12 @@ impl Route for ToServer {
         }
     }
 
-    /// No pooled connection is reused. Any HTTP answer means the way to the server is open.
+    /// The known addresses first, then a lookup of the name. Each gets half the time.
     async fn contact(&self, timeout: Duration) -> bool {
-        let Ok(tls) = crate::net::tls_config() else {
-            return false;
-        };
-        let client = match reqwest::Client::builder()
-            .use_preconfigured_tls((*tls).clone())
-            .user_agent(crate::net::USER_AGENT)
-            .connect_timeout(timeout)
-            .timeout(timeout)
-            .pool_max_idle_per_host(0)
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .build()
-        {
-            Ok(c) => c,
-            Err(_) => return false,
-        };
-        client.get(&self.url).send().await.is_ok()
+        if self.known.is_empty() {
+            return self.request(Vec::new(), timeout).await;
+        }
+        self.request(self.known.clone(), timeout / 2).await || self.request(Vec::new(), timeout / 2).await
     }
 }
 
@@ -148,5 +163,40 @@ mod tests {
             !forget("https://rmm.example.com", true),
             "lockdown can block the new lookup"
         );
+    }
+
+    /// An isolated device may have no DNS: the check finds the server where its connection does.
+    #[tokio::test]
+    async fn an_isolated_device_finds_the_server_without_dns() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = vec![0u8; 4096];
+                let _ = stream.read(&mut request).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+        let core = crate::core::testing::core(false);
+        core.update_config(|c| {
+            c.server = crate::config::ServerUrl::parse(&format!("http://rmm.invalid:{port}")).expect("url");
+        });
+        let limit = Duration::from_secs(10);
+        assert!(!ToServer::of(&core).contact(limit).await, "the name must not resolve in this test");
+        core.lockdown.pretend_isolated_with(&["127.0.0.1"]);
+        let route = ToServer::of(&core);
+        assert!(!route.forget);
+        assert!(route.contact(limit).await);
+        // The name counts as well when nothing answers at the known addresses.
+        let elsewhere = ToServer {
+            url: format!("http://localhost:{port}/"),
+            forget: false,
+            known: vec!["127.0.0.99".parse().expect("an address")],
+        };
+        assert!(elsewhere.contact(limit).await);
+        crate::core::testing::cleanup(&core);
     }
 }
