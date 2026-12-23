@@ -22,7 +22,7 @@ import { Ago, Chips, clientColumn, ClientLink, dash, definitionsTone, DeviceWith
 import { ThreatsTable } from "./ThreatsTable";
 import type { AvRow, Threat } from "./types";
 
-/** Shown in their own column, with a button, rather than in the problem line under the device name. */
+/** For devices that use Defender: shown in their own column, with a button, rather than in the problem line under the device name. */
 const PROTECTION_PROBLEMS = new Set(["Real-time protection is off", "Tamper protection is off"]);
 
 const usesDefender = (r: AvRow) => showDefender(r.status, r.defender_managed);
@@ -154,7 +154,7 @@ function Protection() {
         const old = overdue(r);
         const all = problems(r);
         const kept = keptAnswer(r, all);
-        const p = kept ? [] : all.filter((x) => !PROTECTION_PROBLEMS.has(x) && x !== old);
+        const p = kept ? [] : all.filter((x) => !(usesDefender(r) && PROTECTION_PROBLEMS.has(x)) && x !== old);
         return (
           <div className="min-w-44">
             <DeviceWithClient id={r.id} clientId={r.client_id} name={r.device_name} online={r.online} tab="antivirus" clientName={scope.clientId ? null : r.client_name} />

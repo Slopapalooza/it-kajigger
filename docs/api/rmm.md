@@ -436,7 +436,7 @@ Condition types and `params`:
 | `cpu` | `threshold` (%), `duration_minutes` | CPU at or above threshold for the duration. The duration counts readings of one connection: it starts over when the device reconnects or the server restarts (also for `memory`) |
 | `memory` | `threshold` (%), `duration_minutes` | |
 | `disk_free` | `threshold_percent`, `threshold_gb` (optional), `volume` (optional, e.g. `C:`) | any matching volume at or below the free threshold. Skips volumes not monitored on the device (see "Volumes not monitored"). The alert's `data.volume` names the volume |
-| `offline` | `duration_minutes` | device not connected for the duration (one per policy) |
+| `offline` | `duration_minutes` | device not connected for the duration (one per policy), counted from `last_seen_at`: while the device is offline, that is when the server last heard anything from it, also after its last heartbeat |
 | `reboot_pending` | `duration_hours` | a restart pending for the duration, counted from when the device first reported it (`devices.reboot_pending_since`), across disconnects and server restarts |
 | `uptime` | `threshold_days` | |
 | `av_health` | `max_signature_age_days` | Defender disabled, not running, not answering, in passive mode, real-time protection off, or definitions too old, while Windows reports no other active antivirus. Also when a Windows device's antivirus report is overdue or never came (`av_report_state` is `overdue`), once the device has been connected for two hours. Never while another product is known (`av_known_product`). Never when the policy sets `antivirus.defender_alerts` to false |

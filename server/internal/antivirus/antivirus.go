@@ -115,14 +115,12 @@ var firstReportSQL = fmt.Sprintf("interval '%d seconds'", int(FirstReport.Second
 
 // NoteConnectedSQL are the assignments that note, when a device connects, whether its report still counted at its last
 // contact: then the time for its first report starts. While that time is not used up, a later connection goes on where the
-// last contact left it. They read the row from before the connection, so they belong in the update that sets last_seen_at.
+// last contact left it. One that replaces a connection the server still has open goes on without a break: the device was
+// connected all the time, and last_seen_at is only its last heartbeat. They read the row from before the connection, so
+// they belong in the update that sets last_seen_at.
 var NoteConnectedSQL = `av_counted_at = case when last_seen_at <= av_report_due_at then last_seen_at else av_counted_at end,
-	av_back_at = case when last_seen_at <= av_report_due_at then now()
+	av_back_at = case when last_seen_at <= av_report_due_at then now() when online then av_back_at
 		when last_seen_at < av_back_at + ` + firstReportSQL + ` then now() - greatest(last_seen_at - av_back_at, interval '0') else av_back_at end`
-
-// NoteDisconnectedSQL is the assignment that adds the end of a connection to the connected time: from the last heartbeat,
-// which can be up to an hour old, to the last frame of any kind, $2 seconds ago.
-const NoteDisconnectedSQL = `av_back_at = av_back_at - greatest(now() - make_interval(secs => $2) - last_seen_at, interval '0')`
 
 // LastOnline writes when a device was last online, in the business time zone: "Dec 22, 6:10 PM". It is at most
 // patching.KnownDays days ago, so it needs no year.
