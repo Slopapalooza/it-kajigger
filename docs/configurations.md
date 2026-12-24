@@ -31,7 +31,7 @@ A configuration has a section for each kind of setting. A section it does not co
 | User experience | **Mapped drives** | Network drives by letter, such as S: for the shared folder, with a label; %USERNAME% gives each user their own folder. Set once or enforced. | Up to 50 sets of up to 20 drives | Each user |
 | User experience | **Printers** | Printers from a print server for every user, network printers by address (raw, LPR, or IPP, with Windows' own class drivers), and the default printer. | Up to 50 sets of up to 40 printers | The device |
 | Device | **Domain join** | Joins workgroup devices to an Active Directory domain, in the OU you choose, with a join account, and restarts them when you say. Never takes a device out of a domain. | One | The device |
-| Device | **Device name** | Names devices by a pattern such as `{client}-{serial:6}`: the client's abbreviation, the serial number, the asset tag, or random characters. | One | The device |
+| Device | **Device name** | Names devices by a pattern such as `{client}-{serial:6}`: the client's abbreviation, the type of device (`{type}` is LAPTOP, `{type:3}` is LAP), the serial number, the asset tag, or random characters. | One | The device |
 | Device | **Time and time zone** | The time zone or automatic time zone, and the time servers the clock follows (devices in a domain follow the domain unless told otherwise). | One | The device |
 | Device | **Power and sleep** | The power plan, display, sleep, and hibernate timeouts plugged in and on battery, what the lid and power button do, and whether the device can hibernate. | One | The device |
 | Device | **Screen lock and sign-in** | Lock after inactivity, a notice before sign-in, hiding the last user's name, and Ctrl+Alt+Del. | One | The device |
@@ -162,7 +162,7 @@ with random characters.
 
 | Requirement | A device meets it when |
 |---|---|
-| Drive encryption | BitLocker protects the Windows drive. Laptops and desktops only, unless you change that. |
+| Drive encryption | BitLocker protects the Windows drive. Laptops, tablets, and desktops only, unless you change that. |
 | Firewall | Windows Firewall is on for every kind of network, or another firewall is. |
 | Antivirus | An antivirus is on, by a current report from the device, and Microsoft Defender's definitions are at most 7 days old. A device that is switched off keeps its last answer ([more](#when-the-antivirus-is-not-known)). |
 | Updates | No critical or important update has been missing for more than 14 days, and it searched for updates in the last 30 days ([more](#how-updates-count)). |

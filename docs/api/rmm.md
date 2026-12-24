@@ -30,7 +30,7 @@ Writes need the header `X-Requested-With: kajigger` (the UI's `api()` helper add
 | GET | `/clients/{id}/overview` | `{counts, expiring[], tickets[], activity[]}` |
 | GET | `/dashboard` | `{counts, clients[], alerts[], activity[]}` |
 | GET | `/search?q=` | `{results: [{type, id, title, subtitle, client_id}]}` |
-| GET/PUT | `/settings/{key}` | key in `company`, `tickets`, `rmm`, `client_defaults`; free-form object. PUT is admin. `company`: `{name, phone, email, website, address}`. `tickets`: `{autoclose_hours}`. `client_defaults`: `{device_approval: automatic|manual}`, the approval mode new clients start with: `manual` on installs set up from 0.1.24, `automatic` on installs that already had clients. `certificates`: `{internal_hosts: bool}`, whether certificate checks may connect to private network addresses (`/certificates/fetch` in psa.md): off on new installs, on for installs that already documented certificates on plainly internal hosts |
+| GET/PUT | `/settings/{key}` | key in `company`, `tickets`, `rmm`, `client_defaults`; free-form object. PUT is admin. `company`: `{name, phone, email, website, address}`. `tickets`: `{autoclose_hours}`. `client_defaults`: `{device_approval: automatic|manual}`, the approval mode new clients start with: `manual` on installs set up from 0.1.24, `automatic` on installs that already had clients. `certificates`: `{internal_hosts: bool}`, whether certificate checks may connect to private network addresses (`/certificates/fetch` in psa.md): off on new installs, on for installs that already documented certificates on plainly internal hosts. `sign_in`: `{idle_minutes}` (15 to 10080, default 720): a browser session ends when nobody used the page for this long, and after 30 days in any case |
 | GET | `/audit` | filters `client_id, user_id, entity_type, q`. Rows: `ts,user_name,client_name,action,entity_type,entity_id,summary,ip`. Administrators read every entry. Other technicians read entries of their clients about records their role may view: clients for everyone; tickets, replies, materials, time, projects, and canned replies with `tickets.view`; invoices, payments, quotes, agreements, purchases, recurring invoices, products, tax rates, work types, and saved payment methods with `billing.view`; contacts, vendors, documents, files, folders, domains, certificates, and software with `docs.view`; credentials with `credentials.view`; devices and their groups, folders, alerts, patches, policies, scripts, jobs, backups, enrollment tokens, remote sessions, the file library, and recovery keys with `devices.view`; `netbox.*` with `netbox.view`; `jit_*` with `jit.view`. Every other type (technicians, roles, API keys, settings, server backups and updates, ...) is for administrators, and so is `ip` (left out of rows for everyone else) |
 | GET | `/activities` | filters `client_id, device_id, user_id, kind (prefix), severity, q`. Rows: `ts,kind,severity (info|success|warning|error),message,device_id,device_name,client_id,client_name,user_name,data` |
 | GET/POST | `/api-keys` | GET: your own keys (administrators: everyone's). POST `{name, expires_at?, password}` -> `{id, key}` (shown once). Browser sessions only (API keys cannot make keys). `password` is the account password: 403 code `password_required` when it is missing or wrong. An account without a password (single sign-on only) needs a sign-in in the last 10 minutes instead: 403 code `reauth_required`. `DELETE /api-keys/{id}` |
@@ -85,9 +85,9 @@ in_maintenance, isolation_desired, isolation_actual, isolation_reason, metrics, 
 created_at, open_alerts, claims_waiting, active_threats, av_realtime, av_product, unmonitored_volumes[]` (`unmonitored_volumes`: the names of the
 volumes taken out of disk space monitoring on this device, or null; see "Volumes not monitored").
 
-- `device_type` (`laptop`, `desktop`, `server`, or `vm`) is what the device is, for its icon: `type_override` when a technician
+- `device_type` (`laptop`, `desktop`, `tablet`, `server`, or `vm`) is what the device is, for its icon: `type_override` when a technician
   chose one, else `device_type_detected`. Detected, in order: `vm` when `is_virtual`, `server` for the server role, `laptop` when
-  the agent reports a laptop chassis (agent 0.1.37 and later) or, when it reports none or cannot tell, when the model's name is a laptop line
+  the agent reports a laptop chassis (agent 0.1.37 and later; `tablet` for a tablet, agent 0.1.47 and later) or, when it reports none or cannot tell, when the model's name is a laptop line
   (Latitude, EliteBook, ThinkPad, MacBook, and the like), else `desktop`. The type never changes which policies apply; the role does.
 - `av_realtime` is null when it is not known: no report, or one that no longer counts (`av_report_overdue` below).
 - `metrics`: `{cpu_percent, mem_total, mem_used, uptime_seconds, volumes: [{name,label,fs,total,free}], net_rx_bps, net_tx_bps, logged_in_users[], last_user, reboot_pending}`
@@ -98,7 +98,7 @@ volumes taken out of disk space monitoring on this device, or null; see "Volumes
   (third-party only: the device has no Chocolatey, so its pending, approved, and failed third-party updates were removed). Agents
   up to 0.1.43 do not report it.
 
-`GET /rmm/devices/{id}` adds: `machine_id, mac_addresses[], timezone, last_inventory_at, notes, av, av_reported_at, av_report_overdue, av_report_state, av_last_online_at, av_last_online, av_known_product, av_known_product_at, inventory, policy_version_applied,
+`GET /rmm/devices/{id}` adds: `machine_id, mac_addresses[], timezone, last_inventory_at, notes, av, av_reported_at, av_report_overdue, av_report_state, av_last_online_at, av_known_product, av_known_product_at, inventory, policy_version_applied,
 isolation_changed_at, isolation_changed_by_name, software_count, patches_pending, patches_approved, patches_failed, jobs_active, open_tickets,
 credential_count, connected, safe_mode?, connected_since?, effective_policy: {id (the strongest policy that applies, or null), name, policies (how many apply), agent_version}, folder_path ("Client › Folder › Subfolder"), netbox_url?,
 volume_exclusions: [{volume, label, reason, excluded_at, excluded_by_name}]` (the volumes not monitored, below), `claims[]` (below),
@@ -109,7 +109,7 @@ rotates the device's local administrator password: "Local administrator password
 - `av`: `{product, status:{am_service_enabled, antivirus_enabled, antispyware_enabled, realtime_enabled, behavior_monitor_enabled, ioav_enabled, nis_enabled, tamper_protected, running_mode, engine_version, product_version, signature_version, signature_updated_at, signature_age_days, quick_scan_at, full_scan_at}, preferences:{...}, other_products:[{name,enabled,up_to_date}], status_error?}`. `status` is null with a `status_error` when Microsoft Defender is installed but does not answer
 - `av_reported_at` is when `av` arrived (null: never, or before the server noted it). `av_report_overdue` is true when the next report should have arrived by now: `av` then no longer says how the device is protected. A report counts for two inventory intervals of the device's policy and two hours, and longer for a device that is away (`kept` below)
 - `av_report_state`: `current` (nothing is overdue), `kept` (the device was away when the next report was due, and the last one still counted when it was last online: `av` stays the answer for up to 30 days, and after the device is back until it has been connected for two hours in all without a report, over any number of connections), `overdue` (the device should have reported and did not), `waiting` (the same, but it is offline or connected less than two hours ago), `other_product`, or `agent_outdated`. The last two are for agents up to 0.1.43, which do not report while Defender is off: another product is known, or only a newer agent can tell
-- `av_last_online_at` is when the device was last online with a report that still counted, when what `av` says is from then: the device is offline, or the state is `kept`. A later connection without a report does not change it. Null otherwise. `av_last_online` is the same time as every page writes it, in the business time zone (`Dec 22, 6:10 PM`)
+- `av_last_online_at` is when the device was last online with a report that still counted, when what `av` says is from then: the device is offline, or the state is `kept`. A later connection without a report does not change it. Null otherwise
 - `av_known_product` is another antivirus product that `av` cannot name, and `av_known_product_at` when it was last seen (null: in a report without a time): with the state `other_product`, and on a Windows Server whose Defender is not active. Whether it is on is not known. Null otherwise. Where it comes from: docs/agent-protocol.md section 4.4
 
 | Method | Path | Body / notes |
@@ -741,8 +741,8 @@ In the stage 3 types (from `domain_join` on) the stage 2 rules hold too, and:
   `domain`. `domain_join` and `device_name` take `restart: { mode: none | when_idle | at_time, time, message }`
   (default `none`; `time` `HH:MM` is required with `at_time` and dropped with the others; `message` defaults to "IT is
   restarting this computer to finish setting it up.").
-- `device_name`: the `pattern`'s tokens are checked, and a pattern whose literal text and `{random4}` tokens alone
-  exceed 15 characters is refused. `{serial:N}` takes digits only (1 to 15; no sign or spaces). `client_code` is never written by a technician (400): the server adds it to each
+- `device_name`: the `pattern`'s tokens are checked (`{type}` is replaced by `device_type` for each device), and a pattern whose literal text and `{random4}` tokens alone
+  exceed 15 characters is refused. `{serial:N}` takes digits only (1 to 15; no sign or spaces), and so does `{type:N}` (1 to 7). `client_code` is never written by a technician (400): the server adds it to each
   device's policy from the device's client's **abbreviation** (uppercase, letters, digits, and `-` only); a client
   without one gets none, and a pattern with `{client}` then fails on its devices (`this device's client has no
   abbreviation; set one on the client`). On a domain-joined device the agent renames only with the `domain_join` part
@@ -954,13 +954,14 @@ sign-in) or when the policy cannot be read. `detail` names the configurations. W
 `current` and `kept`), before the first report, while only `av_known_product` is known, and when the report says nothing about an
 antivirus. It fails when the report says that none is on, or that Microsoft Defender does not answer. `fix` says what to do, also
 for `unknown`. While `av_last_online_at` is set, `detail` begins with that time ("Protected when last online, Dec 22, 6:10 PM", or
-"When last online, Dec 22, 6:10 PM: " and what was wrong), and `as_of` is `av_last_online_at`.
+"When last online, Dec 22, 6:10 PM: " and what was wrong) in the business time zone, `as_of` is `av_last_online_at`, and
+`then` is what was wrong, left out when nothing was. The pages write the time in the browser's time zone.
 
 | Method | Path | Notes |
 |---|---|---|
 | GET | `/rmm/compliance/summary` | `client_id` -> `{ devices: { total, pass, fail, unknown }, checks: [{ id, label, requirement, counted, pass, fail, unknown, excepted, not_applicable }], settings }`. |
 | GET | `/rmm/compliance/devices` | `client_id`, `state`, `check` (then `state` is that check's), `q` (device, client), `limit`, `offset`. Row: `device_id, device_name, client_id, client_name, device_type, role, os_name, online, last_seen_at, state, checks: { <id>: { state, detail, fix, as_of? } }, exceptions: { <id>: { reason, until, created_by_name, created_at } }`. |
-| GET | `/rmm/devices/{id}/compliance` | `{ checked, state, checks: [{ id, label, requirement, counted, state, detail, fix, as_of?, exception }] }`. `checked` is false for a device the checks are not for (not approved, or not Windows). |
+| GET | `/rmm/devices/{id}/compliance` | `{ checked, state, checks: [{ id, label, requirement, counted, state, detail, fix, as_of?, then?, exception }] }`. `checked` is false for a device the checks are not for (not approved, or not Windows). |
 | PUT | `/rmm/devices/{id}/compliance/{check}/exception` | `{ reason*, until? }` (`until`: the last day it counts, `YYYY-MM-DD`) excuses the device from the check -> as the GET. **Manage devices**; audited. |
 | DELETE | `/rmm/devices/{id}/compliance/{check}/exception` | Ends the exception -> as the GET. **Manage devices**; audited. |
 | GET | `/rmm/compliance/settings` | `{ settings, defaults, checks }`; `settings`: `{ checks: { <id>: bool }, encryption_for: laptops \| workstations \| all, update_days, signature_days, stale_days }`. |
@@ -1307,7 +1308,9 @@ Third-party updates install in one Chocolatey run per device (`software_upgrade`
 says failed are marked `failed` with its reason (`Exit code 1603: ...`, or plain words for a download the community repository
 turned away and for packages that are out of step), from its Failures list or from what it printed for each package as it went.
 For a package that installs a Windows app (MSIX), the reason is the agent's own (`Windows app package: <id>: <reason>` in the
-job's output, agent 0.1.46 and later; docs/agent-protocol.md, section 3) when it could not install the app for all users.
+job's output, agent 0.1.46 and later; docs/agent-protocol.md, section 3) when it could not install the app for all users. So it is
+for a package whose download changed or whose script names a missing installer (`Package problem: <id>: <reason>`, agent 0.1.47 and
+later); for older agents the server says so in plain words from Chocolatey's output.
 The others updated, or were never reached and go in the next run. When it names none of the run's packages (a timeout, or output
 cut short), every package of the run is marked `failed`. The inventory the agent sends after the run marks the packages that did
 update as installed. Failed updates alert through the policy's `patch_failed` condition, not one alert per run.
@@ -1390,7 +1393,7 @@ without a scan, on time, even while the device is offline.
 
 ## Antivirus and threats
 
-`GET /rmm/antivirus` (device filters as in the device list): `id, client_id, client_name, device_name, online, role, health, isolation_actual, isolation_desired, product, status (the av.status object), other_products, preferences {cloud_protection, pua_protection, network_protection}, policy_locks [{feature, source: group_policy|mdm, setting}], active_threats, total_threats, defender_managed, status_error, av_reported_at, av_report_overdue, av_report_state, av_last_online_at, av_last_online, av_known_product, av_known_product_at` (the last eight as in the device detail). Devices with active threats come first. Devices whose report is overdue come last when they are offline, and with the states `other_product` and `agent_outdated`.
+`GET /rmm/antivirus` (device filters as in the device list): `id, client_id, client_name, device_name, online, role, health, isolation_actual, isolation_desired, product, status (the av.status object), other_products, preferences {cloud_protection, pua_protection, network_protection}, policy_locks [{feature, source: group_policy|mdm, setting}], active_threats, total_threats, defender_managed, status_error, av_reported_at, av_report_overdue, av_report_state, av_last_online_at, av_known_product, av_known_product_at` (the last seven as in the device detail). Devices with active threats come first. Devices whose report is overdue come last when they are offline, and with the states `other_product` and `agent_outdated`.
 
 `GET /rmm/threats` filters `client_id, device_id, status` (`active` = active or failed; or a comma list of `active,quarantined,removed,allowed,failed`), `q`.
 Row: `id, device_id, device_name, device_online, isolation_actual, client_id, client_name, threat_key, name, severity (low|moderate|high|severe|unknown), category, status, resources[], process_name, user_name, action, detected_at, resolved_at`.

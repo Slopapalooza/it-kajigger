@@ -701,7 +701,7 @@ dependencies = [
 
 [[package]]
 name = "kajigger-agent"
-version = "0.1.46"
+version = "0.1.47"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -734,7 +734,7 @@ dependencies = [
 
 [[package]]
 name = "kajigger-common"
-version = "0.1.46"
+version = "0.1.47"
 dependencies = [
  "serde",
  "serde_json",
@@ -746,7 +746,7 @@ dependencies = [
 
 [[package]]
 name = "kajigger-jit-broker"
-version = "0.1.46"
+version = "0.1.47"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -770,7 +770,7 @@ dependencies = [
 
 [[package]]
 name = "kajigger-jit-common"
-version = "0.1.46"
+version = "0.1.47"
 dependencies = [
  "base64 0.23.1",
  "ring",
@@ -783,7 +783,7 @@ dependencies = [
 
 [[package]]
 name = "kajigger-jit-credprov"
-version = "0.1.46"
+version = "0.1.47"
 dependencies = [
  "kajigger-jit-common",
  "qrcodegen",
@@ -797,7 +797,7 @@ dependencies = [
 
 [[package]]
 name = "kajigger-jit-elevprov"
-version = "0.1.46"
+version = "0.1.47"
 dependencies = [
  "base64 0.23.1",
  "kajigger-jit-common",
@@ -811,7 +811,7 @@ dependencies = [
 
 [[package]]
 name = "kajigger-jit-ui"
-version = "0.1.46"
+version = "0.1.47"
 dependencies = [
  "kajigger-common",
  "kajigger-jit-common",
@@ -825,7 +825,7 @@ dependencies = [
 
 [[package]]
 name = "kajigger-tray"
-version = "0.1.46"
+version = "0.1.47"
 dependencies = [
  "jpeg-encoder",
  "kajigger-common",
