@@ -99,6 +99,14 @@ export type Configuration = {
   used_by_count: number; devices: ConfigDeviceCounts;
   created_at: string; created_by_name: string | null; updated_at: string; updated_by_name: string | null;
 };
+/**
+ * Whether nothing that is edited changed between two loads of a configuration: the rest is how devices are doing. A change to a
+ * part (its password too) or to the mode makes a new revision.
+ */
+export function sameConfiguration(a: Configuration, b: Configuration): boolean {
+  const of = (c: Configuration) => JSON.stringify([c.id, c.revision, c.name, c.description ?? "", c.all_clients, c.clients.map((x) => x.id).sort((x, y) => x - y), c.device_class, c.parts.map((p) => p.id)]);
+  return of(a) === of(b);
+}
 export type ConfigurationDetail = Configuration & {
   used_by: { policy_id: number; policy_name: string; disabled: boolean }[];
   overrides: { device_id: number; device_name: string; disabled: boolean }[];

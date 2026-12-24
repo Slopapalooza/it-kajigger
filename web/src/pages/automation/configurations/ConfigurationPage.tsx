@@ -8,11 +8,11 @@ import { DataTable, useList, type Column } from "@/components/table";
 import {
   Badge, Button, Card, Checkbox, EmptyState, ErrorNote, Field, Input, Loading, Menu, MetaList, Modal, PageHeader, Select, Tabs, Tooltip, useFeedback, type MenuItem,
 } from "@/components/ui";
-import { api, errorMessage, type List } from "@/lib/api";
+import { api, errorMessage, noPage, type List } from "@/lib/api";
 import { errorData, errorIs } from "@/lib/library";
 import { fmtDateTime, plural, timeAgo } from "@/lib/format";
 import {
-  CONFIG_AGENT, CONFIG_TYPES, DEVICE_CLASS_LABEL, isEnterprise, NO_DEVICES, partLabel, summarize, typeLabel, useCanEditConfigurations, type ConfigDevice, type ConfigRevision, type ConfigurationDetail,
+  CONFIG_AGENT, CONFIG_TYPES, DEVICE_CLASS_LABEL, isEnterprise, NO_DEVICES, partLabel, sameConfiguration, summarize, typeLabel, useCanEditConfigurations, type ConfigDevice, type ConfigRevision, type Configuration, type ConfigurationDetail,
 } from "@/lib/configurations";
 import { useCanEdit, useInvalidate, useMode, useScope } from "@/lib/scope";
 import { Chips, DeviceWithClient } from "@/pages/rmm/parts";
@@ -20,7 +20,7 @@ import { DevicePickerDialog, type PickedDevice } from "../DevicePicker";
 import { usePolicies } from "../policy/types";
 import { isJsonEqual, SaveBar, useUnsavedGuard } from "../shared";
 import { BundleEditor, pickSection, refusedText } from "./editor";
-import { devicesNotice, formOf, payloadOf, problemCount, problemsOf, type ConfigForm, type SetForm } from "./forms";
+import { devicesNotice, formOf, payloadOf, problemCount, problemsOf, withRefusals, type ConfigForm, type SetForm } from "./forms";
 import { applyOnDevice } from "./overrides";
 import { DuplicateDialog, EVERYONE, PilotBanner, RolloutFields, rolloutProblem, rolloutRequest, type RolloutDraft } from "./rollout";
 import { ConfigStateBadge, DeviceCountsLine, driftText, PartStates, SourcesText, TypeChips, TypeIcon } from "./parts";
@@ -30,27 +30,32 @@ type Tab = (typeof TABS)[number];
 
 // ---------------------------------------------------------------- settings
 
-function SettingsTab({ c, canEdit, onSaved }: { c: ConfigurationDetail; canEdit: boolean; onSaved: () => void }) {
+function SettingsTab({ c, canEdit, onSaved }: { c: ConfigurationDetail; canEdit: boolean; onSaved: (saved: Configuration) => void }) {
   const { single } = useMode();
   const { toast } = useFeedback();
-  const initial = useMemo(() => formOf(c), [c]);
+  // The page loads the configuration again every 30 seconds, mostly for the device counts. The form goes on from the one it
+  // started with (`base`), and starts again only when the settings themselves changed and nothing typed would be lost.
+  const [base, setBase] = useState<Configuration>(c);
+  const initial = useMemo(() => formOf(base), [base]);
   const [form, setFormState] = useState<ConfigForm>(initial);
   const [rollout, setRollout] = useState<RolloutDraft>(EVERYONE);
   const [showErrors, setShowErrors] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  // A save (or a change elsewhere) brings the stored configuration back in.
+  const start = (from: Configuration) => setBase({ ...from });
   useEffect(() => { setFormState(initial); setRollout(EVERYONE); setShowErrors(false); setError(null); }, [initial]);
   const set: SetForm = (fn) => setFormState(fn);
   const dirty = !isJsonEqual({ ...form, note: "" }, { ...initial, note: "" });
+  const changedElsewhere = !sameConfiguration(c, base);
+  useEffect(() => { if (changedElsewhere && !dirty && !saving) start(c); }, [changedElsewhere, dirty, saving, c]);
   useUnsavedGuard(dirty);
   const problems = problemsOf(form, { single });
   // Only a change devices notice can go to a pilot. During a pilot every change goes to its devices.
   const noticed = dirty && devicesNotice(form, initial);
   const asksWho = noticed && !c.rollout;
   const [params, setParams] = useSearchParams();
-  // From the stored configuration, so removing a part does not jump to another section while editing.
-  const section = pickSection(params.get("section"), c);
+  // From what the form started with, so removing a part does not jump to another section while editing.
+  const section = pickSection(params.get("section"), initial);
 
   const save = async () => {
     setShowErrors(true);
@@ -60,9 +65,10 @@ function SettingsTab({ c, canEdit, onSaved }: { c: ConfigurationDetail; canEdit:
     setSaving(true);
     setError(null);
     try {
-      await api.patch(`/rmm/configurations/${c.id}`, { ...payloadOf(form, { single, create: false }), ...(pilot ? { rollout: rolloutRequest(rollout) } : {}) });
+      const saved = await api.patch<Configuration>(`/rmm/configurations/${c.id}`, { ...payloadOf(form, { single, create: false }), ...(pilot ? { rollout: rolloutRequest(rollout) } : {}) });
       toast(pilot || (noticed && c.rollout) ? "Saved. The pilot devices get it at their next policy refresh." : noticed ? "Saved. Devices get the new revision at their next policy refresh." : "Saved.");
-      onSaved();
+      onSaved(saved);
+      start(saved);
     } catch (e) {
       setError(errorMessage(e));
     } finally {
@@ -72,9 +78,18 @@ function SettingsTab({ c, canEdit, onSaved }: { c: ConfigurationDetail; canEdit:
 
   return (
     <>
+      {changedElsewhere && dirty && !saving && (
+        <div role="status" className="mb-4 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-[13.5px] text-amber-900">
+          <span className="min-w-0 flex-1 basis-80">
+            <span className="font-medium">{c.updated_by_name ? `${c.updated_by_name} changed this configuration` : "This configuration was changed"} while you were editing it.</span>{" "}
+            Your changes are still here. Saving them replaces the other change.
+          </span>
+          <Button size="sm" onClick={() => start(c)}>Discard mine and show the other</Button>
+        </div>
+      )}
       <fieldset disabled={!canEdit} className="min-w-0 space-y-4">
         <BundleEditor
-          form={form}
+          form={withRefusals(form, c)}
           set={set}
           problems={showErrors ? problems : { general: {}, parts: {} }}
           editing={c}
@@ -96,7 +111,7 @@ function SettingsTab({ c, canEdit, onSaved }: { c: ConfigurationDetail; canEdit:
         )}
       </fieldset>
       {canEdit && (
-        <SaveBar dirty={dirty} saving={saving} error={error} onSave={() => void save()} onDiscard={() => { setFormState(initial); setRollout(EVERYONE); setError(null); }}
+        <SaveBar dirty={dirty} saving={saving} error={error} onSave={() => void save()} onDiscard={() => start(c)}
           note={!noticed ? "You have unsaved changes. Devices keep the settings they have."
             : c.rollout ? "A pilot is running: saving gives this change to its devices, and the wait for the release starts over."
             : rollout.stage === "pilot" ? "Saving makes a new revision for the pilot devices."
@@ -471,7 +486,7 @@ function Page({ id }: { id: number }) {
     invalidate("list");
   };
 
-  if (error) return <><BackLink /><ErrorNote error={error} /></>;
+  if (noPage(error, c)) return <><BackLink /><ErrorNote error={error} /></>;
   if (isLoading || !c) return <Loading />;
 
   const tryOn = async (devices: PickedDevice[]) => {
@@ -569,7 +584,10 @@ function Page({ id }: { id: number }) {
           { id: "history", label: <span className="inline-flex items-center gap-1.5"><History className="size-3.5" />History</span> },
         ]}
       />
-      {tab === "settings" && <SettingsTab c={c} canEdit={canEdit} onSaved={refresh} />}
+      {tab === "settings" && <SettingsTab c={c} canEdit={canEdit} onSaved={(saved) => {
+        qc.setQueryData<ConfigurationDetail>(["configuration", id], (old) => (old ? { ...old, ...saved } : old));
+        refresh();
+      }} />}
       {tab === "devices" && (
         <>
           <div className="mb-3"><DeviceCountsLine d={n} report={c.mode === "report"} /></div>

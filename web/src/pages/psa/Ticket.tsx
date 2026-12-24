@@ -6,7 +6,7 @@ import { Link, useNavigate, useParams } from "react-router";
 import { priorityTone, StatusBadge, ticketStatusTone } from "@/components/bits";
 import { Markdown, MarkdownEditor } from "@/components/markdown";
 import { Badge, Button, Card, EmptyState, ErrorNote, Input, Loading, Menu, Modal, useFeedback, type MenuItem } from "@/components/ui";
-import { api, ApiError, errorMessage } from "@/lib/api";
+import { api, ApiError, errorMessage, noPage } from "@/lib/api";
 import { fmtDateTime, titleCase } from "@/lib/format";
 import { useCanEdit, useInvalidate, useIsAdmin, useMode, useScope } from "@/lib/scope";
 import { TicketMaterials } from "@/pages/billing/Materials";
@@ -170,7 +170,7 @@ export default function TicketPage() {
   const back = <Link to={scope.to("/tickets")} className="mb-3 inline-flex items-center gap-1 text-[13px] font-medium text-ink-500 hover:text-ink-800"><ArrowLeft className="size-3.5" />Tickets</Link>;
 
   if (isLoading) return <Loading label="Loading ticket" />;
-  if (error || !ticket) {
+  if (!ticket || noPage(error, ticket)) {
     const missing = error instanceof ApiError && error.status === 404;
     return (
       <>

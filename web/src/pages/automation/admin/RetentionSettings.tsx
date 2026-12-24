@@ -3,7 +3,7 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Card, ErrorNote, Loading, Select, useFeedback } from "@/components/ui";
-import { api, errorMessage } from "@/lib/api";
+import { api, errorMessage, noPage } from "@/lib/api";
 import { fmtBytes } from "@/lib/format";
 import { NumberInput, SaveBar, SettingRow, useUnsavedGuard } from "../shared";
 
@@ -107,7 +107,7 @@ export function RetentionTab() {
     }
   };
 
-  if (error) return <ErrorNote error={error} />;
+  if (noPage(error, data)) return <ErrorNote error={error} />;
   if (isLoading || !data) return <Loading />;
   return (
     <div className="max-w-4xl">

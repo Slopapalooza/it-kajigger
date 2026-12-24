@@ -8,7 +8,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { RecordForm, type FieldDef } from "@/components/form";
 import { DataTable, useList, type Column } from "@/components/table";
 import { Badge, Button, Card, EmptyState, ErrorNote, Input, Loading, PageHeader, Select, Switch, Textarea, useFeedback } from "@/components/ui";
-import { api, errorMessage } from "@/lib/api";
+import { api, errorMessage, noPage } from "@/lib/api";
 import { useInvalidate, useMode, useScope } from "@/lib/scope";
 import { AdminOnly, CopyField, isJsonEqual, NumberInput, SaveBar, Segmented, SettingRow, useUnsavedGuard } from "@/pages/automation/shared";
 import { ArchivedBadge, ArchivedToggle, dash, RowMenu, useArchiveActions } from "@/pages/psa/common";
@@ -125,7 +125,7 @@ function BillingSettingsPage({ side }: { side: "ar" | "ap" }) {
   const dirty = !!data && !!form && !isJsonEqual(form, fromData(data));
   useUnsavedGuard(dirty);
 
-  if (error) return <ErrorNote error={error} />;
+  if (noPage(error, data)) return <ErrorNote error={error} />;
   if (isLoading || !data || !form) return <Loading />;
 
   const set = (patch: Partial<Form>) => { setForm((f) => (f ? { ...f, ...patch } : f)); setSaveError(null); };

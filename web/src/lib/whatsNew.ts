@@ -59,6 +59,25 @@ export const WHATS_NEW: WhatsNewRelease[] = [
         link: "Open Policies",
       },
       {
+        title: "You stay signed in while you work",
+        body: "You are signed out after 12 hours without using IT-Kajigger, no longer 12 hours after you signed in. Choose another time, from 15 minutes to 7 days, in Settings.",
+        to: "/admin/settings?tab=sign-in",
+        link: "Open Settings",
+        admin: true,
+      },
+      {
+        title: "Name devices by their type",
+        body: "The name pattern in a configuration takes {type}: LAPTOP, DESKTOP, TABLET, SERVER, or VM, and {type:3} for the first three letters. Tablets are a type of their own once a device has agent 0.1.47.",
+        to: "/configurations",
+        link: "Open Configurations",
+      },
+      {
+        title: "Two kinds of failing software updates fix themselves",
+        body: "Chrome's package often refuses a new version for a day or two, because Google already replaced the file. The agent now installs that file when Google signed it, and does the same for other packages whose publisher it can confirm. It also installs packages whose script looks for an installer under the wrong name. This needs agent 0.1.47.",
+        to: "/patching",
+        link: "Open Patching",
+      },
+      {
         title: "Clients with two or more agreements: check past invoices",
         body: "Hours that one of several agreements includes could lose their cover later and go on an automatic invoice. That no longer happens. Hours that are not billed yet are covered again where that is certain; the rest waits under Unbilled work, and the activity feed says how much for each client. Please look through past invoices of these clients for hours an agreement includes.",
         to: "/unbilled",

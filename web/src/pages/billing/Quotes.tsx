@@ -6,7 +6,7 @@ import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import { DataTable, useList, type Column } from "@/components/table";
 import { ScopeNote } from "@/layout/AppShell";
 import { Badge, Button, Card, Checkbox, EmptyState, ErrorNote, Field, Input, Loading, Modal, PageHeader, Tabs, Textarea, Tooltip, useFeedback, type Tone } from "@/components/ui";
-import { api, ApiError, errorMessage } from "@/lib/api";
+import { api, ApiError, errorMessage, noPage } from "@/lib/api";
 import { dateInput } from "@/lib/format";
 import { useCanEdit, useInvalidate, useScope } from "@/lib/scope";
 import { CopyButton, useUnsavedGuard } from "@/pages/automation/shared";
@@ -135,7 +135,7 @@ export function QuotePage() {
     if (q) reset(q);
   }, [q?.updated_at]); // eslint-disable-line react-hooks/exhaustive-deps
   const back = <Link to={scope.to("/quotes")} className="mb-2 inline-flex items-center gap-1 text-[13px] font-medium text-ink-500 hover:text-ink-800"><ArrowLeft className="size-3.5" /> Quotes</Link>;
-  if (error) {
+  if (noPage(error, q)) {
     if (error instanceof ApiError && error.status === 404) {
       return (
         <>

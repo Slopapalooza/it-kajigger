@@ -9,7 +9,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, useParams, useSearchParams } from "react-router";
 import { OnlineDot } from "@/components/bits";
 import { Badge, Button, Card, cx, EmptyState, ErrorNote, Field, HelpTip, Input, Loading, MetaList, PageHeader, Select, Switch, Tabs, Textarea, useFeedback } from "@/components/ui";
-import { api, errorMessage, type List } from "@/lib/api";
+import { api, errorMessage, noPage, type List } from "@/lib/api";
 import { plural, timeAgo } from "@/lib/format";
 import { useCan, useCanWrite, useInvalidate, useMode, useScope } from "@/lib/scope";
 import { validateSchedule, type Schedule } from "../ScheduleEditor";
@@ -136,7 +136,7 @@ function Editor({ id }: { id: number }) {
   }, [data, header, parentChanged, newParent.data]);
   const parentName = header?.parent_id == null ? "" : rows.find((r) => r.id === header.parent_id)?.name ?? data?.parent_name ?? "the parent policy";
 
-  if (error) {
+  if (noPage(error, data)) {
     return (
       <>
         <BackLink to={scope.to("/policies")} />

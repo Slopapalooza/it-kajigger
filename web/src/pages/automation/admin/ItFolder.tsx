@@ -4,7 +4,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState, type FormEvent } from "react";
 import { Link } from "react-router";
 import { Button, Card, ErrorNote, Field, Input, Loading, useFeedback } from "@/components/ui";
-import { api, errorMessage } from "@/lib/api";
+import { api, errorMessage, noPage } from "@/lib/api";
 import { DEFAULT_IT_FOLDER, folderPathProblem, type ItFolder } from "@/lib/library";
 import { useMode } from "@/lib/scope";
 import { useUnsavedGuard } from "../shared";
@@ -61,7 +61,7 @@ export function ItFolderTab() {
     }
   };
 
-  if (error) return <ErrorNote error={error} />;
+  if (noPage(error, data)) return <ErrorNote error={error} />;
   if (isLoading || !data) return <Loading />;
   const clients = data.clients ?? [];
   return (

@@ -10,7 +10,7 @@ import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import { healthLabel, healthTone } from "@/components/bits";
 import { JobDrawer, RunScriptDialog } from "@/components/jobs";
 import { Badge, Button, Checkbox, EmptyState, ErrorNote, HelpTip, Loading, Menu, MetaList, Modal, PageHeader, useFeedback, type MenuItem } from "@/components/ui";
-import { api, ApiError, errorMessage } from "@/lib/api";
+import { api, ApiError, errorMessage, noPage } from "@/lib/api";
 import { useCan, useInvalidate, useScope } from "@/lib/scope";
 import { useDeviceConfigurations } from "@/lib/configurations";
 import AdminAccessTab from "@/pages/jit/DeviceTab";
@@ -181,7 +181,7 @@ export default function DevicePage() {
 
   if (!Number.isFinite(id)) return <EmptyState icon={Monitor} title="Device not found" />;
   if (isLoading) return <Loading label="Loading device" />;
-  if (error || !device || !ops) {
+  if (!device || !ops || noPage(error, device)) {
     if (error instanceof ApiError && error.status === 404) {
       return (
         <EmptyState icon={Monitor} title="Device not found" action={<Link to={scope.to("/devices")}><Button>Back to devices</Button></Link>}>

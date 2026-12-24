@@ -580,6 +580,10 @@ export function formOf(c: Configuration): ConfigForm {
   };
 }
 
+/** The form with what the stored parts say about refused passwords now: that comes in while the form is open. */
+export const withRefusals = (f: ConfigForm, c: Configuration): ConfigForm =>
+  ({ ...f, parts: f.parts.map((p) => ({ ...p, refused: (p.id && c.parts.find((s) => s.id === p.id)?.credentials_refused) || null })) });
+
 /** Problems of the bundle (`general`) and of each part by its `uid`. */
 export type FormProblems = { general: Problems; parts: Record<string, Problems> };
 export const problemCount = (p: FormProblems) => Object.keys(p.general).length + Object.values(p.parts).reduce((n, x) => n + Object.keys(x).length, 0);

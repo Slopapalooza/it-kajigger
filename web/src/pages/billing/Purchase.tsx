@@ -4,7 +4,7 @@ import { ArrowLeft, Ban, CircleDollarSign, Lock, PackageCheck, Paperclip, Plus, 
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import { Badge, Button, Card, Checkbox, cx, EmptyState, ErrorNote, Field, Input, Loading, MetaList, Select, Textarea, useFeedback } from "@/components/ui";
-import { api, ApiError, errorMessage, type List } from "@/lib/api";
+import { api, ApiError, errorMessage, noPage, type List } from "@/lib/api";
 import { dateInput, fmtDateTime } from "@/lib/format";
 import { useCanEdit, useInvalidate, useMode, useScope } from "@/lib/scope";
 import { useUnsavedGuard } from "@/pages/automation/shared";
@@ -450,7 +450,7 @@ function PurchaseEditor({ purchase, initialLines }: { purchase: PurchaseDetail |
 function ExistingPurchase({ id }: { id: string }) {
   const scope = useScope();
   const { data, error, isLoading } = useQuery({ queryKey: ["purchase", id], queryFn: () => api.get<PurchaseDetail>(`/billing/purchases/${id}`) });
-  if (error) {
+  if (noPage(error, data)) {
     if (error instanceof ApiError && error.status === 404) {
       return <div className="rounded-xl border border-ink-200 bg-white shadow-card"><EmptyState icon={ShoppingCart} title="Purchase not found" action={<Link to={scope.to("/purchases")}><Button>Back to purchases</Button></Link>}>It may have been deleted.</EmptyState></div>;
     }

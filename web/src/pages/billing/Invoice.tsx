@@ -6,7 +6,7 @@ import {
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import { Badge, Button, Card, cx, EmptyState, ErrorNote, Field, Input, Loading, Menu, Textarea, Tooltip, useFeedback, type MenuItem } from "@/components/ui";
-import { api, ApiError, errorMessage } from "@/lib/api";
+import { api, ApiError, errorMessage, noPage } from "@/lib/api";
 import { dateInput, fmtDateTime } from "@/lib/format";
 import { useCanEdit, useInvalidate, useScope } from "@/lib/scope";
 import { CopyButton, useUnsavedGuard } from "@/pages/automation/shared";
@@ -370,7 +370,7 @@ function ExistingInvoice({ id }: { id: string }) {
     [form, inv, rates.data],
   );
 
-  if (error) {
+  if (noPage(error, inv)) {
     if (error instanceof ApiError && error.status === 404) {
       return (
         <>

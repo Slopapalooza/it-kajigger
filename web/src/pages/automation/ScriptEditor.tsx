@@ -8,7 +8,7 @@ import { TagsInput } from "@/components/form";
 import { JobDrawer, ScriptVariables, SECRET_PLACEHOLDER } from "@/components/jobs";
 import { LibraryFileSelect } from "@/components/LibraryFileSelect";
 import { Badge, Button, Card, Checkbox, cx, Drawer, EmptyState, ErrorNote, Field, HelpTip, IconButton, Input, Loading, Modal, PageHeader, Select, Textarea, useFeedback } from "@/components/ui";
-import { api, errorMessage, type List } from "@/lib/api";
+import { api, errorMessage, noPage, type List } from "@/lib/api";
 import { fmtDateTime, fmtDuration, plural, timeAgo } from "@/lib/format";
 import { useCan, useCanWrite, useInvalidate, useScope } from "@/lib/scope";
 import { deviceLabel, DevicePickerDialog, type PickedDevice } from "./DevicePicker";
@@ -440,7 +440,7 @@ function Editor({ id }: { id: number | null }) {
     else setPicking(true);
   };
 
-  if (id !== null && error) {
+  if (id !== null && noPage(error, data)) {
     return (
       <>
         <BackLink to={scope.to("/scripts")} />

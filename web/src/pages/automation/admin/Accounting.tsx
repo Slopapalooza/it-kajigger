@@ -7,7 +7,7 @@ import { AlertTriangle, BookOpenCheck, CheckCircle2, Circle, Download, KeyRound,
 import { useEffect, useState } from "react";
 import { Link, useSearchParams } from "react-router";
 import { Badge, Button, Card, cx, ErrorNote, Field, Input, Loading, PageHeader, Switch, Tabs, useFeedback } from "@/components/ui";
-import { api, errorMessage, type List } from "@/lib/api";
+import { api, errorMessage, noPage, type List } from "@/lib/api";
 import { fmtDateTime } from "@/lib/format";
 import { AdminOnly, CopyField, isJsonEqual, SaveBar, Segmented, useUnsavedGuard } from "../shared";
 import {
@@ -78,7 +78,7 @@ function Page() {
     if (e || sp.get("connected")) setSp(sp.get("connected") ? { tab: "mapping" } : {}, { replace: true });
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  if (error) return <ErrorNote error={error} />;
+  if (noPage(error, data)) return <ErrorNote error={error} />;
   if (isLoading || !data || !form) return <Loading />;
   const set = (p: Partial<Settings>) => setForm({ ...form, ...p });
   const dirty = !isJsonEqual(form, data.settings) || secret !== "";

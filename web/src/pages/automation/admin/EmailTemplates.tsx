@@ -5,7 +5,7 @@ import { ArrowLeft, ChevronRight, Mails, RotateCcw } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, useParams } from "react-router";
 import { Badge, Button, Card, ErrorNote, Field, Input, Loading, PageHeader, Spinner, Textarea, useDebounced, useFeedback } from "@/components/ui";
-import { api, errorMessage, type List } from "@/lib/api";
+import { api, errorMessage, noPage, type List } from "@/lib/api";
 import { timeAgo } from "@/lib/format";
 import { useMode, useScope } from "@/lib/scope";
 import { AdminOnly, useUnsavedGuard } from "../shared";
@@ -125,7 +125,7 @@ function EditorPage({ templateKey }: { templateKey: string }) {
     return () => ctl.abort();
   }, [draft, templateKey, data]);
 
-  if (error) return <ErrorNote error={error} />;
+  if (noPage(error, data)) return <ErrorNote error={error} />;
   if (isLoading || !data) return <Loading />;
 
   const insert = (name: string) => {
