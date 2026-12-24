@@ -79,6 +79,8 @@ func TestRouteTablePermissions(t *testing.T) {
 		{"PATCH", "/rmm/configurations/7", []string{"automation.edit"}},
 		{"POST", "/rmm/configurations/7/policies", []string{"automation.edit"}},
 		{"POST", "/rmm/configurations/7/retry", []string{"automation.edit", "devices.manage"}},
+		{"POST", "/rmm/policies/7/refresh", []string{"automation.edit", "devices.manage", "devices.run"}},
+		{"POST", "/rmm/policies/7/duplicate", []string{"automation.edit"}},
 		{"GET", "/rmm/policy-templates/settings", []string{"devices.view"}},
 		{"POST", "/rmm/policy-templates", []string{"admin"}},
 		{"DELETE", "/rmm/policy-templates/4", []string{"admin"}},
@@ -170,6 +172,8 @@ func TestCheckRoute(t *testing.T) {
 		{"limited manager retries", limitedManager, "POST", "/rmm/configurations/7/retry", true},
 		{"limited manager cannot change one", limitedManager, "PATCH", "/rmm/configurations/7", false},
 		{"readonly cannot retry", readonly, "POST", "/rmm/configurations/7/retry", false},
+		{"limited manager refreshes a policy", limitedManager, "POST", "/rmm/policies/7/refresh", true},
+		{"readonly cannot refresh a policy", readonly, "POST", "/rmm/policies/7/refresh", false},
 		{"readonly reads configurations", readonly, "GET", "/rmm/configurations/7", true},
 		// Local administrator passwords: revealing needs "Reveal secrets" and the device; rotating is managing it.
 		{"revealer reveals an admin password", revealer, "POST", "/rmm/devices/1/admin-passwords/2/reveal", true},

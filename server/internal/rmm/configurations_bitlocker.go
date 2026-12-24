@@ -378,7 +378,9 @@ func (m *module) noteEncryptionReport(ctx context.Context, deviceID int64) {
 	if m.a.DB.QueryRow(ctx, bitlockerInUse).Scan(&any) != nil || !any {
 		return
 	}
-	if _, err := m.evalBitlocker(ctx, deviceID, false); err != nil {
+	c := m.hub.get(deviceID)
+	force := c != nil && c.takeBitlockerForce(time.Now())
+	if _, err := m.evalBitlocker(ctx, deviceID, force); err != nil {
 		slog.Warn("bitlocker by configuration", "device", deviceID, "err", err)
 	}
 }

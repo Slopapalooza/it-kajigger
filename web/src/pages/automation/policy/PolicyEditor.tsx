@@ -2,7 +2,7 @@
 // The policy's own `config` is edited here; inherited values come from the parent's merged settings.
 import { useQuery } from "@tanstack/react-query";
 import {
-  Activity, AppWindow, ArrowLeft, BellRing, CalendarClock, FileDown, Settings2, Folder, Ghost, GitBranch, Globe2, Lock, Monitor, PackagePlus, RefreshCcw, Save, ScreenShare, ShieldAlert, SlidersHorizontal,
+  Activity, AppWindow, ArrowLeft, BellRing, CalendarClock, FileDown, Settings2, Folder, Ghost, GitBranch, Globe2, ListRestart, Lock, Monitor, PackagePlus, RefreshCcw, Save, ScreenShare, ShieldAlert, SlidersHorizontal,
   type LucideIcon,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
@@ -351,6 +351,24 @@ function DevicesTab({ id, enabled, row, assignments }: {
 }) {
   const scope = useScope();
   const { single } = useMode();
+  const { toast } = useFeedback();
+  const canRun = useCan("devices.run");
+  const canManage = useCan("devices.manage");
+  const canEdit = useCan("automation.edit");
+  const [refreshing, setRefreshing] = useState(false);
+  const refreshPolicy = async () => {
+    setRefreshing(true);
+    try {
+      const r = await api.post<{ sent: number; offline: number }>(`/rmm/policies/${id}/refresh`);
+      const rest = r.offline > 0 ? ` ${plural(r.offline, "offline device")} will get it on connecting.` : "";
+      if (r.sent > 0) toast(`${plural(r.sent, "online device")} ${r.sent === 1 ? "applies" : "apply"} the policy again now.${rest}`);
+      else toast(`No device of this policy is online.${rest}`, "info");
+    } catch (e) {
+      toast(errorMessage(e), "error");
+    } finally {
+      setRefreshing(false);
+    }
+  };
   const devices = useQuery({
     queryKey: ["list", "/rmm/devices", "policy-devices", id],
     queryFn: () => api.get<List<PolicyDevice>>("/rmm/devices", { policy_id: id, limit: 25, sort: "hostname" }),
@@ -387,7 +405,17 @@ function DevicesTab({ id, enabled, row, assignments }: {
       <Card
         title="Devices it applies to"
         pad={false}
-        actions={<Link to={scope.to(`/devices?policy_id=${id}`)} className="text-[13px] font-medium text-brand-700 hover:underline">Open in the device grid</Link>}
+        actions={
+          <div className="flex items-center gap-3">
+            {enabled && (canRun || canManage || canEdit) && (
+              <>
+                <Button size="sm" icon={ListRestart} loading={refreshing} onClick={() => void refreshPolicy()}>Refresh online devices</Button>
+                <HelpTip>Changes to a policy reach online devices as soon as you save them. This has the devices apply all of it again now, for example after you fixed what a device reported: configurations run again, and BitLocker is tried without waiting.</HelpTip>
+              </>
+            )}
+            <Link to={scope.to(`/devices?policy_id=${id}`)} className="text-[13px] font-medium text-brand-700 hover:underline">Open in the device grid</Link>
+          </div>
+        }
       >
         {devices.error ? <div className="p-4"><ErrorNote error={devices.error} /></div> : devices.isLoading ? <Loading /> : (devices.data?.items.length ?? 0) === 0 ? (
           <EmptyState icon={Monitor} title="It applies to no devices" />

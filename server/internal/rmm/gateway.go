@@ -693,18 +693,27 @@ func (m *module) handleFrame(ctx context.Context, c *agentConn, raw []byte) {
 // pushPolicy sends the effective policy when the agent's version differs. A policy that could not be read completely is
 // not sent: the device keeps the one it has, and its next heartbeat asks again.
 func (m *module) pushPolicy(ctx context.Context, c *agentConn) {
+	if _, err := m.sendPolicy(ctx, c, false); err != nil {
+		slog.Warn("resolve policy", "device", c.deviceID, "err", err)
+	}
+}
+
+// sendPolicy is pushPolicy's work; with again, a policy the agent already has goes out as well, and the agent applies
+// all of it again. It reports whether one was sent.
+func (m *module) sendPolicy(ctx context.Context, c *agentConn, again bool) (bool, error) {
 	ep, err := m.resolvePolicy(ctx, c.deviceID)
 	if err != nil {
-		slog.Warn("resolve policy", "device", c.deviceID, "err", err)
-		return
+		return false, err
 	}
-	if int64(ep.AgentVer) == c.policyVer.Load() {
-		return
+	if !again && int64(ep.AgentVer) == c.policyVer.Load() {
+		return false, nil
 	}
-	if c.push(map[string]any{"type": "policy", "version": ep.AgentVer, "config": ep.AgentCfg}) {
-		c.policyVer.Store(int64(ep.AgentVer))
-		_, _ = m.a.DB.Exec(ctx, `update devices set policy_version_applied = $2 where id = $1`, c.deviceID, ep.AgentVer)
+	if !c.push(map[string]any{"type": "policy", "version": ep.AgentVer, "config": ep.AgentCfg}) {
+		return false, nil
 	}
+	c.policyVer.Store(int64(ep.AgentVer))
+	_, _ = m.a.DB.Exec(ctx, `update devices set policy_version_applied = $2 where id = $1`, c.deviceID, ep.AgentVer)
+	return true, nil
 }
 
 // policyRefreshLimit is how long refreshPolicies spends on one device at most.

@@ -302,7 +302,7 @@ apply (a network on a desktop without Wi-Fi) does not hide the parts that did.
 | Waits for a restart | Windows applies the change at the next restart. IT-Kajigger restarts a device only for a domain join or a new name, and only when that part says so (when nobody is signed in, or at a set time with a 15-minute notice). |
 | In progress | BitLocker is being turned on, or Windows is encrypting the drive. |
 | Differs | The configuration only reports, and the device has something else than it sets. Nothing was changed. |
-| Failed | The device tried and could not apply it; the reason is shown. **Retry** asks it to try every part again now. |
+| Failed | The device tried and could not apply it; the reason is shown. **Retry** asks it to try every part again now. To have a device apply its whole policy again, choose **Refresh policy** in its menu, or **Refresh online devices** under **Devices using this policy** in the policy. |
 | Not applicable | It cannot apply here, such as a Wi-Fi network on a desktop without a Wi-Fi adapter, or a setting this Windows edition ignores. |
 | Overridden | A stronger configuration sets everything this one sets. |
 | Removing | The device is undoing it. |

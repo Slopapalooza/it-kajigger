@@ -20,6 +20,9 @@ type agentConn struct {
 	// it could not be read: the next heartbeat tries again).
 	signingVer  atomic.Uint64
 	updateCheck atomic.Int64 // unix time the device was last considered for an agent update
+	// bitlockerForce is the unix time a technician asked to look at BitLocker again (policy_refresh.go), until the drive
+	// report asked for then has come in.
+	bitlockerForce atomic.Int64
 	// serverURL is the server address the agent uses, from its hello ("" before agent 0.1.26).
 	serverURL    string
 	addressOffer atomic.Int64 // unix time the agent was last told the server's https address

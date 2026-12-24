@@ -1,7 +1,7 @@
 // Device grid: health-first list of every managed device with URL-synced filters, saved groups, and bulk actions.
 import { useQuery } from "@tanstack/react-query";
 import {
-  Bookmark, BookmarkPlus, ChevronDown, Download, FolderOpen, FolderPlus, ListFilter, Lock, LockOpen, Monitor, MoreHorizontal, Play, Power, RefreshCcw, RotateCw, ScanSearch, ScreenShare,
+  Bookmark, BookmarkPlus, ChevronDown, Download, FolderOpen, FolderPlus, ListFilter, ListRestart, Lock, LockOpen, Monitor, MoreHorizontal, Play, Power, RefreshCcw, RotateCw, ScanSearch, ScreenShare,
   ShieldCheck, SlidersHorizontal, UserCheck, UserX, Wrench,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
@@ -197,6 +197,7 @@ export default function Devices() {
     updateAgent.item,
   ] : [];
   const runItems: MenuItem[] = canRun ? [
+    { label: "Refresh policy", icon: ListRestart, onSelect: () => void bulk("Refresh policy", "policy_refresh") },
     {
       label: "Turn on Defender protections…", icon: Power,
       onSelect: () => void bulk("Turn on Defender protections", "av_enable", { all: true }, {

@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -83,6 +84,9 @@ func TestConfigurationPilots(t *testing.T) {
 		return m.complianceConfigurations(ctx, ids)
 	}
 	t.Cleanup(func() { compliance.ConfigurationsOf = of })
+	r.Post("/devices/{id}/actions", httpx.H(m.deviceVerb("actions")))
+	r.Post("/devices/bulk", httpx.H(m.bulkDevices))
+	r.Post("/policies/{id}/refresh", httpx.H(m.refreshPolicyDevices))
 	r.Get("/devices/{id}/compliance", httpx.H(m.deviceCompliance))
 	r.Put("/devices/{id}/compliance/{check}/exception", httpx.H(m.putComplianceException))
 	r.Delete("/devices/{id}/compliance/{check}/exception", httpx.H(m.deleteComplianceException))
@@ -374,13 +378,86 @@ func TestConfigurationPilots(t *testing.T) {
 	if jobs() != 1 || state() != "failed" {
 		t.Fatalf("after a failure: %d jobs, state %s", jobs(), state())
 	}
-	if _, err := m.evalBitlocker(ctx, pilotDev, true); err != nil || jobs() != 2 {
+	// Refresh policy: the policy goes out although the device has it, its configurations run again, BitLocker is tried
+	// without the wait, and the drive is read again.
+	frames := func(dev int64) (types []string) {
+		for {
+			select {
+			case b := <-conns[dev].send:
+				var f struct {
+					Type string `json:"type"`
+				}
+				_ = json.Unmarshal(b, &f)
+				types = append(types, f.Type)
+			default:
+				return
+			}
+		}
+	}
+	m.pushPolicy(ctx, conns[pilotDev])
+	frames(pilotDev)
+	if m.pushPolicy(ctx, conns[pilotDev]); len(frames(pilotDev)) != 0 {
+		t.Fatal("an unchanged policy was sent")
+	}
+	call(200, "POST", fmt.Sprintf("/devices/%d/actions", pilotDev), map[string]any{"action": "policy_refresh"})
+	if f := frames(pilotDev); !slices.Contains(f, "policy") || !slices.Contains(f, "configurations_retry") || jobs() != 2 {
+		t.Fatalf("Refresh policy: %v, %d jobs", f, jobs())
+	}
+	reads := func() (n int) {
+		mustDo(t, a.DB.QueryRow(ctx, `select count(*) from jobs where device_id = $1 and kind = 'inventory' and payload = '{"sections": ["encryption"]}'`, pilotDev).Scan(&n))
+		return
+	}
+	if reads() != 1 {
+		t.Fatalf("%d reports of the drive asked for", reads())
+	}
+	// The report a refresh asked for counts without the wait, once: here the drive is ready only now.
+	mustExec(t, ctx, a.DB, `update jobs set status = 'failed', error = 'TPM is not ready', finished_at = now() where device_id = $1 and kind = $2`, pilotDev, bitlockerJobKind)
+	encryption(pilotDev, strings.Replace(strings.Replace(off, `"state": "ready", "ready": true`, `"state": "blocked", "ready": false`, 1),
+		`"checks": []`, `"checks": [{"id": "tpm", "label": "TPM", "status": "fail", "detail": "Not ready.", "fix": ""}]`, 1))
+	if err := m.recheckBitlocker(ctx, pilotDev); err != nil || jobs() != 2 || state() != "failed" {
+		t.Fatalf("blocked: %v, %d jobs, state %s", err, jobs(), state())
+	}
+	encryption(pilotDev, off)
+	if m.noteEncryptionReport(ctx, pilotDev); jobs() != 3 || state() != "in_progress" {
+		t.Fatalf("the report after a refresh: %d jobs, state %s", jobs(), state())
+	}
+	mustExec(t, ctx, a.DB, `update jobs set status = 'failed', error = 'TPM is not ready', finished_at = now() where device_id = $1 and kind = $2`, pilotDev, bitlockerJobKind)
+	encryption(pilotDev, off)
+	if m.noteEncryptionReport(ctx, pilotDev); jobs() != 3 || state() != "failed" {
+		t.Fatalf("a later report waits again: %d jobs, state %s", jobs(), state())
+	}
+	if _, err := m.evalBitlocker(ctx, pilotDev, true); err != nil || jobs() != 4 {
 		t.Fatalf("Retry: %v, %d jobs", err, jobs())
 	}
+	// For a policy: its online devices, and how many are offline.
+	waitFor := func(dev int64) {
+		t.Helper()
+		for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+			if slices.Contains(frames(dev), "policy") {
+				return
+			}
+		}
+		t.Fatalf("device %d got no policy", dev)
+	}
+	frames(pilotDev)
+	frames(otherDev)
+	m.hub.remove(conns[otherDev])
+	if res := call(200, "POST", fmt.Sprintf("/policies/%d/refresh", policyID), nil); num(res["sent"]) != 1 || num(res["offline"]) != 2 {
+		t.Fatalf("refresh of a policy: %s", lastBody)
+	}
+	waitFor(pilotDev)
+	res = call(200, "POST", "/devices/bulk", map[string]any{"device_ids": []int64{pilotDev, otherDev}, "action": "policy_refresh"})
+	if num(res["done"]) != 1 || len(res["failed"].([]any)) != 1 || !strings.Contains(lastBody, "offline") {
+		t.Fatalf("bulk refresh: %s", lastBody)
+	}
+	waitFor(pilotDev)
+	call(409, "POST", fmt.Sprintf("/devices/%d/actions", otherDev), map[string]any{"action": "policy_refresh"})
+	call(404, "POST", "/policies/999999999/refresh", nil)
+	m.hub.add(conns[otherDev])
 	mustExec(t, ctx, a.DB, `update jobs set status = 'success', finished_at = now() where device_id = $1 and kind = $2 and status <> 'failed'`, pilotDev, bitlockerJobKind)
 	encryption(pilotDev, on)
 	m.noteEncryptionReport(ctx, pilotDev)
-	if state() != "applied" || jobs() != 2 {
+	if state() != "applied" || jobs() != 4 {
 		t.Fatalf("protected: %d jobs, state %s", jobs(), state())
 	}
 	// The agent's own report never touches the part, and a part that no longer applies leaves no row.

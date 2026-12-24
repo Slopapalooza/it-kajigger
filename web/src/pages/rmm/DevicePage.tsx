@@ -1,7 +1,7 @@
 // Device dashboard: header with state and actions, then one tab per area. The active tab lives in the URL (?tab=).
 import { useQuery } from "@tanstack/react-query";
 import {
-  ChevronDown, ChevronLeft, Download, Lock, LockOpen, Monitor, Play, Power, RefreshCcw, RotateCw, ScanSearch, ShieldAlert, ShieldCheck, Ticket,
+  ChevronDown, ChevronLeft, Download, ListRestart, Lock, LockOpen, Monitor, Play, Power, RefreshCcw, RotateCw, ScanSearch, ShieldAlert, ShieldCheck, Ticket,
   Trash2, UserCheck, UserX, Wrench,
   UserPlus,
 } from "lucide-react";
@@ -210,6 +210,7 @@ export default function DevicePage() {
       { label: "Restart", icon: RotateCw, onSelect: () => void ops.act("reboot", {}, { ask: { title: `Restart ${name}?`, message: "The device restarts right away. Anyone signed in will lose unsaved work.", confirmLabel: "Restart", danger: true } }) },
       { label: "Shut down", icon: Power, onSelect: () => void ops.act("shutdown", {}, { ask: { title: `Shut down ${name}?`, message: "The device powers off and cannot be managed until someone turns it back on.", confirmLabel: "Shut down", danger: true } }) },
       { label: "Refresh inventory", icon: RefreshCcw, onSelect: () => void ops.act("inventory") },
+      { label: "Refresh policy", icon: ListRestart, onSelect: () => void ops.act("policy_refresh", {}, { done: `${name} applies its policy again now` }) },
     ] : [],
     canRun ? [
       { label: "Scan for updates", icon: ScanSearch, onSelect: () => void ops.act("patch_scan") },

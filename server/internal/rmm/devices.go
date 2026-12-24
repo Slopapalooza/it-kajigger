@@ -665,6 +665,12 @@ func (m *module) deviceAction(ctx context.Context, deviceID, userID int64, actio
 		spec.ExpiresIn = time.Hour
 	case "inventory":
 		spec.Name, spec.Payload = "Refresh inventory", map[string]any{"sections": []string{}}
+	case "policy_refresh":
+		c, err := m.refreshTarget(ctx, deviceID)
+		if err != nil {
+			return 0, err
+		}
+		return 0, m.refreshDevicePolicy(ctx, c)
 	case "patch_scan":
 		spec.Name, spec.Timeout = "Scan for updates", 3600
 	case "patch_install":
@@ -805,6 +811,9 @@ func (m *module) deviceVerb(verb string) httpx.Handler {
 			if jobID, err = m.deviceAction(ctx, id, auth.From(ctx).ID, str("action"), params); err == nil {
 				out["job_id"], out["online"] = jobID, m.hub.online(id)
 				summary := str("action") + " on " + dev.Name
+				if str("action") == "policy_refresh" {
+					summary = "Refreshed the policy on " + dev.Name
+				}
 				if str("action") == "av_enable" {
 					features, all, _ := avEnableParams(params)
 					summary = avEnableName(features, all) + " on " + dev.Name
@@ -884,6 +893,7 @@ func (m *module) bulkDevices(w http.ResponseWriter, r *http.Request) error {
 	str := func(k string) string { s, _ := in.Params[k].(string); return strings.TrimSpace(s) }
 	done, failed, warned := 0, []map[string]any{}, []map[string]any{}
 	var doneIDs []int64
+	var refresh []*agentConn
 	runName := ""
 	for _, id := range in.DeviceIDs {
 		var err error
@@ -919,6 +929,11 @@ func (m *module) bulkDevices(w http.ResponseWriter, r *http.Request) error {
 			err = m.setMaintenance(ctx, r, id, nil, "")
 		case "update_agent":
 			_, err = m.requestUpdate(ctx, r, id, str("version"))
+		case "policy_refresh":
+			var c *agentConn
+			if c, err = m.refreshTarget(ctx, id); err == nil {
+				refresh = append(refresh, c)
+			}
 		case "move_folder":
 			f, _ := in.Params["folder_id"].(float64)
 			if f <= 0 {
@@ -949,8 +964,13 @@ func (m *module) bulkDevices(w http.ResponseWriter, r *http.Request) error {
 		m.policies.clear()
 		m.refreshPolicies()
 	}
+	if len(refresh) > 0 {
+		m.refreshDevicePolicies(refresh)
+	}
 	what := in.Action
 	switch in.Action {
+	case "policy_refresh":
+		what = "Refreshed the policy"
 	case "av_enable":
 		features, all, _ := avEnableParams(in.Params)
 		what = avEnableName(features, all)

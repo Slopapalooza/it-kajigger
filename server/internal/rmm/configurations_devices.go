@@ -594,7 +594,7 @@ func (m *module) retryConfiguration(w http.ResponseWriter, r *http.Request) erro
 		c := m.hub.get(did)
 		// Parts this server applies: look at the device now, without the wait after a failure.
 		if viaServer {
-			if _, err := m.evalBitlocker(ctx, did, true); err != nil {
+			if err := m.recheckBitlocker(ctx, did); err != nil {
 				slog.Warn("retry bitlocker", "device", did, "err", err)
 			}
 			if !viaAgent && c != nil && c.approved {

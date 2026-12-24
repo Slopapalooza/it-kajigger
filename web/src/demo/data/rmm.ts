@@ -1691,7 +1691,7 @@ const actionNames: Record<string, string> = {
   patch_install: "Installing updates", av_scan: "Antivirus scans", av_update: "Updating definitions", av_threat_action: "Acting on threats",
   av_enable: "Turning on Defender protections", software_install: "Installing software", software_uninstall: "Uninstalling software",
   software_upgrade: "Upgrading software", process_kill: "Ending processes", list_processes: "Listing processes", run: "Running scripts",
-  isolate: "Lockdown", release: "Lockdown", update_agent: "Agent updates",
+  isolate: "Lockdown", release: "Lockdown", update_agent: "Agent updates", policy_refresh: "Refreshing a policy",
 };
 const actionUnavailable = (action: string) => unavailable(actionNames[action] ?? "This action");
 
@@ -2033,6 +2033,7 @@ export function register() {
   get("/rmm/groups/:id", (c) => find(groups, c.params.id!, "group"));
   get("/rmm/policies", (c) => list(policies(), c, { defaultSort: "name" }));
   get("/rmm/policies/:id", (c) => policyDetail(c.params.id!));
+  on("POST", "/rmm/policies/:id/refresh", () => { throw actionUnavailable("policy_refresh"); });
   get("/rmm/asr-rules", () => ({ items: asrCatalog, total: asrCatalog.length }));
 
   // Alerts

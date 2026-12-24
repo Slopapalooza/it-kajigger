@@ -153,6 +153,7 @@ func Mount(pub, priv chi.Router, a *app.App) {
 		r.Patch("/policies/{id}", h(m.savePolicy))
 		r.Delete("/policies/{id}", h(m.deletePolicy))
 		r.Post("/policies/{id}/duplicate", h(m.duplicatePolicy))
+		r.Post("/policies/{id}/refresh", h(m.refreshPolicyDevices))
 		m.mountFolders(r)
 
 		// Monitoring

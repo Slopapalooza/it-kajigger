@@ -255,6 +255,8 @@ var rules = compile([]struct {
 	// The administrative templates that Group Policy settings are picked from are shared by all configurations.
 	{write, "/rmm/policy-templates/**", p("admin"), false},
 	{write, "/rmm/compliance/settings", p("admin"), false},
+	// Refresh has devices apply the policy they already have, like Retry above (the handler filters the devices).
+	{write, "/rmm/policies/{}/refresh", p("automation.edit", "devices.manage", "devices.run"), false},
 	{write, "/rmm/policies/**", p("automation.edit"), false},
 	// Device folders: moving devices is device management; the folder trees and their policy lists are automation.
 	{get, "/rmm/device-folders/{}/install", p("devices.manage"), false}, // the Add device dialog

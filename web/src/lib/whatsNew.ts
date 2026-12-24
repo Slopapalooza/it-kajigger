@@ -53,6 +53,12 @@ export const WHATS_NEW: WhatsNewRelease[] = [
         admin: true,
       },
       {
+        title: "Refresh policy",
+        body: "Devices get policy changes as soon as you save them. When you fixed something on a device and don't want to wait for its next check, choose Refresh policy in the device's menu, for selected devices under More, or for every online device under Devices using this policy in a policy. They apply everything again now, and BitLocker is tried without the wait after a failure.",
+        to: "/policies",
+        link: "Open Policies",
+      },
+      {
         title: "Clients with two or more agreements: check past invoices",
         body: "Hours that one of several agreements includes could lose their cover later and go on an automatic invoice. That no longer happens. Hours that are not billed yet are covered again where that is certain; the rest waits under Unbilled work, and the activity feed says how much for each client. Please look through past invoices of these clients for hours an agreement includes.",
         to: "/unbilled",
