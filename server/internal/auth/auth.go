@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -23,7 +24,8 @@ import (
 
 const (
 	CookieName  = "kj_session"
-	sessionTTL  = 12 * time.Hour
+	sessionTTL  = 30 * 24 * time.Hour // the longest a session lasts, however busy; unused ones end much sooner (sessionIdleSQL)
+	idleHeader  = "X-Idle-Seconds"    // how long ago the technician last used the page, sent by the web interface
 	csrfHeader  = "X-Requested-With"
 	csrfValue   = "kajigger"
 	argonTime   = 2
@@ -31,6 +33,22 @@ const (
 	argonThread = 2
 	argonKeyLen = 32
 )
+
+// The "sign_in" setting's idle_minutes: a session ends when nobody used it for this long.
+const (
+	SignInSetting      = "sign_in"
+	DefaultIdleMinutes = 12 * 60
+	MinIdleMinutes     = 15
+	MaxIdleMinutes     = 7 * 24 * 60
+)
+
+// sessionIdleSQL is the interval a session s may go unused.
+var sessionIdleSQL = fmt.Sprintf(`make_interval(mins => coalesce((select case when jsonb_typeof(value->'idle_minutes') = 'number'
+	then least(greatest((value->>'idle_minutes')::numeric, %d), %d)::int end from settings where key = '%s'), %d))`,
+	MinIdleMinutes, MaxIdleMinutes, SignInSetting, DefaultIdleMinutes)
+
+// SessionAliveSQL is whether the session s still counts: used recently enough, and within its longest life.
+var SessionAliveSQL = `(s.expires_at > now() and s.last_active_at > now() - ` + sessionIdleSQL + `)`
 
 // User is the signed-in technician attached to a request.
 type User struct {
@@ -234,9 +252,9 @@ func (s *Service) RenewSession(w http.ResponseWriter, r *http.Request) (string, 
 	}
 	token, hash := NewToken("kjs_")
 	var expires time.Time
-	err = s.DB.QueryRow(r.Context(), `with old as (delete from sessions where id = $1 and expires_at > now() returning *)
-		insert into sessions(id, user_id, created_at, expires_at, last_seen_at, ip, user_agent, second_factor)
-		select $2, user_id, created_at, expires_at, now(), ip, user_agent, second_factor from old
+	err = s.DB.QueryRow(r.Context(), `with old as (delete from sessions s where s.id = $1 and `+SessionAliveSQL+` returning *)
+		insert into sessions(id, user_id, created_at, expires_at, last_seen_at, last_active_at, ip, user_agent, second_factor)
+		select $2, user_id, created_at, expires_at, now(), last_active_at, ip, user_agent, second_factor from old
 		returning expires_at`, HashToken(c.Value), hash).Scan(&expires)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", nil
@@ -297,7 +315,7 @@ func (s *Service) resolve(r *http.Request) (*User, error) {
 	var factor *string
 	u, err := scanUser(s.DB.QueryRow(ctx, `select s.second_factor, `+userColumns+` from sessions s join users u on u.id = s.user_id
 		join roles r on r.id = u.role_id
-		where s.id = $1 and s.expires_at > now() and not u.disabled`, hash), &factor)
+		where s.id = $1 and `+SessionAliveSQL+` and not u.disabled`, hash), &factor)
 	if err != nil {
 		return nil, err
 	}
@@ -305,7 +323,21 @@ func (s *Service) resolve(r *http.Request) (*User, error) {
 		u.SecondFactor = *factor
 	}
 	_, _ = s.DB.Exec(ctx, `update sessions set last_seen_at = now() where id = $1 and last_seen_at < now() - interval '1 minute'`, hash)
+	if idle, ok := idleSeconds(r); ok {
+		// Pages refresh themselves, so a request alone does not count as use. Several tabs report; the latest use counts.
+		_, _ = s.DB.Exec(ctx, `update sessions set last_active_at = now() - make_interval(secs => $2)
+			where id = $1 and last_active_at < now() - make_interval(secs => $2) - interval '30 seconds'`, hash, idle)
+	}
 	return u, nil
+}
+
+// idleSeconds reads how long ago the technician last used the page that sent the request; ok is false when it does not say.
+func idleSeconds(r *http.Request) (seconds int, ok bool) {
+	n, err := strconv.Atoi(r.Header.Get(idleHeader))
+	if err != nil || n < 0 || n > int(sessionTTL.Seconds()) {
+		return 0, false
+	}
+	return n, true
 }
 
 // Require rejects unauthenticated requests, blocks writes by read-only users, and enforces the CSRF header

@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"time"
 
+	"kajigger/internal/auth"
 	"kajigger/internal/retention"
 )
 
@@ -131,7 +132,7 @@ func (m *module) housekeeping(ctx context.Context) {
 func (m *module) prune(ctx context.Context) {
 	// Metrics, activity, jobs, alerts, backup results, email logs, and the audit log, as configured.
 	retention.Purge(ctx, m.a)
-	_, _ = m.a.DB.Exec(ctx, `delete from sessions where expires_at < now()`)
+	_, _ = m.a.DB.Exec(ctx, `delete from sessions s where not `+auth.SessionAliveSQL)
 	m.pruneSoftwareIcons(ctx)
 	m.pruneLibraryUploads(ctx)
 	m.sweepPreviews(ctx)

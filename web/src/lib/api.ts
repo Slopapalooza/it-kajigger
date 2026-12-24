@@ -1,6 +1,8 @@
 // Single entry point for server calls. Adds the CSRF header and turns error bodies into ApiError.
 
+import { idleHeader } from "./activity";
 import { noteBuild } from "./build";
+import { noteAnswer } from "./serverAway";
 import { noteServerTime } from "./serverTime";
 
 export class ApiError extends Error {
@@ -17,6 +19,13 @@ export class ApiError extends Error {
     this.body = body;
   }
 }
+
+/**
+ * Whether a page has only its error to show: nothing was loaded, or the record is gone or no longer allowed. A failed refresh
+ * leaves what is on screen, with anything typed there; a banner says when the server does not answer.
+ */
+export const noPage = (error: unknown, data: unknown): boolean =>
+  !!error && (data == null || (error instanceof ApiError && (error.status === 403 || error.status === 404)));
 
 export type List<T> = { items: T[]; total: number };
 export type Query = Record<string, string | number | boolean | null | undefined>;
@@ -57,7 +66,7 @@ function unsafePath(path: string): boolean {
 
 export async function api<T = unknown>(path: string, opts: Options = {}): Promise<T> {
   if (unsafePath(path)) throw new ApiError(400, "This link is not valid.");
-  const headers: Record<string, string> = { "X-Requested-With": "kajigger", Accept: "application/json" };
+  const headers: Record<string, string> = { "X-Requested-With": "kajigger", Accept: "application/json", ...idleHeader() };
   if (opts.setupCode) headers["X-Setup-Code"] = opts.setupCode;
   let body: BodyInit | undefined;
   if (opts.form) {
@@ -81,6 +90,7 @@ export async function api<T = unknown>(path: string, opts: Options = {}): Promis
     });
   } catch (e) {
     if ((e as Error).name === "AbortError") throw e;
+    noteAnswer(false);
     throw new ApiError(0, "Cannot reach the server. Check your connection and try again.");
   }
   noteBuild(res);
@@ -94,6 +104,8 @@ export async function api<T = unknown>(path: string, opts: Options = {}): Promis
       data = null;
     }
   }
+  // A proxy in front of the server answers for it while it is down, without a body of ours.
+  noteAnswer(!([502, 503, 504].includes(res.status) && !data?.error));
   if (!res.ok) {
     if (res.status === 401 && data?.code === "unauthorized") {
       window.dispatchEvent(new Event("kj:unauthorized"));

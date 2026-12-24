@@ -298,6 +298,7 @@ export const NAV: NavSection[] = [
       { label: "Ticket auto-close", path: "/admin/settings?tab=tickets", icon: Ticket, admin: true, searchOnly: true, keywords: "auto close resolved tickets settings" },
       { label: "Ticket categories", path: "/admin/settings?tab=tickets", icon: Ticket, admin: true, searchOnly: true, keywords: "tickets categories category types lookup list settings" },
       { label: "Working day", path: "/admin/settings?tab=tickets", icon: Timer, admin: true, searchOnly: true, keywords: "working day work day hours utilization time tracking report tickets settings" },
+      { label: "Signing out after inactivity", path: "/admin/settings?tab=sign-in", icon: Timer, admin: true, searchOnly: true, keywords: "session timeout logout log out sign out idle inactivity hours stay signed in" },
       { heading: "Billing", singleHeading: "Purchasing" },
       { label: "Receivables settings", path: "/admin/billing/receivables", icon: CreditCard, admin: true, msp: true,
         keywords: "ar accounts receivable billing settings invoices quotes invoice number numbering prefix footer currency net days payment terms hourly rate time increment rounding labor tax rates markup materials stripe online payments card fee surcharge processing fee ach bank payments invoice email quote email wording template" },

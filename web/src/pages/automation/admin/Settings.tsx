@@ -1,11 +1,11 @@
-// Administration settings: company details, outgoing email, tickets and time, device folders, the IT folder, documentation, data retention, and the mode (MSP or single company). Administrators only.
+// Administration settings: company details, when technicians are signed out, outgoing email, tickets and time, device folders, the IT folder, documentation, data retention, and the mode (MSP or single company). Administrators only.
 // API keys and the Chocolatey package list have their own pages; old links to those tabs are redirected.
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Settings as SettingsIcon } from "lucide-react";
 import { useEffect, useState, type FormEvent } from "react";
 import { Navigate, useSearchParams } from "react-router";
 import { Button, Card, ErrorNote, Field, Input, Loading, PageHeader, Select, Switch, Tabs, Textarea, useFeedback } from "@/components/ui";
-import { api, errorMessage } from "@/lib/api";
+import { api, errorMessage, noPage } from "@/lib/api";
 import { useInvalidate, useScope } from "@/lib/scope";
 import { MailSettingsTab } from "@/pages/billing/MailSettings";
 import { TicketCategoriesCard } from "@/pages/psa/ticket/categories";
@@ -69,7 +69,7 @@ function CompanyTab() {
       setBusy(false);
     }
   };
-  if (error) return <ErrorNote error={error} />;
+  if (noPage(error, data)) return <ErrorNote error={error} />;
   if (isLoading) return <Loading />;
   const set = (k: keyof Company, v: string) => setForm((f) => ({ ...f, [k]: v }));
   return (
@@ -124,6 +124,49 @@ function CompanyTab() {
   );
 }
 
+/** How long a technician may leave the page unused, in minutes. 12 hours until it is set (DefaultIdleMinutes on the server). */
+const IDLE_DEFAULT = 720;
+const IDLE_CHOICES: [number, string][] = [
+  [15, "15 minutes"], [30, "30 minutes"], [60, "1 hour"], [120, "2 hours"], [240, "4 hours"], [480, "8 hours"], [720, "12 hours"],
+  [1440, "1 day"], [4320, "3 days"], [10080, "7 days"],
+];
+
+/** When technicians are signed out ("sign_in" setting). */
+function SignInTab() {
+  const { data, error, isLoading, save } = useSetting<{ idle_minutes?: number }>("sign_in");
+  const { toast } = useFeedback();
+  const [busy, setBusy] = useState(false);
+  const [saveError, setSaveError] = useState<unknown>(null);
+  if (noPage(error, data)) return <ErrorNote error={error} />;
+  if (isLoading) return <Loading />;
+  const idle = data?.idle_minutes ?? IDLE_DEFAULT;
+  const choices = IDLE_CHOICES.some(([m]) => m === idle) ? IDLE_CHOICES : [...IDLE_CHOICES, [idle, `${idle} minutes`] as [number, string]].sort((a, b) => a[0] - b[0]);
+  const change = async (minutes: number) => {
+    setBusy(true);
+    setSaveError(null);
+    try {
+      await save({ idle_minutes: minutes });
+      toast(`Technicians are signed out after ${choices.find(([m]) => m === minutes)?.[1]} without activity`);
+    } catch (err) {
+      setSaveError(new Error(errorMessage(err)));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Card title="Signing out" className="max-w-3xl">
+      <div className="space-y-3">
+        <Field label="Sign technicians out after this long without activity" hint="Applies to everyone at once, also to people who are signed in now. Whoever is working stays signed in, for up to 30 days.">
+          <Select className="w-40" value={idle} disabled={busy} onChange={(e) => void change(Number(e.target.value))}>
+            {choices.map(([m, label]) => <option key={m} value={m}>{label}</option>)}
+          </Select>
+        </Field>
+        <ErrorNote error={saveError} />
+      </div>
+    </Card>
+  );
+}
+
 /** The auto-close period the server uses: it closes after 72 hours when the setting was never saved. */
 const closeOf = (d?: { autoclose_hours?: number }) => (d?.autoclose_hours == null ? 72 : Math.max(0, Number(d.autoclose_hours) || 0));
 
@@ -167,7 +210,7 @@ function TicketsTab() {
       setBusy(false);
     }
   };
-  if (error) return <ErrorNote error={error} />;
+  if (noPage(error, data)) return <ErrorNote error={error} />;
   if (isLoading) return <Loading />;
   const days = hours && hours >= 24 ? ` (${hours % 24 === 0 ? hours / 24 : (hours / 24).toFixed(1)} day${hours === 24 ? "" : "s"})` : "";
   return (
@@ -200,7 +243,7 @@ function DocumentationTab() {
   const { toast } = useFeedback();
   const [busy, setBusy] = useState(false);
   const [saveError, setSaveError] = useState<unknown>(null);
-  if (error) return <ErrorNote error={error} />;
+  if (noPage(error, data)) return <ErrorNote error={error} />;
   if (isLoading) return <Loading />;
   const on = !!data?.internal_hosts;
   const change = async (next: boolean) => {
@@ -235,7 +278,7 @@ function DocumentationTab() {
 // Who you are and how the server is used first, then mail, the service desk, devices, housekeeping, and the one
 // outside lookup service.
 const TABS = [
-  { id: "company", label: "Company" }, { id: "mode", label: "Operating mode" }, { id: "email", label: "Outgoing email" },
+  { id: "company", label: "Company" }, { id: "mode", label: "Operating mode" }, { id: "sign-in", label: "Sign-in" }, { id: "email", label: "Outgoing email" },
   { id: "tickets", label: "Tickets and time" }, { id: "device-folders", label: "Device folders" }, { id: "it-folder", label: "IT folder" },
   { id: "documentation", label: "Documentation" }, { id: "retention", label: "Data retention" }, { id: "virustotal", label: "VirusTotal" },
 ];
@@ -253,6 +296,7 @@ function SettingsPage() {
       <PageHeader icon={SettingsIcon} title="Settings" />
       <Tabs value={tab} onChange={(v) => setParams(v === "company" ? {} : { tab: v }, { replace: true })} tabs={TABS} />
       {tab === "company" && <CompanyTab />}
+      {tab === "sign-in" && <SignInTab />}
       {tab === "email" && <MailSettingsTab />}
       {tab === "tickets" && <div className="space-y-4"><TicketsTab /><TicketCategoriesCard /></div>}
       {tab === "documentation" && <DocumentationTab />}

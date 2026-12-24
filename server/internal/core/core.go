@@ -184,7 +184,7 @@ func billingValue(v any) any {
 // Settings that any signed-in user may read and admins may write through the generic endpoint.
 // Integration settings with secrets (NetBox, SMTP) have their own endpoints in their modules.
 var openSettings = map[string]bool{"company": true, "tickets": true, "choco": true, "portal": true, "client_defaults": true,
-	"certificates": true}
+	"certificates": true, auth.SignInSetting: true}
 
 func (m *module) getSetting(w http.ResponseWriter, r *http.Request) error {
 	key := chi.URLParam(r, "key")
@@ -247,6 +247,8 @@ var settingShapes = map[string]map[string]string{
 	"client_defaults": {"device_approval": "string"},
 	// certificates.internal_hosts lets certificate checks connect to private network addresses (review A2-13).
 	"certificates": {"internal_hosts": "bool"},
+	// sign_in.idle_minutes signs technicians out after this long without using the page (auth.SessionAliveSQL).
+	auth.SignInSetting: {"idle_minutes": "number"},
 }
 
 // maxSettingText bounds each text field of an open setting (a welcome message is the longest).
@@ -281,6 +283,13 @@ func checkSetting(key string, v map[string]any) error {
 	if key == "client_defaults" {
 		if x := v["device_approval"]; x != "automatic" && x != "manual" {
 			return httpx.BadRequest("device_approval must be automatic or manual")
+		}
+		return nil
+	}
+	if key == auth.SignInSetting {
+		f, isNum := v["idle_minutes"].(float64)
+		if !isNum || f != math.Trunc(f) || f < auth.MinIdleMinutes || f > auth.MaxIdleMinutes {
+			return httpx.BadRequest(fmt.Sprintf("idle_minutes must be a whole number of minutes from %d to %d (7 days)", auth.MinIdleMinutes, auth.MaxIdleMinutes))
 		}
 		return nil
 	}
