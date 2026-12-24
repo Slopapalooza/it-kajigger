@@ -22,14 +22,14 @@ export const WHATS_NEW: WhatsNewRelease[] = [
     items: [
       {
         title: "Update the agents soon after the server",
-        body: "Configurations and several fixes work only once a device has agent 0.1.44, among them scripts that read custom fields, reinstalling without a question, a repair for Chocolatey's folder, and a Microsoft Defender that is switched off. Older agents go on as before.",
+        body: "Configurations and several fixes work only once a device has the new agent 0.1.47, among them scripts that read custom fields, reinstalling without a question, a repair for Chocolatey's folder, and a Microsoft Defender that is switched off. Older agents go on as before.",
         to: "/admin/agent-updates",
         link: "Open Agent updates",
         admin: true,
       },
       {
         title: "Configurations",
-        body: "Bundle Wi-Fi networks, browser settings (Chrome, Edge, Brave, and Firefox), and a taskbar layout under one name in Automation › Configurations, then add the bundle to a policy or a single device. Devices apply it, put it back within the hour when something changes it, and undo it when it is removed. The device page's Configurations tab shows how each one and each of its parts is doing. Needs agent 0.1.44.",
+        body: "Bundle Wi-Fi networks, browser settings (Chrome, Edge, Brave, and Firefox), and a taskbar layout under one name in Automation › Configurations, then add the bundle to a policy or a single device. Devices apply it, put it back within the hour when something changes it, and undo it when it is removed. The device page's Configurations tab shows how each one and each of its parts is doing. Needs agent 0.1.47.",
         to: "/configurations",
         link: "Open Configurations",
       },
@@ -72,8 +72,8 @@ export const WHATS_NEW: WhatsNewRelease[] = [
         link: "Open Configurations",
       },
       {
-        title: "Two kinds of failing software updates fix themselves",
-        body: "Chrome's package often refuses a new version for a day or two, because Google already replaced the file. The agent now installs that file when Google signed it, and does the same for other packages whose publisher it can confirm. It also installs packages whose script looks for an installer under the wrong name. This needs agent 0.1.47.",
+        title: "Some failing software updates fix themselves",
+        body: "Chrome's package often refuses a new version for a day or two, because Google already replaced the file. The agent now installs that file when Google signed it, and does the same for other packages whose publisher it can confirm. It also installs packages whose script looks for an installer under the wrong name, and installs a package that is a Windows app for all users of the device. This needs agent 0.1.47.",
         to: "/patching",
         link: "Open Patching",
       },
@@ -93,7 +93,7 @@ export const WHATS_NEW: WhatsNewRelease[] = [
       },
       {
         title: "Reinstalled computers wait for your decision",
-        body: "A computer that enrolls as a device you already have, and cannot prove that it is the same one, waits until you accept it, reject it, or add it as a separate device. The device's page shows what differs. Agents from 0.1.44 prove it by themselves, so update agents before you reinstall many of them. Run itkj-agent uninstall --forget before you make a disk image of a computer that had the agent.",
+        body: "A computer that enrolls as a device you already have, and cannot prove that it is the same one, waits until you accept it, reject it, or add it as a separate device. The device's page shows what differs. The new agent proves it by itself, so update agents before you reinstall many of them. Run itkj-agent uninstall --forget before you make a disk image of a computer that had the agent.",
         to: "/devices",
         link: "Open Devices",
       },

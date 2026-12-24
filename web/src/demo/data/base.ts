@@ -7,11 +7,11 @@ import { daysAgo, hoursAgo, minutesAgo } from "../server";
 export const COMPANY = "Brightline IT";
 
 /** The release the demo shows: what the server runs, the newest release, and What's new up to it. */
-export const SERVER_VERSION = "0.1.25";
+export const SERVER_VERSION = "0.1.26";
 /** The newest agent, matching the latest release. The offline device is one version behind. */
-export const AGENT_VERSION = "0.1.44";
+export const AGENT_VERSION = "0.1.47";
 /** ITKJ Remote (the module on devices and the viewer), as the latest release ships it. */
-export const REMOTE_VERSION = "1.5.3-itkj.13";
+export const REMOTE_VERSION = "1.5.3-itkj.15";
 /** The version before `v` (same major and minor, patch minus one). */
 export const previousVersion = (v: string) => v.replace(/(\d+)$/, (n) => String(Math.max(0, Number(n) - 1)));
 export const AGENT_PREVIOUS = previousVersion(AGENT_VERSION);
