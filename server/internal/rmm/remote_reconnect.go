@@ -37,19 +37,23 @@ const remoteNewerActive = `exists (select 1 from remote_sessions o where o.devic
 // can come back. Nothing happens when the session is not connected, has no password kept, has a newer session on its
 // device, or its device is offline (it is tried again by the sweep).
 func (m *module) keepArmed(ctx context.Context, sessionID string) {
+	m.armAgain(ctx, sessionID, "connected", remoteKeepArmedSeconds)
+}
+
+// armAgain arms the device again for a session in this status, with the session's own password, for ttl seconds.
+func (m *module) armAgain(ctx context.Context, sessionID, status string, ttl int) {
 	var deviceID int64
 	var mode string
 	var sealed []byte
 	var endsAt *time.Time
 	// A support session has no device to arm: its app keeps the password for the whole request (remote_support.go).
 	err := m.a.DB.QueryRow(ctx, `select s.device_id, s.mode, s.password_enc, s.ends_at from remote_sessions s
-		where s.id = $1::text::uuid and s.status = 'connected' and s.password_enc is not null and s.device_id is not null
+		where s.id = $1::text::uuid and s.status = $2 and s.password_enc is not null and s.device_id is not null
 			and not `+remoteNewerActive,
-		sessionID).Scan(&deviceID, &mode, &sealed, &endsAt)
+		sessionID, status).Scan(&deviceID, &mode, &sealed, &endsAt)
 	if err != nil {
-		return // not connected any more, nothing kept, a newer session, or gone
+		return // not in that status any more, nothing kept, a newer session, or gone
 	}
-	ttl := remoteKeepArmedSeconds
 	if endsAt != nil {
 		// A guest session is never armed past its time limit (remote_guest.go). The agent takes 10 seconds at least.
 		left := int(time.Until(*endsAt).Seconds())
@@ -65,7 +69,8 @@ func (m *module) keepArmed(ctx context.Context, sessionID string) {
 	}
 	frame := map[string]any{"type": "remote", "action": "arm", "session_id": sessionID, "mode": mode,
 		"ttl_seconds": ttl, "password": password}
-	// The agent's "armed" answer sets rearmed_at (onRemoteState); until then the sweep sends this again.
+	// The agent's "armed" answer sets rearmed_at, or armed_at before the session is connected (onRemoteState). Until
+	// rearmed_at is set, the sweep sends this again.
 	m.hub.sendTo(deviceID, frame)
 }
 
