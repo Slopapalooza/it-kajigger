@@ -117,7 +117,9 @@ var builtinScriptsBefore = map[string][]string{
 	"Report backup status: SQL Server": {"ad2e32455e439bbc965da6a96029ef406dc7a081d6900f70300ff110c88cdfd0"},
 	// Until 0.1.12 it sent no job list, no reasons for warnings and failures, and a status the server refuses
 	// ("unknown") for a scheduled job without a run in 30 days.
-	"Report backup status: Veeam Backup & Replication": {"d60a4ad9f2fbeb5c4b340a1b314c6a7cd1c96676889b7a37bdefc1b22ab3b2c6"},
+	// Until 0.1.25 it found no runs for backup copy jobs, whose sessions Veeam files under hidden jobs.
+	"Report backup status: Veeam Backup & Replication": {"d60a4ad9f2fbeb5c4b340a1b314c6a7cd1c96676889b7a37bdefc1b22ab3b2c6",
+		"9fc47dd6fb5e68a3ac91998806aafcc5c46899ab22597c3f8775028ab13bc3eb"},
 	// Until 0.1.12 it sent the status "unknown", which the server refuses, for a job whose last event has no result.
 	"Report backup status: Veeam Agent": {"841e57e8fb25c57ad1c936c6e6ceaced590aba65de3768da840146c5643b456c"},
 }
@@ -231,6 +233,27 @@ function Get-JobType($job) {
     if (-not $type) { try { $type = "$($job.JobType)" } catch { } }
     $type
 }
+# The sessions that are a job's runs, in groups: one group for most jobs. Veeam runs a backup copy job through hidden
+# jobs, one for each backup it copies, and files the sessions under those (named "<copy job>\<source job>"), so a
+# copy job gets a group for each. Its own sessions count only when there are none of these.
+function Get-RunGroups($job, $sessions) {
+    if ((Get-JobType $job) -match 'Copy' -or "$($job.JobType)" -match 'Copy') {
+        $childIds = @()
+        try { $childIds = @($job.FindChildJobs() | ForEach-Object { "$($_.Id)" } | Where-Object { $_ }) } catch { }
+        $prefix = "$($job.Name)\"
+        $children = @($sessions | Where-Object { $childIds -contains "$($_.JobId)" })
+        if ($children.Count -eq 0) {
+            $children = @($sessions | Where-Object { "$($_.JobName)".StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) })
+        }
+        if ($children.Count -eq 0) {
+            $children = @(foreach ($id in $childIds) {
+                try { [Veeam.Backup.Core.CBackupSession]::GetByJob([guid]$id) | Where-Object { $_.CreationTime -gt $since } } catch { }
+            })
+        }
+        if ($children.Count -gt 0) { return @($children | Group-Object { "$($_.JobId)" }) }
+    }
+    @($sessions | Where-Object { "$($_.JobId)" -eq "$($job.Id)" } | Group-Object { "$($_.JobId)" })
+}
 # Why a run warned or failed: the session's details and each VM or computer that warned or failed with its reason;
 # else the warnings and errors in the session's log; else its description.
 function Get-Reasons($session) {
@@ -275,23 +298,45 @@ if ($jobs.Count -eq 0) { Write-Output 'No Veeam jobs were found.'; exit 0 }
 $since = (Get-Date).AddDays(-30)
 $sessions = @(Get-VBRBackupSession | Where-Object { $_.CreationTime -gt $since })
 foreach ($job in $jobs) {
-    $mine = @($sessions | Where-Object { $_.JobId -eq $job.Id } | Sort-Object CreationTime -Descending)
-    if ($mine.Count -eq 0) {
+    # Each group's latest run and latest good run.
+    $runs = @(foreach ($group in @(Get-RunGroups $job $sessions)) {
+        $mine = @($group.Group | Sort-Object CreationTime -Descending)
+        $last = $mine[0]
+        $state = "$($last.State)"
+        [pscustomobject]@{
+            session = $last; state = $state
+            name = "$($last.JobName)".Split('\')[-1]
+            ok = $mine | Where-Object { "$($_.Result)" -eq 'Success' -or "$($_.Result)" -eq 'Warning' } | Select-Object -First 1
+            status = switch ("$($last.Result)") { 'Success' { 'success' } 'Warning' { 'warning' } 'Failed' { 'failed' } default { if ($state -eq 'Working') { 'running' } else { '' } } }
+        }
+    })
+    if ($runs.Count -eq 0) {
         if ($job.IsScheduleEnabled) { Write-Output ('{0}: no run in the last 30 days' -f $job.Name) }
         continue
     }
-    $last = $mine[0]
-    $ok = $mine | Where-Object { "$($_.Result)" -eq 'Success' -or "$($_.Result)" -eq 'Warning' } | Select-Object -First 1
-    $state = "$($last.State)"
-    $status = switch ("$($last.Result)") { 'Success' { 'success' } 'Warning' { 'warning' } 'Failed' { 'failed' } default { if ($state -eq 'Working') { 'running' } else { '' } } }
-    if (-not $status) { Write-Output ('{0}: the last run ended without a result ({1})' -f $job.Name, $state); continue }
-    $message = if ($status -eq 'warning' -or $status -eq 'failed') { Get-Reasons $last } else { Get-Clean $last.Description }
+    # The job is as bad as its worst group; a group still running leaves the job running unless another one failed.
+    $status = ''
+    foreach ($s in 'failed', 'running', 'warning', 'success') { if (@($runs | Where-Object { $_.status -eq $s }).Count -gt 0) { $status = $s; break } }
+    if (-not $status) { Write-Output ('{0}: the last run ended without a result ({1})' -f $job.Name, $runs[0].state); continue }
+    $finished = @($runs | Where-Object { $_.status -and $_.status -ne 'running' })
+    $timed = if ($status -eq 'running') { @($runs | Where-Object { $_.status -eq 'running' }) } else { $finished }
+    $start = ($timed | ForEach-Object { $_.session.CreationTime } | Sort-Object | Select-Object -First 1)
+    $end = if ($status -ne 'running') { $timed | ForEach-Object { $_.session.EndTime } | Sort-Object -Descending | Select-Object -First 1 } else { $null }
+    # The last success of the whole job is that of the group whose last success is oldest.
+    $ok = if (@($runs | Where-Object { -not $_.ok }).Count -eq 0) { $runs | ForEach-Object { $_.ok.EndTime } | Sort-Object | Select-Object -First 1 } else { $null }
+    $message = if ($status -eq 'warning' -or $status -eq 'failed') {
+        @($runs | Where-Object { $_.status -eq 'warning' -or $_.status -eq 'failed' } | Sort-Object status | ForEach-Object {
+            $why = Get-Reasons $_.session
+            if ($runs.Count -gt 1) { '{0}: {1}' -f $_.name, $(if ($why) { $why } else { $_.status }) } else { $why }
+        }) -join '; '
+    } else { Get-Clean $timed[0].session.Description }
+    if ($message.Length -gt 900) { $message = $message.Substring(0, 897) + '...' }
     $report = [ordered]@{
         product = 'Veeam Backup & Replication'; job = "$($job.Name)"; status = $status
-        started_at = Get-Iso $last.CreationTime
-        finished_at = if ($status -ne 'running') { Get-Iso $last.EndTime } else { $null }
-        last_success_at = if ($ok) { Get-Iso $ok.EndTime } else { $null }
-        duration_seconds = if ($status -ne 'running' -and $last.EndTime -gt $last.CreationTime) { [int]($last.EndTime - $last.CreationTime).TotalSeconds } else { $null }
+        started_at = Get-Iso $start
+        finished_at = Get-Iso $end
+        last_success_at = Get-Iso $ok
+        duration_seconds = if ($end -and $end -gt $start) { [int]($end - $start).TotalSeconds } else { $null }
         message = $message
     }
     Write-Output ('KJ-BACKUP ' + ($report | ConvertTo-Json -Compress))

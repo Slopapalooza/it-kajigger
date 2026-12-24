@@ -99,7 +99,7 @@ export const WHATS_NEW: WhatsNewRelease[] = [
       },
       {
         title: "Backup monitors follow each job",
-        body: "A monitor that takes several jobs now lists each one and is as healthy as its worst. A failed job keeps its alert until that job succeeds, so failures that another job's success used to cover can show up now. Open the monitor to give a job its own due time or to remove one that was renamed or retired. Scripts you installed for SQL Server on a named instance, or for Veeam Agent for Linux, may need the new version from the monitor's Setup tab.",
+        body: "A monitor that takes several jobs now lists each one and is as healthy as its worst. A failed job keeps its alert until that job succeeds, so failures that another job's success used to cover can show up now. Open the monitor to give a job its own due time or to remove one that was renamed or retired. Backup copy jobs of Veeam Backup & Replication report their runs now; until now none were found. Scripts you installed for SQL Server on a named instance, or for Veeam Agent for Linux, may need the new version from the monitor's Setup tab.",
         to: "/backups",
         link: "Open Backups",
       },
