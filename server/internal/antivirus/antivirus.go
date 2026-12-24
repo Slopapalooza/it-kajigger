@@ -127,7 +127,7 @@ var NoteConnectedSQL = `av_counted_at = case when last_seen_at <= av_report_due_
 func LastOnline(at time.Time) string { return at.In(db.Location()).Format("Jan 2, 3:04 PM") }
 
 // KeptAnswer words the answer from when a device was last online: what was wrong then, or "" when it was protected. The
-// pages say it the same way (keptAnswer in web/src/lib/antivirusFacts.ts).
+// pages say it the same way, in the time zone of the browser (keptText in web/src/lib/antivirusFacts.ts).
 func KeptAnswer(at time.Time, problem string) string {
 	if problem == "" {
 		return "Protected when last online, " + LastOnline(at)

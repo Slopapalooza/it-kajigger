@@ -5,7 +5,7 @@ import { AlertCircle, CheckCircle2, CircleHelp, CircleMinus, CircleSlash } from 
 import { useEffect, useState } from "react";
 import { Badge, Button, Card, cx, ErrorNote, Field, Input, Modal, useFeedback } from "@/components/ui";
 import { api, errorMessage } from "@/lib/api";
-import { CHECK_STATE, CHECK_TAB, deviceComplianceKey, useDeviceCompliance, type CheckState, type DeviceCompliance } from "@/lib/compliance";
+import { CHECK_STATE, CHECK_TAB, checkDetail, deviceComplianceKey, useDeviceCompliance, type CheckState, type DeviceCompliance } from "@/lib/compliance";
 import { fmtDate } from "@/lib/format";
 import { useCanEdit } from "@/lib/scope";
 import { useDevice } from "./context";
@@ -87,7 +87,7 @@ export function ComplianceCard() {
                 <p className={cx("font-medium", quiet ? "text-ink-700" : "text-ink-900")}>
                   {c.label}{!c.counted && <span className="ml-1.5 font-normal text-ink-400">not counted</span>}
                 </p>
-                <p className="text-[12.5px] text-ink-500">{c.detail}{open && c.fix ? `. ${c.fix}` : ""}</p>
+                <p className="text-[12.5px] text-ink-500">{checkDetail(c)}{open && c.fix ? `. ${c.fix}` : ""}</p>
                 {c.exception && (
                   <p className="text-[12.5px] text-ink-600">
                     Excused{c.exception.created_by_name ? ` by ${c.exception.created_by_name}` : ""}{c.exception.until ? ` until ${fmtDate(c.exception.until)}` : ""}: {c.exception.reason}

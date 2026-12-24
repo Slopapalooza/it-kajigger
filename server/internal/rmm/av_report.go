@@ -112,12 +112,8 @@ func (m *module) settleAvDue(ctx context.Context, deviceID int64, r *avReport, e
 }
 
 // setAvState completes av_report_state in a row for the API: an overdue report of a device that is offline or has only just
-// connected is still on its way. av_last_online is av_last_online_at as every page writes it.
+// connected is still on its way.
 func (m *module) setAvState(row map[string]any, deviceID int64) {
-	row["av_last_online"] = nil
-	if at, ok := row["av_last_online_at"].(time.Time); ok {
-		row["av_last_online"] = antivirus.LastOnline(at)
-	}
 	if row["av_report_state"] == avStateOverdue && !m.avReportExpected(deviceID, time.Now()) {
 		row["av_report_state"] = avStateWaiting
 	}

@@ -26,8 +26,6 @@ export type ReportRow = {
   av_report_overdue?: boolean;
   /** The other antivirus product the server knows of where the report cannot name it. */
   av_known_product?: string | null;
-  /** When the device was last online ("Dec 22, 6:10 PM"), if what the row says is from then. */
-  av_last_online?: string | null;
 };
 
 /** Whether Defender only watches beside another antivirus. */
@@ -116,15 +114,18 @@ export function protectionProblems(r: ReportRow, old: string | null): string[] {
   return out;
 }
 
+/** The answer from when a device was last online: what was wrong then, or "" (KeptAnswer in server/internal/antivirus, for reports). */
+export const keptText = (lastOnline: string, problem: string): string =>
+  problem ? `When last online, ${lastOnline}: ${problem}` : `Protected when last online, ${lastOnline}`;
+
 /**
- * The answer of a device that is away, as of when it was last online, given what was wrong then; null when the row is not
- * from then or does not say how the device is protected. The compliance check words it the same way (KeptAnswer in
- * server/internal/antivirus).
+ * The answer of a device that is away, given what was wrong then and when it was last online ("" when what the row says is not
+ * from then); null when there is none, or when the row does not say how the device is protected.
  */
-export function keptAnswer(r: ReportRow, problems: string[]): string | null {
+export function keptAnswer(r: ReportRow, problems: string[], lastOnline: string): string | null {
   const state = protectionState(r, problems.length > 0);
-  if (!r.av_last_online || (state !== "protected" && state !== "problem")) return null;
-  return state === "protected" ? `Protected when last online, ${r.av_last_online}` : `When last online, ${r.av_last_online}: ${problems.join(" · ")}`;
+  if (!lastOnline || (state !== "protected" && state !== "problem")) return null;
+  return keptText(lastOnline, state === "problem" ? problems.join(" · ") : "");
 }
 
 /**

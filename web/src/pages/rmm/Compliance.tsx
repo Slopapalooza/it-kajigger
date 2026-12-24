@@ -9,7 +9,7 @@ import { Badge, Button, Checkbox, cx, EmptyState, ErrorNote, Field, Input, Loadi
 import { ScopeNote } from "@/layout/AppShell";
 import { api, errorMessage } from "@/lib/api";
 import {
-  CHECK_STATE, CHECK_TAB, requirementDetail, type CheckId, type ComplianceCheck, type ComplianceDevice, type ComplianceSettings, type ComplianceSummary,
+  CHECK_STATE, CHECK_TAB, checkDetail, requirementDetail, type CheckId, type ComplianceCheck, type ComplianceDevice, type ComplianceSettings, type ComplianceSummary,
 } from "@/lib/compliance";
 import { fmtDate, plural, timeAgo } from "@/lib/format";
 import { useCan, useIsAdmin, useScope } from "@/lib/scope";
@@ -68,7 +68,7 @@ function Missing({ d, check, checks }: { d: ComplianceDevice; check: string; che
             {r.state === "fail" && tab
               ? <Link to={`/c/${d.client_id}/devices/${d.device_id}?tab=${tab.id}`} className="font-medium text-red-700 hover:underline">{c.label}</Link>
               : <span className={cx("font-medium", r.state === "fail" ? "text-red-700" : "text-ink-600")}>{c.label}</span>}
-            <span className="text-ink-600">: {r.detail}{r.state === "unknown" && r.fix ? `. ${r.fix}` : ""}</span>
+            <span className="text-ink-600">: {checkDetail(r)}{r.state === "unknown" && r.fix ? `. ${r.fix}` : ""}</span>
             {x && r.state === "excepted" && <span className="block text-[12.5px] text-ink-500">Excused{x.until ? ` until ${fmtDate(x.until)}` : ""}: {x.reason}</span>}
           </li>
         );
@@ -145,8 +145,8 @@ function RequirementsDialog({ open, onClose }: { open: boolean; onClose: () => v
           </fieldset>
           <Field label="Drives must be encrypted on">
             <Select value={scope} onChange={(e) => setScope(e.target.value as ComplianceSettings["encryption_for"])}>
-              <option value="laptops">Laptops only</option>
-              <option value="workstations">Laptops and desktops</option>
+              <option value="laptops">Laptops and tablets</option>
+              <option value="workstations">Laptops, tablets, and desktops</option>
               <option value="all">Every device, servers and virtual machines too</option>
             </Select>
           </Field>

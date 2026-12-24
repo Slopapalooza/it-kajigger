@@ -2,8 +2,10 @@
 // antivirus, updates, Windows builds, configurations), plus one excused device. The requirements can be changed until the
 // page is reloaded.
 
-import type { CheckId, CheckState, ComplianceException, ComplianceSettings } from "@/lib/compliance";
+import { keptText } from "@/lib/antivirusFacts";
+import type { CheckId, CheckResult as Result, CheckState, ComplianceException, ComplianceSettings } from "@/lib/compliance";
 import { CONFIG_AGENT } from "@/lib/configurations";
+import { fmtDateTime } from "@/lib/format";
 import { deviceByName, devices, type DemoDevice } from "./base";
 import { configurationStates } from "./configurations";
 import { avReport, avStatus, bitlockerState, patches, ratedSeverity } from "./rmm";
@@ -26,12 +28,11 @@ const exceptions = new Map<string, ComplianceException>([
   [`${deviceByName("HVD-WS-102").id}:encryption`, { reason: "Drives the panoramic X-ray; its vendor does not support Secure Boot", until: day(120), created_by_name: "Jordan Ellis", created_at: daysAgo(9) }],
 ]);
 
-type Result = { state: CheckState; detail: string; fix?: string; as_of?: string };
 const plural = (n: number) => (n === 1 ? "1 day" : `${n} days`);
 
 function encryption(d: DemoDevice): Result {
-  if (settings.encryption_for === "laptops" && d.device_type !== "laptop") return { state: "not_applicable", detail: "Only laptops must be encrypted" };
-  if (settings.encryption_for === "workstations" && !["laptop", "desktop"].includes(d.device_type)) return { state: "not_applicable", detail: "Only laptops and desktops must be encrypted" };
+  if (settings.encryption_for === "laptops" && !["laptop", "tablet"].includes(d.device_type)) return { state: "not_applicable", detail: "Only laptops and tablets must be encrypted" };
+  if (settings.encryption_for === "workstations" && !["laptop", "tablet", "desktop"].includes(d.device_type)) return { state: "not_applicable", detail: "Only laptops, tablets, and desktops must be encrypted" };
   const s = bitlockerState(d);
   if (s === "protected") return { state: "pass", detail: "BitLocker is on for C:" };
   if (s === "encrypting") return { state: "fail", detail: "C: is being encrypted (64%)" };
@@ -48,9 +49,10 @@ function firewall(d: DemoDevice): Result {
 
 function antivirus(d: DemoDevice): Result {
   const r = antivirusReported(d);
-  const { av_last_online: last, av_last_online_at: at } = avReport(d);
-  if (!last || !at) return r;
-  return { ...r, detail: r.state === "pass" ? `Protected when last online, ${last}` : `When last online, ${last}: ${r.detail}`, as_of: at };
+  const at = avReport(d).av_last_online_at;
+  if (!at) return r;
+  const then = r.state === "pass" ? "" : r.detail;
+  return { ...r, detail: keptText(fmtDateTime(at), then), as_of: at, then };
 }
 
 function antivirusReported(d: DemoDevice): Result {

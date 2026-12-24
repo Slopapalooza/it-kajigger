@@ -142,7 +142,7 @@ function Protection() {
           );
         }
         if (state === "other") return <Tooltip content={knownProductNote(r)}><ShieldCheck className="size-4 text-ink-400" /></Tooltip>;
-        const kept = keptAnswer(r, p);
+        const kept = keptAnswer(r, p, fmtDateTime(r.av_last_online_at));
         return state === "problem"
           ? <Tooltip content={kept ?? <ul>{p.map((x) => <li key={x}>{x}</li>)}</ul>}><ShieldAlert className="size-4 text-red-500" /></Tooltip>
           : <Tooltip content={kept ?? "Protected"}><ShieldCheck className="size-4 text-emerald-500" /></Tooltip>;
@@ -153,7 +153,7 @@ function Protection() {
       cell: (r) => {
         const old = overdue(r);
         const all = problems(r);
-        const kept = keptAnswer(r, all);
+        const kept = keptAnswer(r, all, fmtDateTime(r.av_last_online_at));
         const p = kept ? [] : all.filter((x) => !(usesDefender(r) && PROTECTION_PROBLEMS.has(x)) && x !== old);
         return (
           <div className="min-w-44">

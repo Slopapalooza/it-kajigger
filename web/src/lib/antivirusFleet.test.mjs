@@ -14,14 +14,14 @@ test("the page shows a device as protected only when it passes, and as a problem
     const { status = null, status_error, other_products = null } = c.device.av ?? {};
     const overdue = c.state !== "current" && c.state !== "kept";
     const old = overdue && !c.known ? overdueText(c.state, "Dec 1") : null;
-    const last = c.last_online ? "Dec 22, 6:10 PM" : null;
+    const last = c.last_online ? "Dec 22, 6:10 PM" : "";
     // The same with a policy that manages Microsoft Defender.
     for (const defender_managed of [false, true]) {
-      const row = { status, status_error, other_products, defender_managed, active_threats: 0, av_report_overdue: overdue, av_known_product: c.known, av_last_online: last };
+      const row = { status, status_error, other_products, defender_managed, active_threats: 0, av_report_overdue: overdue, av_known_product: c.known };
       const problems = protectionProblems(row, old);
       assert.equal(protectionState(row, problems.length > 0), c.page, `${c.name}, managed: ${defender_managed}`);
       // The words of the compliance check: "Protected when last online, Dec 22, 6:10 PM".
-      const said = keptAnswer(row, problems);
+      const said = keptAnswer(row, problems, last);
       if (last && c.page === "protected") assert.equal(said, `${c.detail}Dec 22, 6:10 PM`, c.name);
       else if (last && c.page === "problem") assert.equal(said, `When last online, Dec 22, 6:10 PM: ${problems.join(" · ")}`, c.name);
       else assert.equal(said, null, c.name);

@@ -287,7 +287,7 @@ export default function AntivirusTab() {
   // The same facts as the device's row on the Antivirus page.
   const facts = { ...device, status: st ?? null, status_error: device.av?.status_error, other_products: others, defender_managed: managed };
   const wrong = protectionProblems(facts, overdue);
-  const kept = deciding ? null : keptAnswer(facts, wrong);
+  const kept = deciding ? null : keptAnswer(facts, wrong, fmtDateTime(device.av_last_online_at));
   const defender = showDefender(st, managed);
   const offFeatures = protectionStates(st, device.av?.preferences, device.av?.policy_locks).filter((s) => s.on === false).map((s) => s.id);
 

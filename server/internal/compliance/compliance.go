@@ -57,6 +57,9 @@ type Result struct {
 	Fix    string `json:"fix,omitempty"`
 	// AsOf is when the device was last online, for an answer from then that stays while the device is away.
 	AsOf *time.Time `json:"as_of,omitempty"`
+	// Then is what was wrong at that time, "" when nothing was. Detail says both in the business time zone, for reports;
+	// the pages put them together in the time zone of the browser.
+	Then string `json:"then,omitempty"`
 }
 
 // Exception excuses a device from a check.
@@ -316,10 +319,10 @@ func days(n int) string {
 
 func encryption(f *facts, s Settings) Result {
 	switch t := f.device.Type; {
-	case s.EncryptionFor == "laptops" && t != "laptop":
-		return Result{State: NotApplicable, Detail: "Only laptops must be encrypted"}
-	case s.EncryptionFor == "workstations" && t != "laptop" && t != "desktop":
-		return Result{State: NotApplicable, Detail: "Only laptops and desktops must be encrypted"}
+	case s.EncryptionFor == "laptops" && t != "laptop" && t != "tablet":
+		return Result{State: NotApplicable, Detail: "Only laptops and tablets must be encrypted"}
+	case s.EncryptionFor == "workstations" && t != "laptop" && t != "tablet" && t != "desktop":
+		return Result{State: NotApplicable, Detail: "Only laptops, tablets, and desktops must be encrypted"}
 	}
 	var doc struct {
 		Supported bool   `json:"supported"`
@@ -422,7 +425,8 @@ func antivirusOn(f *facts, s Settings, now time.Time) Result {
 		case Pass:
 			r.Detail, r.AsOf = antivirus.KeptAnswer(*at, ""), at
 		case Fail:
-			r.Detail, r.AsOf = antivirus.KeptAnswer(*at, r.Detail), at
+			r.Then = r.Detail
+			r.Detail, r.AsOf = antivirus.KeptAnswer(*at, r.Then), at
 		}
 	}
 	return r

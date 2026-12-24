@@ -140,7 +140,7 @@ func TestAntivirusSaysTheSameEverywhere(t *testing.T) {
 		id := ids[c.Name]
 		want[c.Compliance]++
 		page, device := pages[float64(id)], get("/devices/%d", id)
-		for _, k := range []string{"av_report_state", "av_known_product", "av_known_product_at", "av_report_overdue", "av_reported_at", "av_last_online", "av_last_online_at", "health"} {
+		for _, k := range []string{"av_report_state", "av_known_product", "av_known_product_at", "av_report_overdue", "av_reported_at", "av_last_online_at", "health"} {
 			if !reflect.DeepEqual(page[k], device[k]) {
 				t.Errorf("%s: the Antivirus page has %s %v, the device page %v", c.Name, k, page[k], device[k])
 			}
@@ -161,8 +161,8 @@ func TestAntivirusSaysTheSameEverywhere(t *testing.T) {
 		if onPage["state"] != c.Compliance || !strings.Contains(detail, c.Detail) || !strings.Contains(fix, c.Fix) || (fix == "") != (c.Compliance == "pass") {
 			t.Errorf("%s: compliance says %v (%s; %s); want %s (%s; %s)", c.Name, onPage["state"], detail, fix, c.Compliance, c.Detail, c.Fix)
 		}
-		// The answer of a device that is away carries the date it was last online, in the same words on every page.
-		last, _ := page["av_last_online"].(string)
+		// The answer of a device that is away carries the date it was last online, and apart from it what was wrong then:
+		// a page writes the date in the time zone of its browser.
 		wantLast := ""
 		if c.LastOnline != nil {
 			at, err := time.Parse(time.RFC3339, fmt.Sprint(page["av_last_online_at"]))
@@ -173,8 +173,13 @@ func TestAntivirusSaysTheSameEverywhere(t *testing.T) {
 		}
 		dated := wantLast == "" && !strings.Contains(detail, "last online") || c.Compliance == "unknown" ||
 			c.Compliance == "pass" && detail == "Protected when last online, "+wantLast || c.Compliance == "fail" && strings.HasPrefix(detail, "When last online, "+wantLast+": ")
-		if last != wantLast || !dated || (onPage["as_of"] != nil) != (wantLast != "" && c.Compliance != "unknown") {
-			t.Errorf("%s: dated %q, compliance says %q as of %v; want %q", c.Name, last, detail, onPage["as_of"], wantLast)
+		kept := wantLast != "" && c.Compliance != "unknown"
+		if !dated || (page["av_last_online_at"] != nil) != (wantLast != "") || (onPage["as_of"] != nil) != kept {
+			t.Errorf("%s: last online %v, compliance says %q as of %v; want %q", c.Name, page["av_last_online_at"], detail, onPage["as_of"], wantLast)
+		}
+		then, _ := onPage["then"].(string)
+		if kept && c.Compliance == "fail" && detail != "When last online, "+wantLast+": "+then || !(kept && c.Compliance == "fail") && then != "" {
+			t.Errorf("%s: compliance says %q, and %q for then", c.Name, detail, then)
 		}
 		if onDevice["state"] != onPage["state"] || onDevice["detail"] != detail || onDevice["fix"] != fix {
 			t.Errorf("%s: the device page says %v, the compliance page %v", c.Name, onDevice, onPage)
