@@ -419,7 +419,7 @@ drive, check by check.
 |---|---|---|
 | `edition` | Home edition (`EditionID` starting with `Core`), or the BitLocker cmdlets are missing (Windows Server without the BitLocker feature) | |
 | `os_volume` | The Windows drive was not reported, is locked, has suspended protection (resume it instead), or is being encrypted or decrypted; or it has a TPM protector but is not encrypted and no hardware test waits for a restart (an earlier attempt that did not finish: remove the drive's key protectors and turn BitLocker on again) | |
-| `tpm` | `Get-Tpm` finds no TPM, it is not ready (enabled, activated, owned), it waits for a restart, or it cannot be read | |
+| `tpm` | `Get-Tpm` finds no TPM, it is not ready (enabled, activated, owned), or it cannot be read; or the firmware still has a request about the TPM that would make Windows ask for the recovery key once BitLocker is on: to clear it, turn it off, or change what it measures (`Win32_Tpm.GetPhysicalPresenceRequest`). Any other such request is ignored. `Get-Tpm` shows all of them as `RestartPending`, and some firmware keeps one through every restart; agents before 0.1.46 failed the check for that alone | |
 | `firmware` | Legacy BIOS with a TPM 2.0 (BitLocker needs UEFI for that) | Legacy BIOS with an unknown TPM version |
 | `secure_boot` | | Off, or not available (Legacy BIOS) |
 | `system_partition` | No system partition apart from the Windows partition (`bdehdcfg -target default` makes one) | The partitions could not be read |
