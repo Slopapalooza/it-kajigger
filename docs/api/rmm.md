@@ -1306,6 +1306,8 @@ Third-party updates install in one Chocolatey run per device (`software_upgrade`
 says failed are marked `failed` with its reason (`Exit code 1603: ...`, or plain words for a download the community repository
 turned away and for packages that are out of step), from its Failures list or from what it printed for each package as it went.
 The others updated, or were never reached and go in the next run. When it names none of the run's packages (a timeout, or output
+For a package that installs a Windows app (MSIX), the reason is the agent's own (`Windows app package: <id>: <reason>` in the
+job's output, agent 0.1.46 and later; docs/agent-protocol.md, section 3) when it could not install the app for all users.
 cut short), every package of the run is marked `failed`. The inventory the agent sends after the run marks the packages that did
 update as installed. Failed updates alert through the policy's `patch_failed` condition, not one alert per run.
 
@@ -1467,7 +1469,9 @@ cause, else Chocolatey's line for the package under "Failures", else the job's e
   different version is installed), which makes Chocolatey refuse every install on the device. From agent 0.1.39 the
   agent updates both packages itself and installs again (docs/agent-protocol.md, section 3); when that update fails,
   the reason is the agent's error (`Chocolatey is blocked on this device: ...`, naming the pair). For older agents
-  `fix_package` names the package whose update puts them back in step (otherwise null).
+  `fix_package` names the package whose update puts them back in step (otherwise null);
+- a package that installs a Windows app (MSIX), which Windows does not allow for the system account: from agent 0.1.46 the
+  agent installs the app for all users, and when it cannot, the reason is the agent's.
 
 A failed install, uninstall, or replace raises no alert: the device's Software tab shows it as a red row (a failed
 uninstall marks the app's own row) with Install again (`software_install`; after a replace the old copy is already

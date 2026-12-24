@@ -18,6 +18,7 @@ import (
 	"maps"
 	"regexp"
 	"strings"
+	"unicode"
 )
 
 // defaultFailedSeverity is the lowest severity of a failed update that the Patch failed condition alerts for when the
@@ -104,6 +105,26 @@ const (
 	chocoAgainLine    = "Running Chocolatey again for the packages it refused: "
 	chocoBlockedError = "Chocolatey is blocked on this device: "
 )
+
+// chocoAppLine is what agent 0.1.46 and later write for a package that installs a Windows app (MSIX) when the agent could
+// not put the app in place for all users, or could not remove the program it replaces: "Windows app package:
+// imageglass: <reason>". Chocolatey itself only says that the package's script failed.
+var chocoAppLine = regexp.MustCompile(`(?m)^Windows app package: ([A-Za-z0-9][A-Za-z0-9._-]*): ([^\r\n]+)`)
+
+// chocoAppProblems reads the chocoAppLine reasons of a Chocolatey run, keyed in lower case; the last one for a package
+// counts.
+func chocoAppProblems(output string) map[string]string {
+	out := map[string]string{}
+	for _, mm := range chocoAppLine.FindAllStringSubmatch(output, -1) {
+		reason := []rune(strings.TrimSpace(mm[2]))
+		if len(reason) == 0 {
+			continue
+		}
+		reason[0] = unicode.ToUpper(reason[0])
+		out[strings.ToLower(mm[1])] = clipText(string(reason), 500)
+	}
+	return out
+}
 
 // chocoRun is the part of a Chocolatey job's output from one of the agent's chocoAgainLine lines to the next, and the
 // packages that line names (none for the part before the first).
@@ -216,6 +237,7 @@ func chocoRunFailures(output string) map[string]string {
 		}
 		out[pkg] = plain(msg)
 	}
+	maps.Copy(out, chocoAppProblems(output))
 	return out
 }
 

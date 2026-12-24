@@ -109,10 +109,10 @@ impl WorkArea {
     pub fn new(base: &Path) -> Result<WorkArea> {
         let dir = base.join(&uuid::Uuid::new_v4().as_simple().to_string()[..8]);
         let made = platform::create_dir_with_rules(&dir, DirAcl::Private);
-        made.map_err(|e| anyhow!("could not make a temporary folder for Chocolatey's installer: {e}"))?;
+        made.map_err(|e| anyhow!("could not make a temporary folder for Chocolatey: {e}"))?;
         let area = WorkArea(dir);
         platform::check_trusted_folder(&area.0)
-            .map_err(|e| anyhow!("the temporary folder for Chocolatey's installer is not used: {e}"))?;
+            .map_err(|e| anyhow!("the temporary folder for Chocolatey is not used: {e}"))?;
         Ok(area)
     }
 

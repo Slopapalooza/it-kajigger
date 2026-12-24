@@ -110,6 +110,9 @@ func softwareFailureReason(pkg, status, jobErr, output, agentVersion string) str
 	case strings.Contains(jobErr, chocoBlockedError):
 		return clipText(jobErr, softwareReasonMax) // the agent could not put out-of-step packages back in step: it says which
 	}
+	if reason := chocoAppProblems(output)[strings.ToLower(pkg)]; reason != "" {
+		return reason
+	}
 	if reason, _ := chocoOutOfStep(output); reason != "" {
 		return reason
 	}

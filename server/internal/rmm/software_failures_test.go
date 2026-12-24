@@ -38,6 +38,7 @@ func TestSoftwareFailureReason(t *testing.T) {
 		{"7zip", "failed", notFound, other, "0.1.35", "and stopped. Update this device's agent: from 0.1.36 it installs IT-Kajigger's own Chocolatey beside the other copy."},
 		{"7zip", "failed", notFound, other, "", "Update this device's agent"},
 		{"zoom", "timeout", "timed out", "", "0.1.35", "ran longer than its time limit"},
+		{"zoom", "failed", "exit code 1", failures + "Windows app package: zoom: it holds more than one app\n", "0.1.46", "It holds more than one app"},
 		{"zoom", "failed", "exit code 1603", failures, "0.1.35", "Exit code 1603: Error while running"},
 		{"vlc", "failed", "exit code 1", failures, "0.1.35", "exit code 1"},
 		{"vlc", "failed", "", "", "0.1.35", "failed without saying why"},

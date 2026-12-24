@@ -161,6 +161,39 @@ func TestChocoUpgradeFailuresAfterRepair(t *testing.T) {
 	}
 }
 
+func TestChocoAppProblems(t *testing.T) {
+	// A package that now installs a Windows app: Chocolatey refuses it, the agent installs the app for all users and has
+	// Chocolatey record it. Another package failed on its own.
+	refused := strings.Join([]string{
+		"The upgrade of imageglass was NOT successful.",
+		"Error while running 'C:\\ProgramData\\chocolatey\\lib\\imageglass\\tools\\chocolateyinstall.ps1'.",
+		"",
+		"Failures",
+		" - imageglass (exited -1) - Error while running 'C:\\ProgramData\\chocolatey\\lib\\imageglass\\tools\\chocolateyinstall.ps1'.",
+		" See log for details.",
+		" - zoom (exited 1603) - Error while running 'C:\\x\\chocolateyInstall.ps1'.",
+		"",
+	}, "\r\n")
+	recorded := chocoAgainLine + "imageglass\n The upgrade of imageglass was successful.\r\n\r\nChocolatey upgraded 1/1 packages.\r\n"
+	got := chocoUpgradeFailures(refused + recorded)
+	if len(got) != 1 || !strings.HasPrefix(got["zoom"], "Exit code 1603:") {
+		t.Errorf("after the app was installed: %q", got)
+	}
+	// The app could not be installed: the agent's reason replaces Chocolatey's, which only names the script.
+	got = chocoUpgradeFailures(refused + "Windows app package: imageglass: Windows did not install its app for all users: no\n")
+	if got["imageglass"] != "Windows did not install its app for all users: no" || !strings.HasPrefix(got["zoom"], "Exit code 1603:") {
+		t.Errorf("the agent's reason: %q", got)
+	}
+	// The new version is in place, and the old program stayed.
+	kept := refused + recorded + "Windows app package: ImageGlass: the new version is installed, but the old program ImageGlass could not be removed: x\n"
+	if got = chocoUpgradeFailures(kept); got["imageglass"] != "The new version is installed, but the old program ImageGlass could not be removed: x" {
+		t.Errorf("the old program: %q", got)
+	}
+	if got = chocoAppProblems("Windows app package: x:   \n  Windows app package: y: indented\n"); len(got) != 0 {
+		t.Errorf("no reasons: %q", got)
+	}
+}
+
 func TestFailedUpdatesMessage(t *testing.T) {
 	one := failedUpdatesMessage([]failedUpdate{{Kind: "software", Title: "Zoom", Error: "Exit code 1603: setup failed"}})
 	if one != "1 update failed to install:\n- Zoom: Exit code 1603: setup failed" {

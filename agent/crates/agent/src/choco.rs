@@ -122,7 +122,7 @@ fn locate_in(
 }
 
 /// The Chocolatey folder of a `choco.exe`: the folder it is in, or the one above when that is `bin`.
-fn folder_of(choco: &Path) -> &Path {
+pub fn folder_of(choco: &Path) -> &Path {
     let dir = choco.parent().unwrap_or(choco);
     match dir.parent() {
         Some(above) if dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("bin")) => above,
@@ -651,6 +651,33 @@ pub fn reinstall_command(_permit: &SystemChange, choco: &std::path::Path, packag
         .merged())
 }
 
+/// `choco upgrade <package> --version=<version> --skip-automation-scripts --source=<folder>`: Chocolatey records a
+/// package as installed without running its scripts, from the package file in `folder`. For a package whose Windows app
+/// the agent has installed itself ([`crate::choco_apps`]).
+pub fn record_command(
+    _permit: &SystemChange,
+    choco: &std::path::Path,
+    package: &str,
+    version: &str,
+    folder: &std::path::Path,
+) -> Result<Command> {
+    if !is_valid_package_id(package) {
+        bail!("invalid package id");
+    }
+    if !is_valid_package_version(version) {
+        bail!("invalid package version");
+    }
+    Ok(Command::new(choco)
+        .arg("upgrade")
+        .arg(package)
+        .arg(format!("--version={version}"))
+        .args(COMMON_FLAGS)
+        .args(crate::systemp::choco_cache_arg())
+        .arg("--skip-automation-scripts")
+        .arg(format!("--source={}", folder.display()))
+        .merged())
+}
+
 /// `choco uninstall <package>`.
 pub fn uninstall_command(_permit: &SystemChange, choco: &std::path::Path, package: &str) -> Result<Command> {
     if !is_valid_package_id(package) {
@@ -1138,6 +1165,16 @@ mod tests {
             ["uninstall", "git"]
         );
         assert!(uninstall_command(&p, choco, "git|x").is_err());
+
+        let from = std::path::Path::new(r"C:\Temp\ab12");
+        let cmd = record_command(&p, choco, "imageglass", "10.0.6.906", from).expect("cmd");
+        assert_eq!(cmd.args[..3], ["upgrade", "imageglass", "--version=10.0.6.906"]);
+        assert_eq!(
+            cmd.args[cmd.args.len() - 2..],
+            ["--skip-automation-scripts", r"--source=C:\Temp\ab12"]
+        );
+        assert!(record_command(&p, choco, "all", "1.0", from).is_err());
+        assert!(record_command(&p, choco, "imageglass", "1.0 --force", from).is_err());
 
         let cmd = upgrade_command(&p, choco, &["git".into(), "7zip".into()], false).expect("cmd");
         assert_eq!(cmd.args[..3], ["upgrade", "git", "7zip"]);
