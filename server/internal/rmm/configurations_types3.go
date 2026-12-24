@@ -247,6 +247,7 @@ type namePattern struct {
 	random4 int // {random4} tokens
 	tokens  int
 	client  bool
+	device  bool // {type}
 	first   byte // the pattern's first and last characters ('{' or '}' at a token)
 	last    byte
 }
@@ -270,6 +271,14 @@ func parseNamePattern(p string) (namePattern, error) {
 			case tok == "serial", tok == "asset":
 			case tok == "client":
 				np.client = true
+			case tok == "type":
+				np.device = true
+			case strings.HasPrefix(tok, "type:"):
+				digits := tok[len("type:"):]
+				if n, err := strconv.Atoi(digits); !asciiDigits(digits, 1) || err != nil || n < 1 || n > maxTypeWord {
+					return np, fmt.Errorf("{type:N} takes N from 1 to %d", maxTypeWord)
+				}
+				np.device = true
 			case tok == "random4":
 				np.random4++
 			case strings.HasPrefix(tok, "serial:"):
@@ -280,7 +289,7 @@ func parseNamePattern(p string) (namePattern, error) {
 					return np, fmt.Errorf("{serial:N} takes N from 1 to 15")
 				}
 			default:
-				return np, fmt.Errorf("unknown token {%s}: use {serial}, {serial:N}, {client}, {asset}, or {random4}", p[i+1:i+end])
+				return np, fmt.Errorf("unknown token {%s}: use {type}, {type:N}, {serial}, {serial:N}, {client}, {asset}, or {random4}", p[i+1:i+end])
 			}
 			np.tokens++
 			i += end + 1
@@ -346,6 +355,26 @@ func patternUsesClient(s map[string]any) bool {
 	p, _ := s["pattern"].(string)
 	np, err := parseNamePattern(p)
 	return err == nil && np.client
+}
+
+// maxTypeWord is the length of the longest word for a device's type (DESKTOP).
+const maxTypeWord = 7
+
+var typeToken = regexp.MustCompile(`(?i)\{type(?::([1-7]))?\}`)
+
+// patternUsesType reports whether a stored device_name pattern has {type} or {type:N}.
+func patternUsesType(pattern string) bool { return typeToken.MatchString(pattern) }
+
+// fillDeviceType puts a device's type (devices.TypeSQL) into a pattern: {type} is its word (LAPTOP, DESKTOP, TABLET, SERVER,
+// or VM), {type:N} the word's first N letters. The agent gets the finished text, so every agent that sets names takes it.
+func fillDeviceType(pattern, deviceType string) string {
+	word := strings.ToUpper(deviceType)
+	return typeToken.ReplaceAllStringFunc(pattern, func(tok string) string {
+		if n, err := strconv.Atoi(typeToken.FindStringSubmatch(tok)[1]); err == nil && n < len(word) {
+			return word[:n]
+		}
+		return word
+	})
 }
 
 // ---------------------------------------------------------------- admin_password (16.21)

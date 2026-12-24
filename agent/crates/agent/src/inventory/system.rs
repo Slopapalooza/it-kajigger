@@ -220,6 +220,7 @@ if ($t) {
     domain = if ($cs) { [string]$cs.Domain } else { '' }
     serial = if ($bios) { ([string]$bios.SerialNumber).Trim() } else { '' }
     pc_system_type = if ($cs -and $null -ne $cs.PCSystemType) { [int]$cs.PCSystemType } else { 0 }
+    pc_system_type_ex = if ($cs -and $null -ne $cs.PCSystemTypeEx) { [int]$cs.PCSystemTypeEx } else { 0 }
     chassis_types = $chassis
     disks = $disks
     nics = $nics
@@ -284,6 +285,7 @@ struct Hardware {
     domain: String,
     serial: String,
     pc_system_type: i64,
+    pc_system_type_ex: i64,
     chassis_types: Vec<i64>,
     disks: Vec<Value>,
     nics: Vec<Value>,
@@ -308,17 +310,23 @@ pub fn bitlocker_status(code: i64) -> &'static str {
     }
 }
 
-/// What the computer is built as, for its icon: "laptop", "desktop", or "" when the firmware does not say (rack
-/// servers, most virtual machines). `pc_system_type` is `Win32_ComputerSystem.PCSystemType`, which Windows takes from
-/// the firmware's power profile (2 is Mobile); `chassis_types` are the SMBIOS enclosure types of
+/// What the computer is built as, for its icon and its name: "laptop", "desktop", "tablet", or "" when the firmware does not
+/// say (rack servers, most virtual machines). `pc_system_type` and `pc_system_type_ex` are
+/// `Win32_ComputerSystem.PCSystemType` and `PCSystemTypeEx`, which Windows takes from the firmware's power profile (2 is
+/// Mobile; 8, only in the second, is Slate); `chassis_types` are the SMBIOS enclosure types of
 /// `Win32_SystemEnclosure.ChassisTypes`.
-pub fn chassis(pc_system_type: i64, chassis_types: &[i64]) -> &'static str {
-    // Portable, Laptop, Notebook, Hand Held, Sub Notebook, Tablet, Convertible, Detachable.
-    const PORTABLE: &[i64] = &[8, 9, 10, 11, 14, 30, 31, 32];
+pub fn chassis(pc_system_type: i64, pc_system_type_ex: i64, chassis_types: &[i64]) -> &'static str {
+    // Tablet, Detachable (the keyboard comes off).
+    const TABLET: &[i64] = &[30, 32];
+    // Portable, Laptop, Notebook, Hand Held, Sub Notebook, Convertible (the screen folds over).
+    const PORTABLE: &[i64] = &[8, 9, 10, 11, 14, 31];
     // Desktop, Low Profile Desktop, Pizza Box, Mini Tower, Tower, All in One, Space-saving, Lunch Box, Sealed-case PC,
     // Embedded PC, Mini PC, Stick PC.
     const DESK: &[i64] = &[3, 4, 5, 6, 7, 13, 15, 16, 24, 34, 35, 36];
-    if pc_system_type == 2 || chassis_types.iter().any(|t| PORTABLE.contains(t)) {
+    // Tablets often call their enclosure a laptop, and are Mobile in the older of the two fields.
+    if pc_system_type_ex == 8 || chassis_types.iter().any(|t| TABLET.contains(t)) {
+        "tablet"
+    } else if pc_system_type == 2 || chassis_types.iter().any(|t| PORTABLE.contains(t)) {
         "laptop"
     } else if pc_system_type == 1 || pc_system_type == 3 || chassis_types.iter().any(|t| DESK.contains(t)) {
         "desktop"
@@ -459,7 +467,7 @@ pub async fn collect() -> Result<Value> {
         "model": b.model,
         "serial": clean_serial(&hw.serial),
         "is_virtual": b.is_virtual,
-        "chassis": chassis(hw.pc_system_type, &hw.chassis_types),
+        "chassis": chassis(hw.pc_system_type, hw.pc_system_type_ex, &hw.chassis_types),
         "cpu_model": cpu_model,
         "cpu_cores": cpu_cores,
         "ram_bytes": ram_bytes,
@@ -515,17 +523,21 @@ mod tests {
 
     #[test]
     fn chassis_kinds() {
-        // A laptop's power profile says Mobile even when its enclosure reads oddly; tablets and convertibles count.
-        assert_eq!(chassis(2, &[3]), "laptop");
-        assert_eq!(chassis(0, &[10]), "laptop");
-        assert_eq!(chassis(1, &[31]), "laptop");
-        assert_eq!(chassis(1, &[3]), "desktop");
-        assert_eq!(chassis(3, &[]), "desktop");
-        assert_eq!(chassis(0, &[35]), "desktop");
+        // A laptop's power profile says Mobile even when its enclosure reads oddly; convertibles count.
+        assert_eq!(chassis(2, 2, &[3]), "laptop");
+        assert_eq!(chassis(0, 0, &[10]), "laptop");
+        assert_eq!(chassis(1, 1, &[31]), "laptop");
+        assert_eq!(chassis(1, 1, &[3]), "desktop");
+        assert_eq!(chassis(3, 3, &[]), "desktop");
+        assert_eq!(chassis(0, 0, &[35]), "desktop");
+        // A tablet by its power profile, though its enclosure says laptop, or by its enclosure.
+        assert_eq!(chassis(2, 8, &[9]), "tablet");
+        assert_eq!(chassis(2, 2, &[30]), "tablet");
+        assert_eq!(chassis(0, 0, &[32]), "tablet");
         // A rack server, a virtual machine ("Other"), or nothing read: not said.
-        assert_eq!(chassis(4, &[23]), "");
-        assert_eq!(chassis(0, &[1]), "");
-        assert_eq!(chassis(0, &[]), "");
+        assert_eq!(chassis(4, 4, &[23]), "");
+        assert_eq!(chassis(0, 0, &[1]), "");
+        assert_eq!(chassis(0, 0, &[]), "");
     }
 
     #[test]

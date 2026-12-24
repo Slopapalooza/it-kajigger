@@ -1,9 +1,7 @@
 // Small display pieces shared by the RMM pages.
 import { TabStrip, type StripTab } from "@/components/tabstrip";
 import * as Popover from "@radix-ui/react-popover";
-import {
-  Box, CheckCircle2, Laptop, Lock, LockOpen, Monitor, RotateCw, Server, ShieldAlert, UserCheck, Wrench, X, XCircle, type LucideIcon,
-} from "lucide-react";
+import { Box, CheckCircle2, Laptop, Lock, LockOpen, Monitor, RotateCw, Server, ShieldAlert, Tablet, UserCheck, Wrench, X, XCircle, type LucideIcon } from "lucide-react";
 import type { ReactNode } from "react";
 import { Link } from "react-router";
 import { OnlineDot } from "@/components/bits";
@@ -18,6 +16,7 @@ export const dash = <span className="text-ink-300">—</span>;
 export const DEVICE_TYPES: { value: DeviceType; label: string; icon: LucideIcon }[] = [
   { value: "laptop", label: "Laptop", icon: Laptop },
   { value: "desktop", label: "Desktop", icon: Monitor },
+  { value: "tablet", label: "Tablet", icon: Tablet },
   { value: "server", label: "Server", icon: Server },
   { value: "vm", label: "Virtual machine", icon: Box },
 ];
@@ -32,7 +31,7 @@ export function deviceTypeIcon(t: DeviceType): LucideIcon {
   return DEVICE_TYPES.find((x) => x.value === t)?.icon ?? Monitor;
 }
 
-/** A small icon for what the device is (laptop, desktop, server, or virtual machine), named on hover. */
+/** A small icon for what the device is (laptop, desktop, tablet, server, or virtual machine), named on hover. */
 export function DeviceTypeIcon({ device, className }: { device: Pick<Device, "device_type" | "role" | "is_virtual">; className?: string }) {
   const t = deviceTypeOf(device);
   const Icon = deviceTypeIcon(t);

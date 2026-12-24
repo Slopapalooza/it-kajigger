@@ -1407,7 +1407,6 @@ function avInfo(d: DemoDevice) {
 export const avReport = (d: DemoDevice) => ({
   av_reported_at: d.online ? minutesAgo(5 + (d.id % 50)) : d.last_seen_at, av_report_overdue: false, av_report_state: d.online ? "current" : "kept",
   av_last_online_at: d.online ? null : d.last_seen_at,
-  av_last_online: d.online ? null : new Date(d.last_seen_at).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }),
   av_known_product: null, av_known_product_at: null,
 });
 
@@ -1886,8 +1885,8 @@ export function register() {
     }
     if ("type_override" in b) {
       const t = b.type_override === "" ? null : b.type_override;
-      if (t !== null && !["laptop", "desktop", "server", "vm"].includes(String(t))) {
-        throw new DemoError(400, "type_override must be laptop, desktop, server, vm, or null", "bad_request");
+      if (t !== null && !["laptop", "desktop", "tablet", "server", "vm"].includes(String(t))) {
+        throw new DemoError(400, "type_override must be laptop, desktop, tablet, server, vm, or null", "bad_request");
       }
       d.type_override = t as DemoDeviceType | null;
     }

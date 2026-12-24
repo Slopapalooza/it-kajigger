@@ -22,6 +22,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"kajigger/internal/app"
+	"kajigger/internal/devices"
 )
 
 // PolicyConfiguration is an entry of a policy's configurations list (merged by id, like files).
@@ -147,14 +148,45 @@ func (m *module) applyConfigurations(ctx context.Context, ep *effectivePolicy, d
 	for i := range ep.Configs {
 		rc := &ep.Configs[i]
 		for j := range rc.Parts {
-			if rp := &rc.Parts[j]; rp.Sent() {
-				items = append(items, cfgItem(rc, rp))
+			rp := &rc.Parts[j]
+			if !rp.Sent() {
+				continue
 			}
+			item := cfgItem(rc, rp)
+			if rp.Type == "device_name" {
+				if ok, err := m.nameDeviceType(ctx, deviceID, item); err != nil {
+					return err
+				} else if !ok {
+					continue
+				}
+			}
+			items = append(items, item)
 		}
 	}
 	ep.AgentCfg["configurations"] = map[string]any{"items": items}
 	ep.AgentVer = agentConfigVersion(ep.AgentCfg)
 	return nil
+}
+
+// nameDeviceType puts the device's type into a device_name item's pattern (16.20). It reports false while the type is not known
+// yet: the agent names a device once per revision, so the part waits for the first inventory. The heartbeat after it sends it.
+func (m *module) nameDeviceType(ctx context.Context, deviceID int64, item map[string]any) (bool, error) {
+	settings, _ := item["settings"].(map[string]any)
+	pattern, _ := settings["pattern"].(string)
+	if !patternUsesType(pattern) {
+		return true, nil
+	}
+	var deviceType *string
+	if err := m.a.DB.QueryRow(ctx, `select `+devices.KnownTypeSQL+` from devices d where d.id = $1`, deviceID).Scan(&deviceType); err != nil {
+		return false, err
+	}
+	if deviceType == nil {
+		return false, nil
+	}
+	settings = maps.Clone(settings)
+	settings["pattern"] = fillDeviceType(pattern, *deviceType)
+	item["settings"] = settings
+	return true, nil
 }
 
 // cfgItem is a part as the agent's section carries it (16.1).

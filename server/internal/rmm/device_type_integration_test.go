@@ -75,6 +75,8 @@ func TestDeviceType(t *testing.T) {
 	// It could not tell (or sent something unknown): the model's name decides again.
 	report(latitude, `{"chassis":""}`)
 	expect("a laptop model when the agent cannot tell", latitude, "laptop")
+	report(latitude, `{"chassis":"tablet"}`)
+	expect("after a tablet chassis", latitude, "tablet")
 	report(optiplex, `{"chassis":"tablet-ish"}`)
 	var chassis string
 	mustDo(t, a.DB.QueryRow(ctx, `select chassis from devices where id = $1`, optiplex).Scan(&chassis))
@@ -121,7 +123,7 @@ func TestDeviceType(t *testing.T) {
 		t.Errorf("types in the device list: %v", listed)
 	}
 	// Anything else is refused and changes nothing; null and "" go back to the detected type.
-	if _, err := patch(optiplex, `{"type_override":"tablet"}`); statusOf(err) != 400 {
+	if _, err := patch(optiplex, `{"type_override":"phone"}`); statusOf(err) != 400 {
 		t.Errorf("an unknown type: %v", err)
 	}
 	if _, err := patch(optiplex, `{"type_override":3}`); statusOf(err) != 400 {
@@ -131,6 +133,41 @@ func TestDeviceType(t *testing.T) {
 	_, err = patch(optiplex, `{"type_override":null}`)
 	mustDo(t, err)
 	expect("after going back to automatic", optiplex, "desktop")
+	_, err = patch(optiplex, `{"type_override":"tablet"}`)
+	mustDo(t, err)
+	expect("after choosing Tablet", optiplex, "tablet")
+
+	// A name pattern with the type waits until the type is known, and then goes out with its word.
+	fresh := mk("DT-NEW", "workstation", false, "")
+	sent := func(id int64, pattern string) string {
+		t.Helper()
+		stored := map[string]any{"pattern": pattern}
+		item := map[string]any{"settings": stored}
+		ok, err := m.nameDeviceType(ctx, id, item)
+		mustDo(t, err)
+		if stored["pattern"] != pattern {
+			t.Errorf("the stored pattern changed to %v", stored["pattern"])
+		}
+		if !ok {
+			return ""
+		}
+		return item["settings"].(map[string]any)["pattern"].(string)
+	}
+	if got := sent(fresh, "{type}-{serial:4}"); got != "" {
+		t.Errorf("before the first inventory: %q", got)
+	}
+	if got := sent(fresh, "PC-{serial:4}"); got != "PC-{serial:4}" {
+		t.Errorf("a pattern without the type: %q", got)
+	}
+	report(fresh, `{"chassis":""}`)
+	for _, c := range []struct {
+		id   int64
+		want string
+	}{{fresh, "DES-{serial:4}"}, {lenovo, "LAP-{serial:4}"}, {optiplex, "TAB-{serial:4}"}, {vmServer, "SER-{serial:4}"}} {
+		if got := sent(c.id, "{type:3}-{serial:4}"); got != c.want {
+			t.Errorf("device %d: %q, want %q", c.id, got, c.want)
+		}
+	}
 	_, err = patch(vmServer, `{"type_override":""}`)
 	mustDo(t, err)
 	expect("after an empty type", vmServer, "vm")

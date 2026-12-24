@@ -33,7 +33,7 @@ const (
 )
 
 // deviceTypes are the types a technician can choose for a device.
-var deviceTypes = map[string]bool{"laptop": true, "desktop": true, "server": true, "vm": true}
+var deviceTypes = map[string]bool{"laptop": true, "desktop": true, "tablet": true, "server": true, "vm": true}
 
 // avRealtimeSQL is Defender's real-time protection as last reported; null when that is not known, also because the
 // antivirus report is overdue (av_report.go).
@@ -319,7 +319,7 @@ func (m *module) updateDevice(w http.ResponseWriter, r *http.Request) error {
 				v = nil
 			}
 			if s, _ := v.(string); v != nil && !deviceTypes[s] {
-				return httpx.BadRequest("type_override must be laptop, desktop, server, vm, or null")
+				return httpx.BadRequest("type_override must be laptop, desktop, tablet, server, vm, or null")
 			}
 		case "client_id":
 			if v == nil {

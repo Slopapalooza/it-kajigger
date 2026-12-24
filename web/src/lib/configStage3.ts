@@ -71,6 +71,7 @@ export function ouProblem(ou: string, domain: string): string | null {
 }
 
 export const NAME_TOKENS: { token: string; help: string; sample: string }[] = [
+  { token: "{type}", help: "LAPTOP, DESKTOP, TABLET, SERVER, or VM, as the device's page shows it; {type:3} keeps the first 3 letters.", sample: "LAPTOP" },
   { token: "{serial}", help: "The device's serial number; {serial:6} keeps its last 6 characters.", sample: "PF3K7Q2M" },
   { token: "{client}", help: "The client's abbreviation, set on the client.", sample: "ACME" },
   { token: "{asset}", help: "The asset tag in the device's firmware.", sample: "A1042" },
@@ -83,8 +84,8 @@ export function namePatternProblem(p: string): string | null {
   if (p.length > 64) return "A pattern is at most 64 characters.";
   const rest = p.replace(/\{([^}]*)\}/g, (_, t: string) => {
     const tok = t.toLowerCase();
-    if (/^serial(:([1-9]|1[0-5]))?$/.test(tok) || ["client", "asset", "random4"].includes(tok)) return "";
-    throw new Error(`Unknown token {${t}}. Use {serial}, {serial:N} (1 to 15), {client}, {asset}, or {random4}.`);
+    if (/^type(:[1-7])?$/.test(tok) || /^serial(:([1-9]|1[0-5]))?$/.test(tok) || ["client", "asset", "random4"].includes(tok)) return "";
+    throw new Error(`Unknown token {${t}}. Use {type}, {type:N} (1 to 7), {serial}, {serial:N} (1 to 15), {client}, {asset}, or {random4}.`);
   });
   if (/[{}]/.test(rest)) return "Close each { with }.";
   if (/[^A-Za-z0-9-]/.test(rest)) return "Outside the tokens, use only letters, digits, and -.";
@@ -94,14 +95,21 @@ export function safeNamePatternProblem(p: string): string | null {
   try { return namePatternProblem(p); } catch (e) { return (e as Error).message; }
 }
 
-/** The name a sample device would get, as the agent works it out (16.20). */
-export function previewName(p: string, sample: { serial: string; client: string; asset: string; random4: string }): { name: string; problem: string | null } {
+export type NameSample = { type: string; serial: string; client: string; asset: string; random4: string };
+/** Whether the pattern has {type}: names then differ in length from one kind of device to the next. */
+export const usesType = (p: string) => /\{type(:[1-7])?\}/i.test(p);
+/** The words of {type} (fillDeviceType in server/internal/rmm). */
+export const TYPE_WORDS = ["laptop", "desktop", "tablet", "server", "vm"];
+
+/** The name a sample device would get, as the server and the agent work it out (16.20). */
+export function previewName(p: string, sample: NameSample): { name: string; problem: string | null } {
   if (safeNamePatternProblem(p)) return { name: "", problem: null };
   const clean = (s: string) => s.toUpperCase().replace(/[^A-Z0-9-]/g, "");
   let fullSerial = false;
   const fill = (serialText: string) => p.replace(/\{([^}]*)\}/g, (_, t: string) => {
     const [k, n] = t.toLowerCase().split(":");
     if (k === "serial") { if (!n) fullSerial = true; return n ? clean(sample.serial).slice(-Number(n)) : serialText; }
+    if (k === "type") return clean(sample.type).slice(0, n ? Number(n) : undefined);
     if (k === "client") return clean(sample.client);
     if (k === "asset") return clean(sample.asset);
     return sample.random4;

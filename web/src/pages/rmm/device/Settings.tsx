@@ -22,8 +22,8 @@ import { DEVICE_TYPES, deviceTypeLabel } from "../parts";
 type Form = { display_name: string; description: string; role: string; type_override: string; tags: string[]; notes: string };
 
 const TYPE_HELP =
-  "The icon shown for this device. Automatic follows what the agent detects: a virtual machine, a server by its role, " +
-  "else a laptop or desktop by the computer's chassis. Choose a type when that is wrong. The role, not the type, decides which policies apply.";
+  "The icon shown for this device, and {type} in a Device name configuration. Automatic follows what the agent detects: a virtual machine, a server by its role, " +
+  "else a laptop, tablet, or desktop by the computer's chassis. Choose a type when that is wrong. The role, not the type, decides which policies apply.";
 
 const netboxTypeLabel: Record<string, string> = { "dcim.device": "Device", "virtualization.virtualmachine": "Virtual machine" };
 // The policy's Third-party updates approval options, as the policy section names them.

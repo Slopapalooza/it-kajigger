@@ -5,7 +5,7 @@ import type { ReactNode } from "react";
 import { Button, Checkbox, Field, IconButton, Input, Select, Switch } from "@/components/ui";
 import { accountNameProblem, YES_NO } from "@/lib/configCatalog";
 import {
-  domainProblem, groupKey, groupLabel, groupNameProblem, joinUserProblem, LOCAL_GROUPS, memberProblem, NAME_TOKENS, ouProblem, previewName,
+  domainProblem, groupKey, groupLabel, groupNameProblem, joinUserProblem, LOCAL_GROUPS, memberProblem, NAME_TOKENS, ouProblem, previewName, TYPE_WORDS, usesType,
   safeNamePatternProblem,
 } from "@/lib/configStage3";
 import { randomId, Segmented, StringList } from "../shared";
@@ -125,11 +125,13 @@ export const domainJoinDef: PartDef<DomainJoinDraft> = {
 // ---------------------------------------------------------------- device name (16.20)
 
 export type DeviceNameDraft = { pattern: string; restart: RestartDraft };
-const SAMPLE = { serial: "PF3K7Q2M", client: "ACME", asset: "A1042", random4: "K7XM" };
+const SAMPLE = { type: "laptop", serial: "PF3K7Q2M", client: "ACME", asset: "A1042", random4: "K7XM" };
 
 function DeviceNameFields({ draft: d, set, problems }: PartFieldsProps<DeviceNameDraft>) {
   const patch = (p: Partial<DeviceNameDraft>) => set((x) => ({ ...x, ...p }));
   const preview = previewName(d.pattern, SAMPLE);
+  // "Desktop" is longer than "laptop": another kind of device can get a name that does not fit.
+  const other = usesType(d.pattern) && !preview.problem ? TYPE_WORDS.map((type) => previewName(d.pattern, { ...SAMPLE, type })).find((x) => x.problem) : undefined;
   return (
     <div className="space-y-4">
       <Field label="Pattern" required error={problems.pattern} hint="Letters, digits, and -, with the tokens below. Names are made uppercase and at most 15 characters.">
@@ -145,9 +147,9 @@ function DeviceNameFields({ draft: d, set, problems }: PartFieldsProps<DeviceNam
       </ul>
       {preview.name && (
         <p className="rounded-lg border border-ink-200 bg-ink-50/60 px-3 py-2 text-[13px] text-ink-700">
-          A device with serial number {SAMPLE.serial} at a client abbreviated {SAMPLE.client} would be named{" "}
+          A laptop with serial number {SAMPLE.serial} at a client abbreviated {SAMPLE.client} would be named{" "}
           <span className="font-mono font-semibold text-ink-900">{preview.name}</span>
-          {preview.problem && <span className="block text-red-700">{preview.problem}</span>}
+          {(preview.problem ?? other?.problem) && <span className="block text-red-700">{preview.problem ?? `On another type of device: ${other!.problem}`}</span>}
         </p>
       )}
       <p className="text-[12.5px] text-ink-500">

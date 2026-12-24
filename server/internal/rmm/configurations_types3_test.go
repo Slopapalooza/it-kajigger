@@ -210,6 +210,9 @@ func TestStage3Refusals(t *testing.T) {
 		{"device_name", `{"pattern": "PC-{serial: 5}"}`, "settings.pattern"},
 		{"device_name", `{"pattern": "PC-{serial:0}"}`, "settings.pattern"},
 		{"device_name", `{"pattern": "{name}"}`, "settings.pattern"},
+		{"device_name", `{"pattern": "PC-{type:0}"}`, "settings.pattern"},
+		{"device_name", `{"pattern": "PC-{type:8}"}`, "settings.pattern"},
+		{"device_name", `{"pattern": "PC-{type:}"}`, "settings.pattern"},
 		{"device_name", `{"pattern": "PC_{serial}"}`, "settings.pattern"},
 		{"device_name", `{"pattern": "-{serial}"}`, "settings.pattern"},
 		{"device_name", `{"pattern": "ACME-LAPTOP-{random4}"}`, "settings.pattern"},
@@ -469,6 +472,19 @@ func TestStage3Bundles(t *testing.T) {
 	}
 	if !patternUsesClient(map[string]any{"pattern": "{Client}-{serial}"}) || patternUsesClient(map[string]any{"pattern": "PC-{serial}"}) {
 		t.Fatal("patternUsesClient")
+	}
+	// The device's type goes into the pattern before it is sent.
+	mustNormalize(t, "device_name", `{"pattern": "{client}-{Type:3}-{serial:4}"}`)
+	for _, c := range []struct{ pattern, typ, want string }{
+		{"{client}-{type}-{serial:4}", "laptop", "{client}-LAPTOP-{serial:4}"}, {"{Type:1}T-{serial:6}", "desktop", "DT-{serial:6}"},
+		{"{type:3}-{asset}", "vm", "VM-{asset}"}, {"{type}{TYPE:3}", "tablet", "TABLETTAB"}, {"{serial}", "server", "{serial}"},
+	} {
+		if got := fillDeviceType(c.pattern, c.typ); got != c.want {
+			t.Errorf("%s on a %s: %s, want %s", c.pattern, c.typ, got, c.want)
+		}
+		if patternUsesType(c.pattern) != (c.pattern != "{serial}") {
+			t.Errorf("patternUsesType(%s)", c.pattern)
+		}
 	}
 }
 

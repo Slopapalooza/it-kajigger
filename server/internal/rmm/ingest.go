@@ -202,7 +202,7 @@ func (m *module) ingestSystem(ctx context.Context, deviceID int64, data json.Raw
 		Model        string   `json:"model"`
 		Serial       string   `json:"serial"`
 		IsVirtual    *bool    `json:"is_virtual"`
-		Chassis      *string  `json:"chassis"` // laptop | desktop | "" (agents before 0.1.37 leave it out)
+		Chassis      *string  `json:"chassis"` // laptop | desktop | tablet (from 0.1.47) | "" (agents before 0.1.37 leave it out)
 		CPUModel     string   `json:"cpu_model"`
 		CPUCores     *int     `json:"cpu_cores"`
 		RAMBytes     *int64   `json:"ram_bytes"`
@@ -221,13 +221,13 @@ func (m *module) ingestSystem(ctx context.Context, deviceID int64, data json.Raw
 		s.MACs = []string{}
 	}
 	s.LastBootAt = validTimestamp(s.LastBootAt)
-	// The chassis the agent reported: laptop, desktop, or other (a rack server, a virtual machine, or a type it could not
-	// tell). Left alone when the agent does not report it. Without laptop or desktop, the type falls back to the model's
-	// name (deviceDetectedTypeSQL).
+	// The chassis the agent reported: laptop, desktop, tablet, or other (a rack server, a virtual machine, or a type it could
+	// not tell). Left alone when the agent does not report it. With other, the type falls back to the model's name
+	// (deviceDetectedTypeSQL).
 	var chassis *string
 	if s.Chassis != nil {
 		c := "other"
-		if *s.Chassis == "laptop" || *s.Chassis == "desktop" {
+		if *s.Chassis == "laptop" || *s.Chassis == "desktop" || *s.Chassis == "tablet" {
 			c = *s.Chassis
 		}
 		chassis = &c

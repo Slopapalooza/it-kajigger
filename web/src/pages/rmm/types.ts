@@ -18,7 +18,7 @@ export type Metrics = {
   net_rx_bps?: number; net_tx_bps?: number; logged_in_users?: string[] | null; last_user?: string | null; reboot_pending?: boolean;
 };
 
-export type DeviceType = "laptop" | "desktop" | "server" | "vm";
+export type DeviceType = "laptop" | "desktop" | "tablet" | "server" | "vm";
 
 /** How a device's last search for one kind of update went: `absent` (third-party only) means it has no Chocolatey. */
 export type PatchScan = { state: "complete" | "incomplete" | "absent"; error?: string | null };
@@ -90,8 +90,8 @@ export type DeviceDetail = Device & {
   } | null;
   /** When the device last reported its antivirus, and whether that is too long ago to say how it is protected now. */
   av_reported_at?: string | null; av_report_overdue?: boolean; av_report_state?: ReportState;
-  /** When the device was last online, if what is known about its antivirus is from then; av_last_online is for reading. */
-  av_last_online_at?: string | null; av_last_online?: string | null;
+  /** When the device was last online, if what is known about its antivirus is from then. */
+  av_last_online_at?: string | null;
   /** Another antivirus product the report cannot name, and when it was last seen. */
   av_known_product?: string | null; av_known_product_at?: string | null;
   inventory: { system?: SystemInventory | null } | null;
@@ -171,7 +171,7 @@ export type AvRow = {
   defender_managed: boolean;
   /** As in DeviceDetail. */
   status_error?: string | null; av_reported_at?: string | null; av_report_overdue?: boolean; av_report_state?: ReportState;
-  av_last_online_at?: string | null; av_last_online?: string | null; av_known_product?: string | null; av_known_product_at?: string | null;
+  av_last_online_at?: string | null; av_known_product?: string | null; av_known_product_at?: string | null;
 };
 
 export type Activity = {

@@ -51,7 +51,7 @@ export const clientName = (id: number | null | undefined) => clientSeeds.find((c
 type Profile = {
   name: string; role: "workstation" | "server"; os: string; ver: string; build: string; maker: string; model: string; virtual?: boolean;
   /** What the agent reports from the computer's chassis (agent 0.1.37 and later). */
-  chassis: "laptop" | "desktop" | "other";
+  chassis: "laptop" | "desktop" | "tablet" | "other";
   cores: number; ramGB: number; diskGB: number; cpu: string;
   /** What is wrong with it in the demo, if anything. */
   trait?: "lowdisk" | "busy" | "reboot" | "threat" | "avoff" | "offline" | "patchfail";
@@ -139,13 +139,13 @@ function makeDevice(clientId: number, code: string, p: Profile, index: number, i
   };
 }
 
-export type DemoDeviceType = "laptop" | "desktop" | "server" | "vm";
+export type DemoDeviceType = "laptop" | "desktop" | "tablet" | "server" | "vm";
 /** What a device looks like, as the server works it out (deviceDetectedTypeSQL in server/internal/rmm/devices.go): a
- * laptop by the chassis its agent reports, else (agents before 0.1.37) by its model's name. */
+ * laptop or tablet by the chassis its agent reports, else (agents before 0.1.37) by its model's name. */
 export function detectedType(isVirtual: boolean, role: string, model: string | null, chassis: string | null): DemoDeviceType {
   if (isVirtual) return "vm";
   if (role === "server") return "server";
-  if (chassis === "laptop") return "laptop";
+  if (chassis === "laptop" || chassis === "tablet") return chassis;
   if (chassis && chassis !== "other") return "desktop";
   return /laptop|notebook|book|thinkpad|latitude|surface (pro|go)|yoga|ideapad|xps 1[3-7]/i.test(model ?? "") ? "laptop" : "desktop";
 }
