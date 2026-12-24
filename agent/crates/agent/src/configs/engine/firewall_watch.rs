@@ -28,6 +28,8 @@ pub struct Way<'a> {
 pub struct Looked {
     /// A pass has rules to delete.
     pub pass_due: bool,
+    /// The server can be reached now: a session that waits for its next try can connect at once.
+    pub reached: bool,
     pub events: Vec<Ev>,
 }
 
@@ -65,6 +67,11 @@ pub fn watch_firewall(
     reaches: &mut dyn FnMut() -> bool,
 ) -> Looked {
     let mut watch = Watch::new(sys, ledger, persist, clock);
+    let mut answered = false;
+    let reaches = &mut || {
+        answered = reaches();
+        answered
+    };
     watch.restore();
     if watch.count(way, connected) && sys.firewall_running() {
         if reaches() {
@@ -75,6 +82,8 @@ pub fn watch_firewall(
             watch.test(way, reaches);
         }
     }
+    // Rules that cut the agent off were found with the server answering, and stay off.
+    watch.looked.reached = answered || watch.looked.pass_due;
     watch.looked
 }
 

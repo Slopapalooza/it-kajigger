@@ -6,11 +6,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::stream::FuturesUnordered;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use kajigger_common::protocol::{
     AgentMessage, Approval, ErrorBody, Hello, JobUpdate, Section, ServerMessage, CAPABILITIES, CAPABILITY_JIT,
     MAX_FRAME_BYTES,
 };
+use tokio::sync::Notify;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::{HeaderValue, Request};
@@ -289,6 +290,24 @@ async fn pause(core: &Core, duration: Duration) -> bool {
     }
 }
 
+/// How the wait before the next try to connect ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Waited {
+    Out,
+    /// Cut short: the server can be reached again ([`Core::connect_now`]).
+    ConnectNow,
+    Stopping,
+}
+
+/// The wait before the next try to connect.
+async fn wait_to_connect(connect_now: &Notify, stop: &crate::proc::CancelFlag, delay: Duration) -> Waited {
+    tokio::select! {
+        _ = tokio::time::sleep(delay) => Waited::Out,
+        _ = connect_now.notified() => Waited::ConnectNow,
+        _ = stop.canceled() => Waited::Stopping,
+    }
+}
+
 /// Enrolls with the stored deployment ID or token. `reenroll`: this device was enrolled before (the server
 /// refuses that for a device a technician removed); a fresh installation whose first try failed is not.
 async fn try_enroll(core: &Core, with: &Enrollment, reenroll: bool) -> Result<(), EnrollError> {
@@ -400,6 +419,8 @@ pub async fn run(core: Arc<Core>) {
                 let end = connection(&core, socket).await;
                 core.set_connected(false);
                 core.lockdown.server_gone();
+                // A signal from before this connection is not about the wait that follows it.
+                let _ = core.connect_now.notified().now_or_never();
                 // A reconnect the relay asked for on this connection is done by this end, whatever ended it.
                 core.jit.relay.connection_ended();
                 // A session that failed right after a move may send the agent back to its previous address.
@@ -446,8 +467,13 @@ pub async fn run(core: Arc<Core>) {
         }
         let delay = backoff.next_delay();
         log::info!(target: "session", "reconnecting in {:.1} s", delay.as_secs_f64());
-        if pause(&core, delay).await {
-            return;
+        match wait_to_connect(&core.connect_now, &core.stop, delay).await {
+            Waited::Out => {}
+            Waited::ConnectNow => {
+                log::info!(target: "session", "the server can be reached again; connecting now");
+                backoff.reset();
+            }
+            Waited::Stopping => return,
         }
     }
 }
@@ -923,6 +949,26 @@ mod tests {
         assert!(!stable_end(Some(t0), t0 + Duration::from_secs(5), false), "welcomed, then dropped");
         assert!(stable_end(Some(t0), t0 + STABLE_AFTER, false));
         assert!(stable_end(Some(t0), t0 + Duration::from_secs(1), true), "the agent ended it on purpose");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_wait_for_the_next_try_ends_when_the_server_can_be_reached() {
+        let (connect_now, stop) = (Notify::new(), crate::proc::CancelFlag::new());
+        let pause = Duration::from_secs(300);
+        let t0 = Instant::now();
+        assert_eq!(wait_to_connect(&connect_now, &stop, pause).await, Waited::Out);
+        assert_eq!(t0.elapsed(), pause);
+
+        let t0 = Instant::now();
+        let signal = async {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            connect_now.notify_one();
+        };
+        let (waited, ()) = tokio::join!(wait_to_connect(&connect_now, &stop, pause), signal);
+        assert_eq!((waited, t0.elapsed()), (Waited::ConnectNow, Duration::from_secs(20)));
+
+        stop.cancel();
+        assert_eq!(wait_to_connect(&connect_now, &stop, pause).await, Waited::Stopping);
     }
 
     #[test]

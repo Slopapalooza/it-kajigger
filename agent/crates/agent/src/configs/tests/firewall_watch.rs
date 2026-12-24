@@ -74,6 +74,8 @@ struct Seen {
     /// How often the server was tried in all.
     tries: u32,
     pass_due: bool,
+    /// Whether the last look left the server within reach.
+    reached: bool,
     events: Vec<Ev>,
 }
 
@@ -111,6 +113,7 @@ fn looks(rig: &mut Rig, times: u32, connected: impl Fn(u32) -> bool, mut open: i
             seen.tests.push(n);
         }
         seen.pass_due |= looked.pass_due;
+        seen.reached = looked.reached;
         seen.events.extend(looked.events);
     }
     rig.now = clock.get();
@@ -149,6 +152,7 @@ fn a_part_that_cuts_the_agent_off_later_goes_and_the_others_stay() {
     let started = rig.now;
     let seen = look(&mut rig, 1, open);
     assert!(seen.pass_due);
+    assert!(seen.reached, "the session need not wait out its pause");
     assert_eq!(all_on(&rig), [Some(true), Some(false), Some(true)]);
 
     // The server is told which rules were off, since when, for how long, and what came of it.
@@ -224,6 +228,7 @@ fn rules_go_back_on_when_they_are_not_the_reason() {
             ([wait].as_slice(), false),
             "the server is down"
         );
+        assert!(!seen.reached);
         assert_eq!(all_on(&rig), [Some(true); 3]);
         assert_eq!(results(&seen.events), ["not_the_reason"]);
         let e = &seen.events[0];
@@ -245,6 +250,15 @@ fn rules_go_back_on_when_they_are_not_the_reason() {
     let o = rig.pass_with(&parts(1), &Live::new());
     assert!(o.events.is_empty(), "{:?}", o.events);
     assert_eq!(rig.fake.s3.borrow().firewall_calls, calls);
+}
+
+#[test]
+fn a_server_that_answers_again_is_reached_without_a_test() {
+    let mut rig = rig();
+    let seen = look(&mut rig, WATCH_FIRST - 1, |_| true);
+    assert_eq!((seen.tries, seen.reached), (0, false), "nobody asked it yet");
+    let seen = look(&mut rig, 1, |_| true);
+    assert_eq!((seen.tests.len(), seen.pass_due, seen.reached), (0, false, true));
 }
 
 #[test]

@@ -411,3 +411,62 @@ fn foreign_items_are_listed_relative_to_the_it_folder() {
     );
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// A policy with a wallpaper configuration, with the file library or without it.
+fn wallpaper_policy(library: bool) -> kajigger_common::policy::PolicyConfig {
+    let file =
+        serde_json::json!({ "file_id": 7, "version_id": 21, "name": "a.jpg", "sha256": "ab".repeat(32), "size": 5 });
+    let mut policy = serde_json::json!({ "configurations": { "items": [{
+        "id": 1, "configuration_id": 1, "revision": 1, "type": "wallpaper", "name": "Wallpaper", "scope": "machine",
+        "settings": { "lock_screen": { "file": file } } }] } });
+    if library {
+        policy["library"] = serde_json::json!({ "folder": "C:\\IT", "files": [] });
+    }
+    serde_json::from_value(policy).expect("policy")
+}
+
+#[tokio::test(start_paused = true)]
+async fn images_wait_until_the_it_folder_was_looked_at_after_a_start() {
+    use crate::configs::desires::FileState as S;
+    use std::time::Duration;
+    let base = scratch("images");
+    let library = super::Library::new(&kajigger_common::paths::Paths::new(&base));
+    let state = |policy| library.image_states(policy).remove(&21).expect("the image");
+    let (policy, without) = (wallpaper_policy(true), wallpaper_policy(false));
+    assert!(
+        matches!(state(&without), S::Failed(_)),
+        "no library: nothing to wait for"
+    );
+    assert!(!library.lock_status().asked_too_early);
+
+    // Nobody looked at the folder yet: that is no failure, and the pass is asked to come again.
+    assert_eq!(state(&policy), S::Waiting);
+    assert!(library.lock_status().asked_too_early);
+    let t0 = tokio::time::Instant::now();
+    library.folder_known(Duration::from_secs(30)).await;
+    assert_eq!(t0.elapsed(), Duration::from_secs(30), "waits no longer than that");
+
+    // A pass that waits goes on as soon as the folder was looked at.
+    let t0 = tokio::time::Instant::now();
+    let look = async {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        library.lock_status().usable = Some(base.clone());
+        library.folder_looked_at.notify_waiters();
+    };
+    tokio::join!(library.folder_known(Duration::from_secs(30)), look);
+    assert_eq!(t0.elapsed(), Duration::from_secs(3));
+    assert_eq!(state(&policy), S::Waiting, "not placed yet");
+
+    // A folder that cannot be used says why.
+    {
+        let mut status = library.lock_status();
+        (status.usable, status.problem) = (None, Some("the drive is missing".into()));
+    }
+    library.folder_known(Duration::from_secs(30)).await;
+    assert_eq!(t0.elapsed(), Duration::from_secs(3), "known already");
+    let S::Failed(why) = state(&policy) else {
+        panic!("a problem is a failure")
+    };
+    assert!(why.ends_with("the drive is missing"), "{why}");
+    let _ = std::fs::remove_dir_all(base);
+}

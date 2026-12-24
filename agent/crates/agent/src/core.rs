@@ -108,6 +108,8 @@ pub struct Core {
     pub relocation: crate::relocate::Relocation,
     /// Signaled after the server address in the configuration changed: the session reconnects to it.
     pub reconnect: Notify,
+    /// Signaled when the server can be reached again while the session waits for its next try: it connects now.
+    pub connect_now: Notify,
     /// The publishers whose signed builds are accepted, and the checks against them.
     pub signing: Arc<signing::Service>,
     isolation_gate: tokio::sync::Mutex<()>,
@@ -356,6 +358,7 @@ impl Core {
             link_changed: Notify::new(),
             relocation,
             reconnect: Notify::new(),
+            connect_now: Notify::new(),
             signing,
             isolation_gate: tokio::sync::Mutex::new(()),
             release_gate: Mutex::new(ReleaseGate::default()),

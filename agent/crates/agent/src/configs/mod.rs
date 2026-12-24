@@ -60,6 +60,8 @@ pub const LEDGER_RETRY: Duration = Duration::from_secs(60);
 /// in each step of a test.
 const FIREWALL_WATCH_EVERY: Duration = Duration::from_secs(300);
 const FIREWALL_WATCH_REACH: Duration = Duration::from_secs(60);
+/// How long a pass waits after a start for the file library to have looked at the IT folder.
+const IT_FOLDER_LIMIT: Duration = Duration::from_secs(30);
 /// The detail of items skipped in safe mode.
 pub const SAFE_MODE_DETAIL: &str = "skipped: agent is in safe mode";
 
@@ -341,6 +343,14 @@ impl Configs {
                 log::warn!(target: "configs", "a configurations entry was ignored: {why}");
             }
         }
+        let images = !crate::library::config_images(&policy.config).is_empty();
+        if images && policy.config.library.is_some() && !core.safe.is_enabled() {
+            // Both start together. Without the folder, images that are in place would count as on their way.
+            tokio::select! {
+                _ = core.library.folder_known(IT_FOLDER_LIMIT) => {}
+                _ = core.stop.canceled() => return,
+            }
+        }
         let _one = self.run_lock.lock().await;
         if let Err(e) = self.take_up_kept(core).await {
             self.publish(core, engine::skipped_reports(&section.items, None, &unreadable_detail(&e))).await;
@@ -364,7 +374,7 @@ impl Configs {
         let items = section.items;
         let targets = server_addresses(core).await;
         let inputs = engine::Inputs {
-            files: core.library.image_states(core),
+            files: core.library.image_states(&policy.config),
             script_results: std::mem::take(&mut *self.script_results.lock().unwrap_or_else(|e| e.into_inner())),
             retry_scripts: self.retry_scripts.swap(false, Ordering::SeqCst),
             tray_results: std::mem::take(&mut *self.tray_results.lock().unwrap_or_else(|e| e.into_inner())),
@@ -612,6 +622,9 @@ impl Configs {
                 }
                 if looked.pass_due {
                     self.wake();
+                }
+                if looked.reached {
+                    core.connect_now.notify_one();
                 }
             }
             Err(e) => log::error!(target: "configs", "looking after the firewall rules stopped unexpectedly: {e}"),

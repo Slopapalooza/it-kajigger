@@ -183,11 +183,20 @@ struct Status {
     /// Set while the IT folder is usable.
     usable: Option<PathBuf>,
     problem: Option<String>,
+    /// A configurations pass asked for its images before the folder was looked at ([`Library::image_states`]).
+    asked_too_early: bool,
     writable_by_others: Vec<String>,
     foreign: Vec<String>,
     files: BTreeMap<i64, FileState>,
     /// The policy version whose downloads wait, and until when.
     delay: Option<(u64, tokio::time::Instant)>,
+}
+
+impl Status {
+    /// Whether it is known if the IT folder can be used: after a start, not before the first round looked at it.
+    fn knows_folder(&self) -> bool {
+        self.usable.is_some() || self.problem.is_some()
+    }
 }
 
 /// The file library of the running agent.
@@ -199,6 +208,8 @@ pub struct Library {
     in_use: Mutex<BTreeMap<i64, usize>>,
     /// Signaled when a job lets go of its files.
     released: Notify,
+    /// Signaled when it is known whether the IT folder can be used.
+    folder_looked_at: Notify,
     downloads: Semaphore,
     file_locks: Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
     /// Setting up or moving the IT folder (write) against placing and checking files (read).
@@ -293,6 +304,7 @@ impl Library {
             status: Mutex::new(Status::default()),
             in_use: Mutex::new(BTreeMap::new()),
             released: Notify::new(),
+            folder_looked_at: Notify::new(),
             downloads: Semaphore::new(PARALLEL_DOWNLOADS),
             file_locks: Mutex::new(HashMap::new()),
             folder_lock: tokio::sync::RwLock::new(()),
@@ -351,32 +363,46 @@ impl Library {
         self.lock_status().files.remove(&file_id);
     }
 
-    /// The state of each configuration image (16.11), by version.
-    pub fn image_states(&self, core: &Core) -> crate::configs::desires::Files {
+    /// Waits until it is known whether the IT folder can be used, at most `limit`.
+    pub async fn folder_known(&self, limit: Duration) {
+        let known = async {
+            loop {
+                let looked_at = self.folder_looked_at.notified();
+                tokio::pin!(looked_at);
+                looked_at.as_mut().enable();
+                if self.lock_status().knows_folder() {
+                    return;
+                }
+                looked_at.await;
+            }
+        };
+        let _ = tokio::time::timeout(limit, known).await;
+    }
+
+    /// The state of each configuration image (16.11) of this policy, by version.
+    pub fn image_states(&self, config: &kajigger_common::policy::PolicyConfig) -> crate::configs::desires::Files {
         use crate::configs::desires::FileState as S;
-        let policy = core.policy();
-        let images = config_images(&policy.config);
+        let images = config_images(config);
         let mut out = crate::configs::desires::Files::new();
         if images.is_empty() {
             return out;
         }
-        let problem = if policy.config.library.is_none() {
+        let manifest = self.lock_manifest().clone();
+        let mut status = self.lock_status();
+        let looked_at = status.knows_folder();
+        status.asked_too_early |= !looked_at && config.library.is_some();
+        let problem = if config.library.is_none() {
             Some("the file library is not set up for this device".to_string())
-        } else if self.usable_folder().is_none() {
-            Some(
-                self.lock_status()
-                    .problem
-                    .clone()
-                    .unwrap_or_else(|| "the IT folder cannot be used".to_string()),
-            )
+        } else if status.usable.is_none() {
+            status.problem.clone()
         } else {
             None
         };
-        let manifest = self.lock_manifest().clone();
-        let status = self.lock_status();
         for img in images {
             let state = if let Some(p) = &problem {
                 S::Failed(format!("the file library cannot place files on this device: {p}"))
+            } else if !looked_at {
+                S::Waiting
             } else if let Some(placed) = manifest.get(img.file_id).filter(|p| p.version_id == img.version_id) {
                 S::Present(placed.path.to_string_lossy().into_owned())
             } else {
@@ -419,6 +445,7 @@ impl Library {
             status.usable = None;
             status.problem = Some(why.clone());
         }
+        self.folder_looked_at.notify_waiters();
         let report = self.change(|m| {
             let new = m.folder_problem_reported.as_deref() != Some(why.as_str());
             m.folder_problem_reported = Some(why.clone());
@@ -518,11 +545,14 @@ impl Library {
             m.folder = Some(it.clone());
             m.configured = configured.to_string();
         });
-        let mut status = self.lock_status();
-        status.configured = configured.to_string();
-        status.expanded = Some(it.clone());
-        status.usable = Some(it.clone());
-        status.problem = None;
+        {
+            let mut status = self.lock_status();
+            status.configured = configured.to_string();
+            status.expanded = Some(it.clone());
+            status.usable = Some(it.clone());
+            status.problem = None;
+        }
+        self.folder_looked_at.notify_waiters();
         Ok(it)
     }
 
@@ -957,7 +987,17 @@ impl Library {
         let Some(section) = policy.config.library.clone() else {
             return next;
         };
-        if self.setup_folder(core, &section.folder).await.is_err() {
+        let problem = self.lock_status().problem.clone();
+        let folder = self.setup_folder(core, &section.folder).await;
+        let changed = {
+            let mut status = self.lock_status();
+            std::mem::take(&mut status.asked_too_early) || status.problem != problem
+        };
+        if changed && !config_images(&policy.config).is_empty() {
+            // What a configurations pass found out about its images does not hold any more.
+            core.configs.wake();
+        }
+        if folder.is_err() {
             core.send_inventory(&[Section::Library]).await;
             return next;
         }
