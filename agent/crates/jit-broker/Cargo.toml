@@ -35,7 +35,7 @@ unicode-general-category = "1.1"
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.8"
-winreg = "0.55"
+winreg = "0.56"
 # UI Automation (COM) for the native route's observer (`sys/uia.rs`), and WMI's process-start trace for a released
 # native lease (`broker/native/procwatch.rs`); the same version the elevation provider uses.
 windows = { version = "0.61", features = [
