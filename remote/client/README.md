@@ -37,6 +37,8 @@ done there. CI (`.github/workflows/remote.yml`) built them in all three flavors,
 Patches 0121-0123 (the clipboard belongs to the session in front) were written on 2026-12-22 for 1.5.3-itkj.14. The
 rules in `src/itkj_clipboard.rs` pass their unit tests in a small stand-in for the client; the client itself has not
 been built with them, and the lab checks in `docs/remote-access.md` have not been run yet.
+Patch 0124 (a session ended by a technician or the server does not show as an error) was written on 2026-12-23 for
+1.5.3-itkj.15. The viewer was built with patches 0001-0124 on the build machine.
 The patches apply cleanly to the pinned commit, also on a CRLF checkout. The result is the fork's branch `itkj`
 except for one code comment in `flutter/lib/models/chat_model.dart`, where the published patch uses an example name.
 
@@ -243,6 +245,7 @@ What changes for the build scripts:
 | 0121 | Clipboard for the window in front | With several sessions open, text, images, files, and every other format go only to the session whose window is in front, and only that session changes the technician's clipboard (`src/itkj_clipboard.rs`). A copy made in another program goes to each session that comes to the front, also one only passed through. The session windows report through a key of `main_get_common_sync` | viewer |
 | 0122 | A copy stays with the session that closed | When a session that got a copy is closed, no other session gets it until something is copied again (which sessions: 0123). A device reads files only from a list it was given, so a long paste survives other copies. Refused requests are answered at once. Text or a picture beside files goes out too. The owner marker is always the viewer's own | viewer |
 | 0123 | Only a session that was used keeps a copy | A closed session keeps a copy only if it was really sent there and the technician pressed a key, clicked, or sent the clipboard as keystrokes in that session since; minimizing a window does not count. After another copy, a paste that is running gets only files that have not changed since (`wf_cliprdr.c`, the module too), and there is no time limit on it. Closing a tab to the right of the selected one leaves the selection where it is | both |
+| 0124 | A session that ended is not an error | When a session is ended from the web interface or reaches its limit, the viewer's message has the title "Session ended" instead of "Connection error" | viewer |
 
 Each patch file starts with the full explanation as its commit message.
 

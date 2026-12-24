@@ -1088,7 +1088,8 @@ only on), **P3** (0001-0027; going back to 0001-0026 is an image swap with no se
 0001-0027), **itkj.7** (0001-0076), **itkj.8** (0001-0099, review pass 3), **itkj.9** (0001-0100), **itkj.10**
 (0001-0104, the lab run's fixes), **itkj.11** (0001-0106: reconnecting after a drop, device names in titles;
 going back to itkj.10 needs no server change, its viewer just gives up sooner and shows IDs), **itkj.12** (0001-0107),
-**itkj.13** (0001-0120), and **itkj.14** (0001-0123: the clipboard of the session in front). What works together:
+**itkj.13** (0001-0120), **itkj.14** (0001-0123: the clipboard of the session in front), and **itkj.15** (0001-0124:
+a session that was ended shows as ended, not as an error). What works together:
 
 | Client | 0005 | P1 | P2, P3 | `ITKJ_REQUIRE_KEY_EXCHANGE=1` | `ITKJ_RELAY_REQUIRE_TICKET=1` |
 |---|---|---|---|---|---|
