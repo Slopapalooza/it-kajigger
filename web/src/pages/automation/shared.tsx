@@ -67,7 +67,7 @@ export function Segmented<T extends string>({ value, onChange, options, disabled
   value: T | undefined; onChange: (v: T) => void; options: SegOption<T>[]; disabled?: boolean; label?: string;
 }) {
   return (
-    <div role="radiogroup" aria-label={label} className={cx("inline-flex rounded-md border border-ink-200 bg-ink-50 p-0.5", disabled && "opacity-70")}>
+    <div role="radiogroup" aria-label={label} className={cx("inline-flex rounded-md border border-ink-200 bg-ink-50 p-0.5 max-sm:flex-wrap", disabled && "opacity-70")}>
       {options.map((o) => {
         const active = o.value === value;
         return (
@@ -146,21 +146,50 @@ export function TimeInput({ value, onChange, disabled, ariaLabel = "Time of day"
   );
 }
 
-/** Editable list of strings, one per row, with optional validation of new entries. */
+/** A row whose text was changed: what it says, what it said before, and what the list has for it meanwhile. */
+type RowEdit = { row: number; text: string; before: string; put: string };
+
+/**
+ * A list of strings, one per row. A row is edited where it stands, and only its X removes it. `validate` checks new and changed
+ * entries: until a changed one is right, the list keeps what the row said before, and one left empty gets that back.
+ */
 export function StringList({ value, onChange, placeholder, validate, disabled, mono = true, emptyText = "None", addLabel = "Add" }: {
   value: string[]; onChange: (v: string[]) => void; placeholder?: string; validate?: (v: string) => string | null; disabled?: boolean; mono?: boolean;
   emptyText?: string; addLabel?: string;
 }) {
   const [draft, setDraft] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [edits, setEdits] = useState<RowEdit[]>([]);
+  const [focused, setFocused] = useState<number | null>(null);
+  const problemOf = (v: string, row = -1): string | null =>
+    value.some((x, i) => i !== row && x.toLowerCase() === v.toLowerCase()) ? "That entry is already in the list." : validate?.(v) ?? null;
+  // Values that came in from elsewhere (a reload, Discard) end an edit.
+  const editOf = (row: number) => edits.find((e) => e.row === row && e.put === value[row]);
+  const type = (row: number, text: string) => {
+    const before = editOf(row)?.before ?? value[row]!;
+    const v = text.trim();
+    const put = !v || problemOf(v, row) ? before : v;
+    setEdits([...edits.filter((e) => e.row !== row), { row, text, before, put }]);
+    if (put !== value[row]) onChange(value.map((x, i) => (i === row ? put : x)));
+  };
+  const leave = (row: number) => {
+    setFocused(null);
+    const v = editOf(row)?.text.trim();
+    if (!v || !problemOf(v, row)) setEdits(edits.filter((e) => e.row !== row));
+  };
+  const undo = (row: number) => {
+    const e = editOf(row);
+    setEdits(edits.filter((x) => x.row !== row));
+    if (e && e.before !== value[row]) onChange(value.map((x, i) => (i === row ? e.before : x)));
+  };
+  const remove = (row: number) => {
+    setEdits(edits.filter((e) => e.row !== row).map((e) => (e.row > row ? { ...e, row: e.row - 1 } : e)));
+    onChange(value.filter((_, i) => i !== row));
+  };
   const add = () => {
     const v = draft.trim();
     if (!v) return;
-    if (value.some((x) => x.toLowerCase() === v.toLowerCase())) {
-      setError("That entry is already in the list.");
-      return;
-    }
-    const problem = validate?.(v) ?? null;
+    const problem = problemOf(v);
     if (problem) {
       setError(problem);
       return;
@@ -175,16 +204,36 @@ export function StringList({ value, onChange, placeholder, validate, disabled, m
         <p className="mb-2 text-[13px] text-ink-400">{emptyText}</p>
       ) : (
         <ul className="mb-2 divide-y divide-ink-100 rounded-md border border-ink-200 bg-white">
-          {value.map((v) => (
-            <li key={v} className="flex items-center justify-between gap-2 px-2.5 py-1.5">
-              <span className={cx("min-w-0 break-all text-[13px] text-ink-900", mono && "font-mono")}>{v}</span>
-              {!disabled && (
-                <button type="button" aria-label={`Remove ${v}`} className="rounded p-0.5 text-ink-400 hover:bg-ink-100 hover:text-ink-800" onClick={() => onChange(value.filter((x) => x !== v))}>
-                  <X className="size-3.5" />
-                </button>
-              )}
-            </li>
-          ))}
+          {value.map((v, i) => {
+            if (disabled) return <li key={i} className={cx("px-2.5 py-1.5 text-[13px] break-all text-ink-900", mono && "font-mono")}>{v}</li>;
+            const edit = editOf(i);
+            const problem = edit && focused !== i ? problemOf(edit.text.trim(), i) : null;
+            return (
+              <li key={i} className="p-1">
+                <div className="flex items-center gap-1">
+                  <input
+                    value={edit?.text ?? v}
+                    aria-label={`Entry ${i + 1}`}
+                    aria-invalid={!!problem}
+                    spellCheck={false}
+                    className={cx("h-7 min-w-0 flex-1 rounded border border-transparent bg-transparent px-1.5 text-[13px] text-ink-900 hover:border-ink-200 focus:border-brand-500 focus:ring-2 focus:ring-brand-500/20 focus:outline-none aria-invalid:border-red-400", mono && "font-mono")}
+                    onFocus={() => setFocused(i)}
+                    onChange={(e) => type(i, e.target.value)}
+                    onBlur={() => leave(i)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") { e.preventDefault(); e.currentTarget.blur(); }
+                      // Not the dialog around it as well.
+                      if (e.key === "Escape" && edit) { e.preventDefault(); e.stopPropagation(); undo(i); }
+                    }}
+                  />
+                  <button type="button" aria-label={`Remove ${v}`} title="Remove" className="shrink-0 rounded p-1 text-ink-400 hover:bg-ink-100 hover:text-ink-800" onClick={() => remove(i)}>
+                    <X className="size-3.5" />
+                  </button>
+                </div>
+                {problem && <p className="px-1.5 pb-0.5 text-xs text-red-600">{problem} The list keeps <span className={cx("break-all", mono && "font-mono")}>{v}</span> until this is fixed.</p>}
+              </li>
+            );
+          })}
         </ul>
       )}
       {!disabled && (
@@ -192,6 +241,7 @@ export function StringList({ value, onChange, placeholder, validate, disabled, m
           <div className="flex gap-2">
             <Input
               value={draft}
+              aria-label={value.length ? "New entry" : undefined}
               placeholder={placeholder}
               className={mono ? "font-mono text-[13px]" : undefined}
               aria-invalid={!!error}

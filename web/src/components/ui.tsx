@@ -9,7 +9,7 @@ import clsx from "clsx";
 import { AlertTriangle, Check, ChevronDown, CircleHelp, Loader2, X, type LucideIcon } from "lucide-react";
 import {
   Children, createContext, forwardRef, useCallback, useContext, useEffect, useMemo, useRef, useState,
-  type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode, type SelectHTMLAttributes, type TextareaHTMLAttributes,
+  type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode, type SelectHTMLAttributes, type TextareaHTMLAttributes, type MouseEvent,
 } from "react";
 import breakdownPicture from "@/assets/broken.webp";
 import { ApiError } from "@/lib/api";
@@ -99,12 +99,21 @@ export const Select = forwardRef<HTMLSelectElement, SelectHTMLAttributes<HTMLSel
   );
 });
 
+/**
+ * The browser passes a click on a label's text on to the first control in the label. That suits a text box, but it must never
+ * press a button: the X of a list's first entry, or the first of several choices.
+ */
+function pressNoButton(e: MouseEvent<HTMLLabelElement>) {
+  const own = (e.target as Element).closest("label, button, a, input, select, textarea, [role=button], [contenteditable]") === e.currentTarget;
+  if (own && e.currentTarget.control instanceof HTMLButtonElement) e.preventDefault();
+}
+
 /** `help` puts a "?" after the label (see HelpTip); `hint` is a line under the input that is always visible. */
 export function Field({ label, hint, help, error, required, children, className }: {
   label?: ReactNode; hint?: ReactNode; help?: ReactNode; error?: ReactNode; required?: boolean; children: ReactNode; className?: string;
 }) {
   return (
-    <label className={cx("block", className)}>
+    <label className={cx("block", className)} onClick={pressNoButton}>
       {label && (
         <span className="mb-1 block text-[13px] font-medium text-ink-700">
           {label}

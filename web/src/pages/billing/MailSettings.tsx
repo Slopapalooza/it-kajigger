@@ -5,7 +5,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { CheckCircle2, FileKey2, Send, XCircle } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Badge, Button, Card, ErrorNote, Field, Input, Loading, Select, useFeedback } from "@/components/ui";
-import { api, errorMessage } from "@/lib/api";
+import { api, errorMessage, noPage } from "@/lib/api";
 import { useInvalidate, useUser } from "@/lib/scope";
 import { CopyButton, isJsonEqual, NumberInput, Segmented, useUnsavedGuard } from "@/pages/automation/shared";
 import { Note } from "./common";
@@ -78,7 +78,7 @@ export function MailSettingsTab() {
   const dirty = !!data && !!form && !isJsonEqual(saved(form), saved(fromData(data)));
   useUnsavedGuard(dirty, { guardQuery: true });
 
-  if (error) return <ErrorNote error={error} />;
+  if (noPage(error, data)) return <ErrorNote error={error} />;
   if (isLoading || !data || !form) return <Loading />;
   const set = (patch: Partial<Form>) => { setForm((f) => (f ? { ...f, ...patch } : f)); setSaveError(null); };
   const shown = form.method;

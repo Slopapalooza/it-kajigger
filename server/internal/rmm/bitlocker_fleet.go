@@ -60,7 +60,7 @@ func bitlockerFilters(r *http.Request, where []string, args []any, skip ...strin
 	}
 	if v := q.Get("device_type"); v != "" && !skipped("device_type") {
 		if !deviceTypes[v] {
-			return nil, nil, httpx.BadRequest("device_type must be laptop, desktop, server, or vm")
+			return nil, nil, httpx.BadRequest("device_type must be laptop, desktop, tablet, server, or vm")
 		}
 		add(deviceTypeSQL+" = ?", v)
 	}

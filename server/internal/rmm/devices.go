@@ -16,32 +16,36 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"kajigger/internal/access"
+	"kajigger/internal/antivirus"
 	"kajigger/internal/app"
 	"kajigger/internal/auth"
 	"kajigger/internal/crud"
+	"kajigger/internal/devices"
 	"kajigger/internal/httpx"
 	"kajigger/internal/jit"
 	"kajigger/internal/netbox"
 )
 
-// laptopModels finds laptops by their model name, for devices whose agent reports no chassis (agents before 0.1.37) or
-// could not tell: MacBook, EliteBook, ProBook, ZBook, ThinkBook, Surface Laptop, and the like. Lenovo reports a machine
-// type instead of a name, so its laptops wait for the agent's chassis (or a technician's choice).
-const laptopModels = `(laptop|notebook|book|thinkpad|latitude|surface (pro|go)|yoga|ideapad|xps 1[3-7])`
-
-// deviceDetectedTypeSQL is what the device d looks like, for its icon: a virtual machine, a server (by its role), a
-// laptop (by the chassis its agent reports, else by its model's name), or a desktop.
-const deviceDetectedTypeSQL = `(case when d.is_virtual then 'vm' when d.role = 'server' then 'server' when d.chassis = 'laptop' then 'laptop'
-	when coalesce(d.chassis, 'other') = 'other' and coalesce(d.model, '') ~* '` + laptopModels + `' then 'laptop' else 'desktop' end)`
-
-// deviceTypeSQL is the type a device shows: a technician's choice (type_override), else the detected one.
-const deviceTypeSQL = `coalesce(d.type_override, ` + deviceDetectedTypeSQL + `)`
+// What a device looks like, and the type it shows (internal/devices).
+const (
+	deviceDetectedTypeSQL = devices.DetectedTypeSQL
+	deviceTypeSQL         = devices.TypeSQL
+)
 
 // deviceTypes are the types a technician can choose for a device.
-var deviceTypes = map[string]bool{"laptop": true, "desktop": true, "server": true, "vm": true}
+var deviceTypes = map[string]bool{"laptop": true, "desktop": true, "tablet": true, "server": true, "vm": true}
+
+// avRealtimeSQL is Defender's real-time protection as last reported; null when that is not known, also because the
+// antivirus report is overdue (av_report.go).
+var avRealtimeSQL = `(case when ` + antivirus.CountsSQL + ` then (d.av -> 'status' ->> 'realtime_enabled')::boolean end)`
+
+// avReportCols are when a device last reported its antivirus, whether that report is too old to count, what that means
+// (setAvState completes it), when the device was last online if the answer is from then, and the other product known instead.
+var avReportCols = `d.av_reported_at, not ` + antivirus.CountsSQL + ` as av_report_overdue, ` + antivirus.AnswerStateSQL + ` as av_report_state,
+	` + antivirus.LastOnlineSQL + ` as av_last_online_at, ` + antivirus.AnswerStandInSQL + ` as av_known_product, ` + antivirus.AnswerStandInAtSQL + ` as av_known_product_at`
 
 // Columns returned in device lists (the heavy inventory/av documents are left out).
-const deviceListCols = `d.id, d.client_id, d.hostname, d.display_name, d.description, d.role, d.os_family, d.os_name, d.os_version, d.os_build, d.arch,
+var deviceListCols = `d.id, d.client_id, d.hostname, d.display_name, d.description, d.role, d.os_family, d.os_name, d.os_version, d.os_build, d.arch,
 	d.type_override, ` + deviceTypeSQL + ` as device_type, ` + deviceDetectedTypeSQL + ` as device_type_detected,
 	d.domain, d.manufacturer, d.model, d.serial, d.is_virtual, d.cpu_model, d.cpu_cores, d.ram_bytes, d.last_user, d.public_ip, d.local_ips,
 	d.agent_version, d.last_boot_at, d.last_seen_at, d.online, d.approval, ` + deviceFolderSQL + ` as folder_id, d.reboot_pending, d.health,
@@ -50,8 +54,9 @@ const deviceListCols = `d.id, d.client_id, d.hostname, d.display_name, d.descrip
 	(d.maintenance_until is not null and d.maintenance_until > now()) as in_maintenance,
 	(select c.name from clients c where c.id = d.client_id) as client_name,
 	(select count(*) from alerts a where a.device_id = d.id and a.status <> 'resolved') as open_alerts,
+	(select count(*) from enrollment_claims e where e.device_id = d.id and e.state = 'waiting') as claims_waiting,
 	(select count(*) from device_threats t where t.device_id = d.id and t.status in ('active','failed')) as active_threats,
-	(d.av -> 'status' ->> 'realtime_enabled')::boolean as av_realtime,
+	` + avRealtimeSQL + ` as av_realtime,
 	d.av ->> 'product' as av_product,
 	(select array_agg(x.volume order by lower(x.volume)) from device_volume_exclusions x where x.device_id = d.id) as unmonitored_volumes, ` + remoteDeviceCols
 
@@ -153,6 +158,7 @@ func (m *module) deviceWhere(ctx context.Context, q url.Values) (string, []any, 
 	boolFilter("threats", "exists (select 1 from device_threats t where t.device_id = d.id and t.status in ('active','failed'))")
 	boolFilter("alerts", "exists (select 1 from alerts a where a.device_id = d.id and a.status <> 'resolved')")
 	boolFilter("patches_pending", "exists (select 1 from device_patches p where p.device_id = d.id and p.status in ('pending','approved'))")
+	boolFilter("claims", "exists (select 1 from enrollment_claims e where e.device_id = d.id and e.state = 'waiting')")
 	boolFilter("patches_failed", "exists (select 1 from device_patches p where p.device_id = d.id and p.status = 'failed')")
 	if v := strings.TrimSpace(q.Get("q")); v != "" {
 		add(`(d.hostname ilike '%' || ? || '%' or d.display_name ilike '%' || ? || '%' or d.serial ilike '%' || ? || '%'
@@ -218,7 +224,7 @@ func (m *module) getDevice(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	ctx := r.Context()
-	row, err := m.a.QueryMap(ctx, "select "+deviceListCols+`, d.machine_id, d.mac_addresses, d.timezone, d.last_inventory_at, d.notes, d.av, d.policy_overrides,
+	row, err := m.a.QueryMap(ctx, "select "+deviceListCols+`, d.machine_id, d.mac_addresses, d.timezone, d.last_inventory_at, d.notes, d.av, `+avReportCols+`, d.policy_overrides,
 		d.inventory, d.policy_version_applied, d.isolation_changed_at,
 		(select u.name from users u where u.id = d.isolation_changed_by) as isolation_changed_by_name,
 		(select count(*) from device_software s where s.device_id = d.id) as software_count,
@@ -234,12 +240,14 @@ func (m *module) getDevice(w http.ResponseWriter, r *http.Request) error {
 	}
 	crud.Scrub(row)
 	m.decorateRemote(ctx, row)
+	m.setAvState(row, id)
 	row["connected"] = m.hub.online(id)
 	if c := m.hub.get(id); c != nil {
 		row["safe_mode"] = c.safeMode
 		row["connected_since"] = c.connected
 	}
-	if ep, err := m.resolvePolicy(ctx, id); err == nil {
+	ep, err := m.resolvePolicy(ctx, id)
+	if err == nil {
 		applied := 0
 		for _, l := range ep.Layers {
 			if l.Applied && l.PolicyID != 0 {
@@ -248,10 +256,14 @@ func (m *module) getDevice(w http.ResponseWriter, r *http.Request) error {
 		}
 		row["effective_policy"] = map[string]any{"id": nilIfZero(ep.PolicyID), "name": ep.PolicyName, "policies": applied, "agent_version": ep.AgentVer}
 	}
+	row["admin_password"] = m.adminPasswordSummary(ctx, id, ep)
 	if fid, ok := row["folder_id"].(int64); ok {
 		row["folder_path"] = m.folderPath(ctx, fid)
 	}
 	row["agent_update"] = m.deviceUpdateState(ctx, id)
+	if row["claims"], err = m.waitingClaims(ctx, id); err != nil {
+		return err
+	}
 	if row["volume_exclusions"], err = m.volumeExclusions(ctx, id); err != nil {
 		return err
 	}
@@ -307,7 +319,7 @@ func (m *module) updateDevice(w http.ResponseWriter, r *http.Request) error {
 				v = nil
 			}
 			if s, _ := v.(string); v != nil && !deviceTypes[s] {
-				return httpx.BadRequest("type_override must be laptop, desktop, server, vm, or null")
+				return httpx.BadRequest("type_override must be laptop, desktop, tablet, server, vm, or null")
 			}
 		case "client_id":
 			if v == nil {
@@ -422,6 +434,11 @@ func (m *module) updateDevice(w http.ResponseWriter, r *http.Request) error {
 			return err
 		}
 		found = true
+		// Stored local administrator passwords follow the device's client, name, and serial (configurations_adminpw.go),
+		// so technicians of the client it left can no longer find or reveal them.
+		if err := refreshAdminPasswordDevice(r.Context(), tx, id); err != nil {
+			return err
+		}
 		switch {
 		case clientSet && to != from:
 			cc, err = jit.DeviceClientChanged(r.Context(), tx, id, from, to)
@@ -530,6 +547,7 @@ func (m *module) deleteDevice(w http.ResponseWriter, r *http.Request) error {
 	if c := m.hub.get(id); c != nil {
 		c.close()
 	}
+	m.claims.closeWhere(func(c *claimConn) bool { return c.deviceID == id })
 	m.a.Audit(r, "delete", "device", id, dev.ClientID, dev.Name)
 	m.a.LogActivity(r.Context(), app.Activity{ClientID: dev.ClientID, UserID: auth.From(r.Context()).ID, Kind: "device.deleted", Severity: "warning", Message: "Device removed: " + dev.Name})
 	httpx.OK(w, map[string]any{"ok": true})
@@ -620,9 +638,13 @@ func (m *module) setIsolation(ctx context.Context, r *http.Request, id int64, is
 	m.a.LogActivity(ctx, app.Activity{DeviceID: id, UserID: u.ID, Kind: "lockdown.requested", Severity: "warning",
 		Message: fmt.Sprintf("%s by %s%s", verb, u.Name, map[bool]string{true: ": " + reason, false: ""}[reason != ""])})
 	m.hub.sendTo(id, map[string]any{"type": "state", "isolation_desired": isolate, "isolation_reason": reason})
+	if !isolate {
+		m.lockdownFound(ctx, id, "The lockdown was released")
+	}
 	if isolate {
 		m.endGuestSessions(context.WithoutCancel(ctx), guestEndFilter{deviceID: id}, "The device was isolated, which ends guest sessions.")
 	}
+	m.noteClaims(ctx, id) // the alert about computers that wait says whether the device is in lockdown
 	return nil
 }
 
@@ -643,6 +665,12 @@ func (m *module) deviceAction(ctx context.Context, deviceID, userID int64, actio
 		spec.ExpiresIn = time.Hour
 	case "inventory":
 		spec.Name, spec.Payload = "Refresh inventory", map[string]any{"sections": []string{}}
+	case "policy_refresh":
+		c, err := m.refreshTarget(ctx, deviceID)
+		if err != nil {
+			return 0, err
+		}
+		return 0, m.refreshDevicePolicy(ctx, c)
 	case "patch_scan":
 		spec.Name, spec.Timeout = "Scan for updates", 3600
 	case "patch_install":
@@ -783,6 +811,9 @@ func (m *module) deviceVerb(verb string) httpx.Handler {
 			if jobID, err = m.deviceAction(ctx, id, auth.From(ctx).ID, str("action"), params); err == nil {
 				out["job_id"], out["online"] = jobID, m.hub.online(id)
 				summary := str("action") + " on " + dev.Name
+				if str("action") == "policy_refresh" {
+					summary = "Refreshed the policy on " + dev.Name
+				}
 				if str("action") == "av_enable" {
 					features, all, _ := avEnableParams(params)
 					summary = avEnableName(features, all) + " on " + dev.Name
@@ -862,6 +893,7 @@ func (m *module) bulkDevices(w http.ResponseWriter, r *http.Request) error {
 	str := func(k string) string { s, _ := in.Params[k].(string); return strings.TrimSpace(s) }
 	done, failed, warned := 0, []map[string]any{}, []map[string]any{}
 	var doneIDs []int64
+	var refresh []*agentConn
 	runName := ""
 	for _, id := range in.DeviceIDs {
 		var err error
@@ -897,6 +929,11 @@ func (m *module) bulkDevices(w http.ResponseWriter, r *http.Request) error {
 			err = m.setMaintenance(ctx, r, id, nil, "")
 		case "update_agent":
 			_, err = m.requestUpdate(ctx, r, id, str("version"))
+		case "policy_refresh":
+			var c *agentConn
+			if c, err = m.refreshTarget(ctx, id); err == nil {
+				refresh = append(refresh, c)
+			}
 		case "move_folder":
 			f, _ := in.Params["folder_id"].(float64)
 			if f <= 0 {
@@ -927,8 +964,13 @@ func (m *module) bulkDevices(w http.ResponseWriter, r *http.Request) error {
 		m.policies.clear()
 		m.refreshPolicies()
 	}
+	if len(refresh) > 0 {
+		m.refreshDevicePolicies(refresh)
+	}
 	what := in.Action
 	switch in.Action {
+	case "policy_refresh":
+		what = "Refreshed the policy"
 	case "av_enable":
 		features, all, _ := avEnableParams(in.Params)
 		what = avEnableName(features, all)
@@ -1085,11 +1127,13 @@ func (m *module) listAntivirus(w http.ResponseWriter, r *http.Request) error {
 			d.isolation_actual, d.isolation_desired, d.av ->> 'product' as product, d.av -> 'status' as status, d.av -> 'other_products' as other_products,
 			jsonb_build_object('cloud_protection', d.av #> '{preferences,cloud_protection}', 'pua_protection', d.av #> '{preferences,pua_protection}',
 				'network_protection', d.av #> '{preferences,network_protection}') as preferences, d.av -> 'policy_locks' as policy_locks,
+			d.av ->> 'status_error' as status_error, `+avReportCols+`,
 			(select c.name from clients c where c.id = d.client_id) as client_name,
 			(select count(*) from device_threats t where t.device_id = d.id and t.status in ('active','failed')) as active_threats,
 			(select count(*) from device_threats t where t.device_id = d.id) as total_threats,
 			`+deviceFolderSQL+` as stack_folder_id, `+deviceClassSQL+` as stack_class, (d.policy_overrides #>> '{antivirus,manage}')::boolean as manage_override
-		from devices d where `+cond+` order by active_threats desc, (d.av -> 'status' ->> 'realtime_enabled')::boolean nulls first, 3
+		from devices d where `+cond+` order by active_threats desc, (`+antivirus.AnswerStateSQL+` = '`+avStateOverdue+`' and not d.online) or `+antivirus.AnswerStateSQL+` in ('`+avStateOther+`', '`+avStateOldAgent+`'),
+			`+avRealtimeSQL+` nulls first, 3
 		limit `+strconv.Itoa(httpx.QInt(r, "limit", 100, 1, 1000))+" offset "+strconv.Itoa(httpx.QInt(r, "offset", 0, 0, 1<<30)), args...)
 	if err != nil {
 		return err
@@ -1112,6 +1156,9 @@ func (m *module) listAntivirus(w http.ResponseWriter, r *http.Request) error {
 		}
 		it["defender_managed"] = on
 		delete(it, "manage_override")
+		if id, ok := it["id"].(int64); ok {
+			m.setAvState(it, id)
+		}
 	}
 	httpx.OK(w, httpx.List{Items: items, Total: total})
 	return nil

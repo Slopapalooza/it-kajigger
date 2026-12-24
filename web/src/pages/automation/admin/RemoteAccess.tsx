@@ -5,7 +5,7 @@ import { AlertTriangle, CheckCircle2, Download, PackageOpen, ScreenShare, Upload
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link } from "react-router";
 import { Button, Card, Checkbox, cx, ErrorNote, Field, Input, Loading, Modal, PageHeader, Select, Switch, Tooltip, useFeedback } from "@/components/ui";
-import { api, errorMessage } from "@/lib/api";
+import { api, errorMessage, noPage } from "@/lib/api";
 import { fmtBytes, fmtDateTime, timeAgo } from "@/lib/format";
 import { useInvalidate, useScope } from "@/lib/scope";
 import { minutesLabel } from "@/pages/rmm/guest";
@@ -657,7 +657,7 @@ function RemoteAccessPage() {
   return (
     <>
       <PageHeader icon={ScreenShare} title="Remote access" />
-      {error ? <ErrorNote error={error} /> : isLoading || !data ? <Loading /> : (
+      {noPage(error, data) ? <ErrorNote error={error} /> : isLoading || !data ? <Loading /> : (
         <>
           <StatusBanner settings={data} />
           <div className="mb-4 grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_360px]">

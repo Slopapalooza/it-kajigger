@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -35,6 +36,9 @@ type App struct {
 
 	// The saved server address (address.go); nil or "" means KAJIGGER_PUBLIC_URL.
 	address atomic.Pointer[string]
+
+	// The setup code of the first-run page (setup.go).
+	setup setupGate
 }
 
 // Audit records a technician action. Failures are logged, never returned, so they cannot break the request.
@@ -131,7 +135,11 @@ func (a *App) SetSetting(ctx context.Context, key string, value any) error {
 	return err
 }
 
-// GetSecret returns a sealed setting (API tokens, SMTP passwords). "" when unset.
+// ErrSecretUnreadable is a stored secret that does not open: it was sealed with another master key, or is damaged.
+var ErrSecretUnreadable = errors.New("the stored value could not be read")
+
+// GetSecret returns a sealed setting (API tokens, SMTP passwords). "" when unset. A value that does not open is
+// ErrSecretUnreadable.
 func (a *App) GetSecret(ctx context.Context, key string) (string, error) {
 	var enc []byte
 	err := a.DB.QueryRow(ctx, `select value_enc from settings where key = $1`, key).Scan(&enc)
@@ -141,7 +149,11 @@ func (a *App) GetSecret(ctx context.Context, key string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return a.Vault.Open(enc)
+	s, err := a.Vault.Open(enc)
+	if err != nil {
+		return "", fmt.Errorf("%w: %w", ErrSecretUnreadable, err)
+	}
+	return s, nil
 }
 
 // SetSecret seals and stores a secret setting. An empty value clears it.

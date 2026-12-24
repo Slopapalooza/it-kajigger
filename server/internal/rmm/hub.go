@@ -16,9 +16,13 @@ type agentConn struct {
 	version   string          // the agent version from the hello of this connection
 	caps      map[string]bool // capabilities from the agent's hello; read-only after connect
 	policyVer atomic.Int64    // policy version the agent last reported
-	// signingVer identifies the signing publishers this connection was last sent (0 = nothing yet).
+	// signingVer identifies the signing publishers this connection was last sent (0 = nothing yet, or
+	// it could not be read: the next heartbeat tries again).
 	signingVer  atomic.Uint64
 	updateCheck atomic.Int64 // unix time the device was last considered for an agent update
+	// bitlockerForce is the unix time a technician asked to look at BitLocker again (policy_refresh.go), until the drive
+	// report asked for then has come in.
+	bitlockerForce atomic.Int64
 	// serverURL is the server address the agent uses, from its hello ("" before agent 0.1.26).
 	serverURL    string
 	addressOffer atomic.Int64 // unix time the agent was last told the server's https address
@@ -26,6 +30,12 @@ type agentConn struct {
 	done         chan struct{}
 	closeOnce    sync.Once
 	connected    time.Time
+	// revoked is set when the key this connection signed in with was replaced: nothing it sends counts any more, and
+	// nothing is sent to it.
+	revoked atomic.Bool
+	// addressesTold is the unix time the server last looked its own addresses up for this agent, which was isolated
+	// then (isolated_address.go).
+	addressesTold atomic.Int64
 	// iconsWanted holds the software icon hashes this connection was asked for and has not sent yet.
 	iconMu      sync.Mutex
 	iconsWanted map[string]bool
@@ -33,8 +43,31 @@ type agentConn struct {
 
 func (c *agentConn) close() { c.closeOnce.Do(func() { close(c.done) }) }
 
+// revoke ends a connection whose key was replaced. The final frames, if any, still go out: they take something back.
+func (c *agentConn) revoke(final ...any) {
+	if c.revoked.Swap(true) {
+		return
+	}
+	if len(final) == 0 {
+		c.close()
+		return
+	}
+	for _, v := range final {
+		if b, err := json.Marshal(v); err == nil {
+			select {
+			case c.send <- b:
+			default:
+			}
+		}
+	}
+	time.AfterFunc(time.Second, c.close) // the writer sends what is queued first
+}
+
 // push queues a frame; it drops the connection instead of blocking when the agent stops reading.
 func (c *agentConn) push(v any) bool {
+	if c.revoked.Load() {
+		return false
+	}
 	b, err := json.Marshal(v)
 	if err != nil {
 		return false

@@ -18,6 +18,7 @@ import (
 	"maps"
 	"regexp"
 	"strings"
+	"unicode"
 )
 
 // defaultFailedSeverity is the lowest severity of a failed update that the Patch failed condition alerts for when the
@@ -104,6 +105,47 @@ const (
 	chocoAgainLine    = "Running Chocolatey again for the packages it refused: "
 	chocoBlockedError = "Chocolatey is blocked on this device: "
 )
+
+// chocoAppLine is what the agent writes for a package it looked at itself after Chocolatey failed it, which only says that
+// the package's script failed: "Windows app package: imageglass: <reason>" (agent 0.1.46 and later) when it could not put
+// the package's app in place for all users, or could not remove the program it replaces, and "Package problem: zoom:
+// <reason>" (agent 0.1.47 and later) for the file a package installs from.
+var chocoAppLine = regexp.MustCompile(`(?m)^(?:Windows app package|Package problem): ([A-Za-z0-9][A-Za-z0-9._-]*): ([^\r\n]+)`)
+
+// What Chocolatey prints when a download's checksum is not the one the package names, and when Windows Installer cannot
+// open a package's installer. The folder in the path names the package.
+var (
+	chocoChecksum    = regexp.MustCompile(`(?m)Checksum for '[^'\r\n]*[\\/]([A-Za-z0-9][A-Za-z0-9._-]*)[\\/][^'\\/\r\n]+[\\/][^'\\/\r\n]+' did not meet '`)
+	chocoNoInstaller = regexp.MustCompile(`(?m)Running \[[^\r\n]*[\\/]lib[\\/]([A-Za-z0-9][A-Za-z0-9._-]*)[\\/][^\r\n]*\] was not successful\. Exit code was '1619'`)
+)
+
+const (
+	chocoChecksumReason = "The file it downloads has changed since the package was made (its checksum is different). This usually means a newer " +
+		"version is out and the package has not followed yet: the update works again once it has."
+	chocoNoInstallerReason = "Windows Installer could not open the package's installer (1619). Usually the package is broken: its script looks for " +
+		"a file the package does not contain. A new version of the package has to fix that."
+)
+
+// chocoAppProblems reads why packages of a Chocolatey run failed, keyed in lower case, where more is known than that their
+// script failed: the agent's chocoAppLine reasons (the last one for a package counts), else what Chocolatey's output shows.
+func chocoAppProblems(output string) map[string]string {
+	out := map[string]string{}
+	for _, mm := range chocoChecksum.FindAllStringSubmatch(output, -1) {
+		out[strings.ToLower(mm[1])] = chocoChecksumReason
+	}
+	for _, mm := range chocoNoInstaller.FindAllStringSubmatch(output, -1) {
+		out[strings.ToLower(mm[1])] = chocoNoInstallerReason
+	}
+	for _, mm := range chocoAppLine.FindAllStringSubmatch(output, -1) {
+		reason := []rune(strings.TrimSpace(mm[2]))
+		if len(reason) == 0 {
+			continue
+		}
+		reason[0] = unicode.ToUpper(reason[0])
+		out[strings.ToLower(mm[1])] = clipText(string(reason), 500)
+	}
+	return out
+}
 
 // chocoRun is the part of a Chocolatey job's output from one of the agent's chocoAgainLine lines to the next, and the
 // packages that line names (none for the part before the first).
@@ -216,6 +258,7 @@ func chocoRunFailures(output string) map[string]string {
 		}
 		out[pkg] = plain(msg)
 	}
+	maps.Copy(out, chocoAppProblems(output))
 	return out
 }
 
@@ -307,7 +350,7 @@ const maxListedFailures = 25
 
 // failedUpdatesAtOrAbove lists a device's failed updates rated at or above min, highest severity first.
 func (m *module) failedUpdatesAtOrAbove(ctx context.Context, deviceID int64, min string) ([]failedUpdate, error) {
-	rows, err := m.a.DB.Query(ctx, `select id, kind, update_id, coalesce(kb, ''), title, severity, coalesce(category, ''), coalesce(error, '')
+	rows, err := m.a.DB.Query(ctx, `select id, kind, update_id, coalesce(kb, ''), title, rated_severity, coalesce(error, '')
 		from device_patches where device_id = $1 and status = 'failed' order by title, id`, deviceID)
 	if err != nil {
 		return nil, err
@@ -317,14 +360,8 @@ func (m *module) failedUpdatesAtOrAbove(ctx context.Context, deviceID int64, min
 	var out []failedUpdate
 	for rows.Next() {
 		var f failedUpdate
-		var category string
-		if err := rows.Scan(&f.ID, &f.Kind, &f.UpdateID, &f.KB, &f.Title, &f.Severity, &category, &f.Error); err != nil {
+		if err := rows.Scan(&f.ID, &f.Kind, &f.UpdateID, &f.KB, &f.Title, &f.Severity, &f.Error); err != nil {
 			return nil, err
-		}
-		if f.Kind == "os" {
-			f.Severity = severityKey(&missingPatch{Kind: "os", Severity: f.Severity, Category: category})
-		} else {
-			f.Severity = "unspecified"
 		}
 		if patchSeverityRank[f.Severity] >= floor {
 			out = append(out, f)

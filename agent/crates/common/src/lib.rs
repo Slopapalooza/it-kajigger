@@ -4,6 +4,7 @@
 //! (`docs/agent-protocol.md`), the policy document, the files the service and
 //! the tray exchange, and the validation rules for untrusted strings.
 
+pub mod configs;
 pub mod files;
 pub mod paths;
 pub mod policy;

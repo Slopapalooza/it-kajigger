@@ -147,6 +147,12 @@ pub struct AgentConfig {
     pub deploy_id: Option<String>,
     /// An enrollment token, from installations made before deployment IDs; used like `deploy_id`.
     pub enrollment_token: Option<Secret>,
+    /// The key was never approved: it belongs to a computer that waits for a technician. The first approved `welcome`
+    /// clears it.
+    pub key_unconfirmed: bool,
+    /// The keys this device had before `device_key`, newest first: the proof that it is the device the server knows
+    /// (section 1.1). Only keys that were approved, at most [`MAX_EARLIER_KEYS`].
+    pub earlier_keys: Vec<Secret>,
     /// The address the agent used before it moved to `server` (section 2.5), until a session there is welcomed.
     /// The agent goes back to it when the new address does not work.
     pub previous_server: Option<ServerUrl>,
@@ -160,6 +166,11 @@ struct StoredConfig {
     /// DPAPI (machine scope) ciphertext, base64, with a scheme prefix.
     #[serde(default)]
     device_key: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    key_unconfirmed: bool,
+    /// Sealed like `device_key`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    earlier_keys: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     deploy_id: Option<String>,
     #[serde(default)]
@@ -177,9 +188,12 @@ pub enum Enrollment {
     Token(Secret),
 }
 
+/// How many earlier keys the agent keeps. A server restored from a backup may know one of them.
+pub const MAX_EARLIER_KEYS: usize = 3;
+
 const SCHEME: &str = if cfg!(windows) { "dpapi:" } else { "plain:" };
 
-fn seal(secret: &Secret) -> Result<String> {
+pub(crate) fn seal(secret: &Secret) -> Result<String> {
     let sealed = platform::protect(secret.expose().as_bytes()).context("could not protect a secret")?;
     Ok(format!(
         "{SCHEME}{}",
@@ -187,7 +201,7 @@ fn seal(secret: &Secret) -> Result<String> {
     ))
 }
 
-fn unseal(stored: &str) -> Result<Secret> {
+pub(crate) fn unseal(stored: &str) -> Result<Secret> {
     let encoded = stored
         .strip_prefix(SCHEME)
         .ok_or_else(|| anyhow!("unknown secret format"))?;
@@ -208,8 +222,38 @@ impl AgentConfig {
             device_key: None,
             deploy_id: None,
             enrollment_token,
+            key_unconfirmed: false,
+            earlier_keys: Vec::new(),
             previous_server: None,
         }
+    }
+
+    /// The approved keys this device has or had, newest first: what it proves with, and what it keeps.
+    pub fn approved_keys(&self) -> Vec<Secret> {
+        let current = self.device_key.iter().filter(|_| !self.key_unconfirmed);
+        let mut keys: Vec<Secret> = Vec::new();
+        for key in current.chain(&self.earlier_keys) {
+            if !keys.contains(key) {
+                keys.push(key.clone());
+            }
+        }
+        keys.truncate(MAX_EARLIER_KEYS);
+        keys
+    }
+
+    /// The server no longer takes the device key. An approved one is kept as proof for the next enrollment; one that
+    /// was still waiting for a technician proves nothing and is dropped, so it never pushes out one that does.
+    pub fn retire_key(&mut self) {
+        self.earlier_keys = self.approved_keys();
+        self.device_key = None;
+        self.key_unconfirmed = false;
+    }
+
+    /// Takes the key of an enrollment that was answered.
+    pub fn adopt_key(&mut self, response: &kajigger_common::protocol::EnrollResponse) {
+        self.device_id = Some(response.device_id);
+        self.device_key = Some(Secret::new(response.device_key.clone()));
+        self.key_unconfirmed = response.claim || response.approval != kajigger_common::protocol::Approval::Approved;
     }
 
     /// What the agent enrolls with when it has no device key: the deployment ID, else the enrollment token.
@@ -245,6 +289,13 @@ impl AgentConfig {
             server,
             device_id: stored.device_id,
             device_key: open(stored.device_key, "device key"),
+            key_unconfirmed: stored.key_unconfirmed,
+            earlier_keys: stored
+                .earlier_keys
+                .into_iter()
+                .take(MAX_EARLIER_KEYS)
+                .filter_map(|k| open(Some(k), "earlier device key"))
+                .collect(),
             // One that is not a GUID is forgotten, like a secret that cannot be read.
             deploy_id: stored
                 .deploy_id
@@ -264,6 +315,8 @@ impl AgentConfig {
             server_url: self.server.as_str().to_string(),
             device_id: self.device_id,
             device_key: self.device_key.as_ref().map(seal).transpose()?,
+            key_unconfirmed: self.key_unconfirmed,
+            earlier_keys: self.earlier_keys.iter().map(seal).collect::<Result<_>>()?,
             deploy_id: self.deploy_id.clone(),
             enrollment_token: self.enrollment_token.as_ref().map(seal).transpose()?,
             previous_server_url: self.previous_server.as_ref().map(|u| u.as_str().to_string()),
@@ -354,13 +407,21 @@ pub struct AgentState {
     pub threat_states: BTreeSet<String>,
     /// Agent-evaluated conditions that are currently triggered.
     pub triggered_conditions: BTreeMap<String, bool>,
-    /// When Defender preferences were last applied (RFC 3339).
+    /// When Defender preferences were last applied, or tried (RFC 3339).
     pub av_applied_at: Option<String>,
-    /// Policy version the Defender preferences were last applied for.
+    /// Policy version the Defender preferences were last applied, or tried, for.
     pub av_applied_version: Option<u64>,
+    /// How many times in a row Defender did not take the preferences of that version; 0 once it did.
+    pub av_apply_failures: u32,
+    /// When to ask for the antivirus again, after a report that was held back because Defender did not answer (Unix
+    /// seconds; see defender/silence.rs).
+    pub av_ask_again_at: Option<i64>,
     /// When the server first refused this device's own re-enrollment with an unknown deployment ID (Unix
     /// seconds): it keeps trying for 30 days from then (session.rs, `REENROLL_RETRY`).
     pub reenroll_refused_since: Option<u64>,
+    /// The policy version whose refusal was last reported: the server sends the same policy again and again, and hears
+    /// about it once.
+    pub refused_policy_reported: Option<u64>,
 }
 
 impl AgentState {
@@ -481,6 +542,65 @@ mod tests {
         assert_eq!(loaded.enrollment_token.as_ref().map(Secret::expose), Some("kje_token"));
         assert_eq!(format!("{:?}", loaded.device_key), "Some(Secret(***))");
         assert!(matches!(loaded.enrollment(), Some(Enrollment::Token(_))));
+        let _ = std::fs::remove_dir_all(&paths.data_dir);
+    }
+
+    fn exposed(keys: &[Secret]) -> Vec<&str> {
+        keys.iter().map(Secret::expose).collect()
+    }
+
+    #[test]
+    fn approved_keys_are_kept_as_proof_and_waiting_ones_are_not() {
+        let paths = temp_paths();
+        let mut cfg = AgentConfig::new(ServerUrl::parse("http://localhost:8080").expect("url"), None);
+        let answer = |key: &str, approval: &str, claim: bool| {
+            serde_json::from_value::<kajigger_common::protocol::EnrollResponse>(
+                serde_json::json!({"device_id": 42, "device_key": key, "approval": approval, "claim": claim}),
+            )
+            .expect("answer")
+        };
+        cfg.adopt_key(&answer("kjd_42_one", "approved", false));
+        assert!(!cfg.key_unconfirmed);
+        cfg.retire_key();
+        assert!(cfg.device_key.is_none());
+        assert_eq!(exposed(&cfg.earlier_keys), ["kjd_42_one"]);
+
+        // Keys of a computer that waits come and go; the approved one stays.
+        for n in 0..5 {
+            cfg.adopt_key(&answer(&format!("kjd_42_waits{n}"), "pending", true));
+            assert!(cfg.key_unconfirmed);
+            assert_eq!(exposed(&cfg.approved_keys()), ["kjd_42_one"]);
+            cfg.retire_key();
+        }
+        assert_eq!(exposed(&cfg.earlier_keys), ["kjd_42_one"]);
+
+        // Newest first, no more than the limit, and sealed in the file.
+        for n in ["two", "three", "four"] {
+            cfg.adopt_key(&answer(&format!("kjd_42_{n}"), "approved", false));
+            cfg.retire_key();
+        }
+        cfg.adopt_key(&answer("kjd_42_five", "pending", true));
+        cfg.save(&paths).expect("save");
+        let text = std::fs::read_to_string(paths.config_file()).expect("read");
+        if cfg!(windows) {
+            assert!(!text.contains("kjd_42_"), "keys must be sealed");
+        }
+        let loaded = AgentConfig::load(&paths).expect("load").expect("present");
+        assert!(loaded.key_unconfirmed);
+        assert_eq!(
+            exposed(&loaded.earlier_keys),
+            ["kjd_42_four", "kjd_42_three", "kjd_42_two"]
+        );
+
+        // A file written by an earlier version: its key was in use, so it is proof.
+        let mut old = AgentConfig::new(ServerUrl::parse("http://localhost:8080").expect("url"), None);
+        old.device_id = Some(42);
+        old.device_key = Some(Secret::new("kjd_42_old"));
+        old.save(&paths).expect("save");
+        let text = std::fs::read_to_string(paths.config_file()).expect("read");
+        assert!(!text.contains("key_unconfirmed") && !text.contains("earlier_keys"));
+        let loaded = AgentConfig::load(&paths).expect("load").expect("present");
+        assert_eq!(exposed(&loaded.approved_keys()), ["kjd_42_old"]);
         let _ = std::fs::remove_dir_all(&paths.data_dir);
     }
 

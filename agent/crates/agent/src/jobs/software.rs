@@ -13,6 +13,9 @@ use serde_json::json;
 use super::output::Outcome;
 use super::{JobCtx, JobResult};
 use crate::choco;
+use crate::choco_apps;
+use crate::choco_files;
+use crate::choco_first;
 use crate::proc::{Command, Ended};
 use crate::safety::SystemChange;
 use crate::uninstall;
@@ -34,14 +37,28 @@ pub fn choco_outcome(ended: Ended) -> Outcome {
     }
 }
 
-/// Returns the Chocolatey executable, installing Chocolatey first when it is missing.
+/// Returns the Chocolatey executable, installing Chocolatey first when it is missing. One job at a time: another one that
+/// needs it meanwhile waits, and then finds it.
 async fn ensure_choco(ctx: &JobCtx, permit: &SystemChange) -> Result<PathBuf, JobResult> {
-    match choco::locate() {
-        Ok(Some(path)) => return Ok(path),
-        Ok(None) => {}
-        // A choco.exe that a user could have planted: neither run it nor install over it.
-        Err(e) => return Err(JobResult::failed(format!("{e:#}"))),
+    // A choco.exe that a user could have planted is an error here: neither run it nor install over it.
+    let locate = || choco::locate().map_err(|e| JobResult::failed(format!("{e:#}")));
+    let waiting = || {
+        ctx.reporter
+            .line("Another job is looking for Chocolatey or installing it. Waiting for that job...")
+    };
+    // Looks again after the installation: that judges the folder and everything directly in it, now that Chocolatey is
+    // in it, before the agent runs it.
+    match choco_first::find_or_install(locate, install_choco(ctx, permit), waiting).await? {
+        Some(path) => Ok(path),
+        None => Err(JobResult::failed(format!(
+            "Chocolatey's installer ended without an error, but {} has no choco.exe. The installer's own messages are in the job's output",
+            choco::install_folder().unwrap_or_default().display()
+        ))),
     }
+}
+
+/// Runs Chocolatey's installer. Only for [`ensure_choco`], which lets one job at a time do this.
+async fn install_choco(ctx: &JobCtx, permit: &SystemChange) -> Result<(), JobResult> {
     if let Err(e) = choco::check_install_folders() {
         return Err(JobResult::failed(format!("{e:#}")));
     }
@@ -49,16 +66,32 @@ async fn ensure_choco(ctx: &JobCtx, permit: &SystemChange) -> Result<PathBuf, Jo
     let bootstrap = choco::bootstrap_command(permit, &ctx.core.http, &ctx.core.paths.tmp_dir())
         .await
         .map_err(|e| JobResult::failed(format!("could not prepare the Chocolatey installer: {e:#}")))?;
+    let target = &bootstrap.target;
     if !bootstrap.other_copies.is_empty() {
-        let ours = choco::install_folder().map_or_else(|| "its own folder".to_string(), |p| p.display().to_string());
         ctx.reporter.line(&format!(
-            "Another copy of Chocolatey is in this device's PATH ({}). It stays as it is: IT-Kajigger installs its own in {ours} and uses only that one.",
-            bootstrap.other_copies.join(", ")
+            "Another copy of Chocolatey is in this device's PATH ({}). It stays as it is: IT-Kajigger installs its own in {} and uses only that one.",
+            bootstrap.other_copies.join(", "),
+            target.display()
         ));
     }
-    let ended = ctx.run_process(bootstrap.command).await;
+    // Again right before the installer runs: the download and the check of its signature took a while.
+    if let Err(e) = choco::check_install_folders().and_then(|()| choco_first::check_free(target)) {
+        return Err(JobResult::failed(format!("{e:#}")));
+    }
+    // The agent makes the folder while the installer prepares itself, closed from the first moment, and judges it before
+    // the installer puts anything in it or runs anything from it.
+    let ended = choco_first::run(
+        target,
+        &bootstrap.area.work_folder(),
+        choco_first::make_closed,
+        choco::check_folder,
+        ctx.run_process(bootstrap.command),
+    )
+    .await;
+    // Whatever way that ended. The installer's processes end with its run; without its script, one that should still be
+    // starting has nothing to do.
     drop(bootstrap.script);
-    match ended {
+    match ended.map_err(|e| JobResult::failed(format!("Chocolatey was not installed: {e:#}")))? {
         Ok(Ended::Exited(0)) => {}
         Ok(other) => {
             let mut outcome = Outcome::from_ended(other);
@@ -74,13 +107,7 @@ async fn ensure_choco(ctx: &JobCtx, permit: &SystemChange) -> Result<PathBuf, Jo
             )))
         }
     }
-    match choco::locate() {
-        Ok(Some(path)) => Ok(path),
-        Ok(None) => Err(JobResult::failed(
-            "Chocolatey was installed but its executable was not found",
-        )),
-        Err(e) => Err(JobResult::failed(format!("{e:#}"))),
-    }
+    Ok(())
 }
 
 /// The installed Chocolatey for uninstall and upgrade, with the reason when one exists but is not used.
@@ -140,6 +167,12 @@ const MAX_REPAIRS: usize = 3;
 /// packages a run failed from the output, and a package named here counts by what the run after this line says
 /// (docs/agent-protocol.md, section 3).
 pub const AGAIN_LINE: &str = "Running Chocolatey again for the packages it refused: ";
+/// The start of the line that says why a package's Windows app is not (fully) in place, before `<package>: <reason>`.
+/// The server shows the reason for that package (docs/agent-protocol.md, section 3).
+pub const APP_LINE: &str = "Windows app package: ";
+/// The start of the line that says why a package failed, where the agent knows more than Chocolatey said, before
+/// `<package>: <reason>` ([`choco_files`]). The server shows the reason, as for [`APP_LINE`].
+pub const PACKAGE_LINE: &str = "Package problem: ";
 /// The start of a job's error when the packages that block Chocolatey could not be put back in step.
 pub const BLOCKED_ERROR: &str = "Chocolatey is blocked on this device: ";
 
@@ -175,7 +208,381 @@ fn repair_packages(pairs: &[choco::OutOfStep], done: &[String]) -> Vec<String> {
     out
 }
 
-/// Runs a Chocolatey install or upgrade (`first`), putting packages back in step when they block it.
+/// What became of the packages of a run that failed because they install a Windows app ([`choco_apps`]), or because of the
+/// file they install from ([`choco_files`]).
+#[derive(Default)]
+struct Apps {
+    /// Packages that are in place now, and recorded by Chocolatey.
+    fixed: Vec<String>,
+    /// `<package>: <reason>` for each one that is not, or not fully.
+    problems: Vec<String>,
+    reboot: bool,
+}
+
+impl Apps {
+    fn problem(&mut self, ctx: &JobCtx, package: &str, reason: String) {
+        self.note(ctx, APP_LINE, package, reason);
+    }
+    fn package_problem(&mut self, ctx: &JobCtx, package: &str, reason: String) {
+        self.note(ctx, PACKAGE_LINE, package, reason);
+    }
+    fn note(&mut self, ctx: &JobCtx, line: &str, package: &str, reason: String) {
+        let text = format!("{package}: {}", reason.replace(['\r', '\n'], " "));
+        ctx.reporter.line(&format!("{line}{text}"));
+        self.problems.push(text);
+    }
+    fn is_fixed(&self, package: &str) -> bool {
+        self.fixed.iter().any(|p| p.eq_ignore_ascii_case(package))
+    }
+}
+
+/// Installs the Windows apps of the packages a run failed, for all users ([`choco_apps`] says why). Packages that
+/// failed for another reason are left as they are.
+async fn install_apps(
+    ctx: &JobCtx,
+    permit: &SystemChange,
+    choco: &std::path::Path,
+    failures: &[choco::Failure],
+    output: &str,
+) -> Result<Apps, JobResult> {
+    let root = choco::folder_of(choco);
+    let mut apps = Apps::default();
+    for package in failures.iter().filter(|f| !f.out_of_step).map(|f| f.package.as_str()) {
+        let Some(versions) = choco_apps::versions(output, package) else { continue };
+        let Some(folder) = choco_apps::failed_folder(root, package, &versions.tried) else {
+            continue;
+        };
+        let looked = {
+            let folder = folder.clone();
+            tokio::task::spawn_blocking(move || choco_apps::read_folder(&folder, choco_apps::architectures())).await
+        };
+        let app = match looked {
+            Ok(choco_apps::Found::App(app)) => app,
+            Ok(choco_apps::Found::Unusable(why)) => {
+                apps.problem(
+                    ctx,
+                    package,
+                    format!(
+                        "it installs a Windows app for the user who is signed in, which Windows does not let the agent \
+                         do, and the agent cannot install it for all users: {why}. Install it while signed in as the user"
+                    ),
+                );
+                continue;
+            }
+            Ok(choco_apps::Found::NotAnApp) | Err(_) => continue,
+        };
+        ctx.reporter.line("");
+        ctx.reporter.line(&format!(
+            "{package} installs a Windows app for one user, which Windows does not allow for the system account the \
+             agent uses. The agent installs the app for all users instead: {} {}.",
+            app.identity.name, app.identity.version
+        ));
+        if let Err(e) = choco_apps::add_for_all_users(permit, &app).await {
+            apps.problem(ctx, package, format!("Windows did not install its app for all users: {e:#}"));
+            continue;
+        }
+        ctx.reporter
+            .line("The app is installed. Users who are not signed in get it when they sign in.");
+        if ctx.cancel.is_canceled() {
+            return Err(JobResult::done(Outcome::from_ended(Ended::Canceled)));
+        }
+        // Read before Chocolatey changes the package: what the version installed until now put on the device.
+        let old = match &versions.installed {
+            Some(v) => choco_apps::programs_of(root, package, v),
+            None => Vec::new(),
+        };
+        if let Err(why) = record_app(ctx, permit, choco, package, &versions.tried, &folder).await? {
+            apps.problem(
+                ctx,
+                package,
+                format!("its app is installed for all users, but Chocolatey did not record that: {why}"),
+            );
+            continue;
+        }
+        apps.fixed.push(package.to_string());
+        remove_old_program(ctx, package, &old, &mut apps).await?;
+    }
+    Ok(apps)
+}
+
+/// Installs the packages a run failed because of the file they install from, where that is safe ([`choco_files`] says when
+/// and why), and explains the ones it leaves. `own` is the package the job is about, which `again` installs; `None` when
+/// `again` takes any package.
+#[allow(clippy::too_many_arguments)]
+async fn fix_files(
+    ctx: &JobCtx,
+    permit: &SystemChange,
+    choco: &std::path::Path,
+    failures: &[choco::Failure],
+    output: &str,
+    own: Option<&str>,
+    again: &impl Fn(&[String]) -> anyhow::Result<Command>,
+    apps: &mut Apps,
+) -> Result<(), JobResult> {
+    let root = choco::folder_of(choco);
+    for package in failures.iter().filter(|f| !f.out_of_step).map(|f| f.package.as_str()) {
+        let Some(versions) = choco_apps::versions(output, package) else {
+            continue;
+        };
+        if let Some(changed) = choco_files::changed(output, package) {
+            let found = match choco_files::accept(&changed, root, package, versions.installed.clone()).await {
+                Ok(f) => f,
+                Err(why) => {
+                    apps.package_problem(
+                        ctx,
+                        package,
+                        format!(
+                            "the file it downloads has changed since the package was made, and {why}. This usually means \
+                             a newer version is out and the package has not followed yet: the update works again once it has"
+                        ),
+                    );
+                    continue;
+                }
+            };
+            ctx.reporter.line("");
+            ctx.reporter.line(&format!(
+                "{package} downloads a file that has changed since the package was made. The new file carries a valid \
+                 signature of its publisher, {}, so the agent installs that one.",
+                found.signer
+            ));
+            ctx.reporter.line(&format!("{AGAIN_LINE}{package}"));
+            let names = [package.to_string()];
+            let cmd = match own {
+                Some(p) if !p.eq_ignore_ascii_case(package) => choco::upgrade_command(permit, choco, &names, false),
+                _ => again(&names),
+            };
+            let cmd = cmd.map(|c| c.args(choco_files::checksum_options(&found.sha256)));
+            let (outcome, _) = run_choco_kept(ctx, cmd).await?;
+            apps.reboot |= reboot_required(&outcome);
+            match outcome.status {
+                JobStatus::Success => apps.fixed.push(package.to_string()),
+                JobStatus::Failed => {
+                    let why = outcome.error.unwrap_or_else(|| "Chocolatey failed".to_string());
+                    apps.package_problem(
+                        ctx,
+                        package,
+                        format!("its publisher's new file did not install either: {why}"),
+                    );
+                }
+                _ => return Err(JobResult::done(outcome)),
+            }
+            continue;
+        }
+        let Some(missing) = choco_files::missing(output, root, package) else {
+            continue;
+        };
+        let Some(folder) = choco_apps::failed_folder(root, package, &versions.tried) else {
+            continue;
+        };
+        let broken = "the package is broken: its script looks for an installer the package does not contain";
+        let file = match choco_files::find_installer(&folder, &missing) {
+            Ok(Some(f)) => f,
+            Ok(None) => continue,
+            Err(why) => {
+                apps.package_problem(
+                    ctx,
+                    package,
+                    format!("{broken}, and {why}. A new version of the package has to fix that"),
+                );
+                continue;
+            }
+        };
+        #[cfg(windows)]
+        let system_dir = crate::platform::win::system_dir();
+        #[cfg(not(windows))]
+        let system_dir = PathBuf::from(r"C:\Windows\System32");
+        ctx.reporter.line("");
+        ctx.reporter.line(&format!(
+            "The script of {package} looks for {}, which the package does not contain. The agent installs the installer it \
+             does contain: {}.",
+            missing.place.display(),
+            file.file_name().unwrap_or_default().to_string_lossy()
+        ));
+        let cmd = match choco_files::msi_command(permit, &system_dir, &file, &missing.options) {
+            Ok(c) => c,
+            Err(e) => {
+                apps.package_problem(ctx, package, format!("{broken}, and {e:#}"));
+                continue;
+            }
+        };
+        match ctx.run_process(cmd).await {
+            Ok(Ended::Exited(0)) => {}
+            Ok(Ended::Exited(code)) if REBOOT_EXIT_CODES.contains(&code) => apps.reboot = true,
+            Ok(Ended::Exited(code)) => {
+                apps.package_problem(
+                    ctx,
+                    package,
+                    format!("{broken}, and the one it contains ended with exit code {code}"),
+                );
+                continue;
+            }
+            Ok(ended) => return Err(JobResult::done(Outcome::from_ended(ended)).refresh(&[Section::Software])),
+            Err(e) => {
+                apps.package_problem(
+                    ctx,
+                    package,
+                    format!("{broken}, and the one it contains could not be started: {e}"),
+                );
+                continue;
+            }
+        }
+        match record_app(ctx, permit, choco, package, &versions.tried, &folder).await? {
+            Ok(()) => apps.fixed.push(package.to_string()),
+            Err(why) => apps.package_problem(
+                ctx,
+                package,
+                format!("it is installed, but Chocolatey did not record that: {why}"),
+            ),
+        }
+    }
+    Ok(())
+}
+
+/// Has Chocolatey record a package the agent installed itself. The package file is the one Chocolatey downloaded: a
+/// copy, because Chocolatey clears the folder it is in when it works on the package again.
+async fn record_app(
+    ctx: &JobCtx,
+    permit: &SystemChange,
+    choco: &std::path::Path,
+    package: &str,
+    version: &str,
+    folder: &std::path::Path,
+) -> Result<Result<(), String>, JobResult> {
+    let base = crate::systemp::current().unwrap_or_else(|| ctx.core.paths.tmp_dir());
+    let area = match choco_first::WorkArea::new(&base) {
+        Ok(a) => a,
+        Err(e) => return Ok(Err(format!("{e:#}"))),
+    };
+    let from = folder.join(format!("{package}.nupkg"));
+    let to = area.dir().join(format!("{package}.{version}.nupkg"));
+    // Chocolatey keeps the scripts in it, and runs them when the package is updated or uninstalled.
+    let copied = match crate::platform::trusted_program_path(&from) {
+        Ok(file) => tokio::fs::copy(file, &to).await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = copied {
+        return Ok(Err(format!("{} could not be copied: {e}", from.display())));
+    }
+    ctx.reporter.line(&format!("{AGAIN_LINE}{package}"));
+    let (outcome, _) = run_choco_kept(ctx, choco::record_command(permit, choco, package, version, area.dir())).await?;
+    match outcome.status {
+        JobStatus::Success => Ok(Ok(())),
+        JobStatus::Failed => Ok(Err(outcome.error.unwrap_or_else(|| "Chocolatey failed".to_string()))),
+        _ => Err(JobResult::done(outcome)),
+    }
+}
+
+/// Removes the program an older version of a package installed, now that its app is in place. Only the one program
+/// Chocolatey noted for that version: with more than one, which of them the app replaces is not certain.
+async fn remove_old_program(
+    ctx: &JobCtx,
+    package: &str,
+    old: &[choco_apps::Installed],
+    apps: &mut Apps,
+) -> Result<(), JobResult> {
+    let listed = |p: &choco_apps::Installed| {
+        let (key, name) = (p.key.clone(), p.name.clone());
+        async move {
+            tokio::task::spawn_blocking(move || uninstall::find_key(&key, &name))
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .find(|e| !e.per_user)
+        }
+    };
+    let program = match old {
+        [] => return Ok(()),
+        [one] => one,
+        several => {
+            let names = several.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ");
+            ctx.reporter.line(&format!(
+                "The version before installed more than one program ({names}). They stay: remove the ones that are no longer needed."
+            ));
+            return Ok(());
+        }
+    };
+    let Some(entry) = listed(program).await else {
+        return Ok(());
+    };
+    let name = &program.name;
+    ctx.reporter
+        .line(&format!("Removing the program the app replaces: {name}..."));
+    #[cfg(windows)]
+    let system_dir = crate::platform::win::system_dir();
+    #[cfg(not(windows))]
+    let system_dir = PathBuf::from(r"C:\Windows\System32");
+    let mut keeps = |why: String| {
+        apps.problem(
+            ctx,
+            package,
+            format!("the new version is installed as a Windows app for all users, but the old program {name} could not be removed: {why}"),
+        )
+    };
+    let cmd = uninstall::plan(&entry)
+        .and_then(|plan| uninstall::command(&plan, &system_dir, crate::platform::trusted_program_path));
+    let cmd = match cmd {
+        Ok(c) => c,
+        Err(why) => {
+            keeps(why);
+            return Ok(());
+        }
+    };
+    match ctx.run_process(cmd).await {
+        Ok(Ended::Exited(0 | uninstall::UNKNOWN_PRODUCT)) => {}
+        Ok(Ended::Exited(code)) if uninstall::RESTART_CODES.contains(&code) => apps.reboot = true,
+        Ok(Ended::Exited(code)) => {
+            keeps(format!("its uninstaller ended with exit code {code}"));
+            return Ok(());
+        }
+        Ok(ended) => return Err(JobResult::done(Outcome::from_ended(ended)).refresh(&[Section::Software])),
+        Err(e) => {
+            keeps(format!("could not start its uninstaller: {e}"));
+            return Ok(());
+        }
+    }
+    // Some uninstallers hand over to a copy of themselves and return at once.
+    for _ in 0..60 {
+        if listed(program).await.is_none() {
+            ctx.reporter.line(&format!("Removed {name}."));
+            return Ok(());
+        }
+        if ctx.cancel.is_canceled() {
+            return Err(JobResult::done(Outcome::from_ended(Ended::Canceled)));
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    apps.problem(
+        ctx,
+        package,
+        format!("the new version is installed as a Windows app for all users, but the old program {name} is still listed after its uninstaller finished"),
+    );
+    Ok(())
+}
+
+/// The outcome of a run with [`Apps::problems`]: failed, with those as its error, after Chocolatey's own error when
+/// another package failed too (`failures`: the packages that are not fixed).
+fn with_problems(outcome: Outcome, failures: &[choco::Failure], problems: &[String]) -> Outcome {
+    let explained = |package: &str| {
+        problems
+            .iter()
+            .any(|p| p.split_once(": ").is_some_and(|(id, _)| id.eq_ignore_ascii_case(package)))
+    };
+    let mut error = problems.join("; ");
+    if failures.iter().any(|f| !explained(&f.package)) {
+        if let Some(first) = &outcome.error {
+            error = format!("{first}; {error}");
+        }
+    }
+    Outcome {
+        status: JobStatus::Failed,
+        error: Some(error),
+        ..outcome
+    }
+}
+
+/// Runs a Chocolatey install or upgrade (`first`), putting packages back in step when they block it, and installing what
+/// Chocolatey could not: Windows apps ([`install_apps`]), and packages with a wrong installer file ([`fix_files`]). `own`
+/// is the one package of an install job.
 ///
 /// Chocolatey 2 refuses to install or update anything on a device while two installed packages are out of step
 /// ([`choco::OutOfStep`]), whichever packages the job is about. The way out it names is updating those packages: so
@@ -186,6 +593,7 @@ async fn run_choco_in_step(
     ctx: &JobCtx,
     permit: &SystemChange,
     choco: &std::path::Path,
+    own: Option<&str>,
     first: anyhow::Result<Command>,
     again: impl Fn(&[String]) -> anyhow::Result<Command>,
 ) -> JobResult {
@@ -206,14 +614,34 @@ async fn run_choco_in_step(
         JobResult::done(outcome)
     };
     for round in 0..=MAX_REPAIRS {
-        let (outcome, text) = match run_choco_kept(ctx, cmd).await {
+        let (mut outcome, text) = match run_choco_kept(ctx, cmd).await {
             Ok(r) => r,
             Err(r) => return r,
         };
+        if outcome.status != JobStatus::Failed {
+            return finish(outcome, failed_besides, reboot);
+        }
+        let mut failures = choco::parse_failures(&text);
+        let mut apps = match install_apps(ctx, permit, choco, &failures, &text).await {
+            Ok(a) => a,
+            Err(r) => return r,
+        };
+        if let Err(r) = fix_files(ctx, permit, choco, &failures, &text, own, &again, &mut apps).await {
+            return r;
+        }
+        reboot |= apps.reboot;
+        failures.retain(|f| !apps.is_fixed(&f.package));
+        if failures.is_empty() && !apps.fixed.is_empty() {
+            // Nothing else failed in this run.
+            outcome = Outcome::success();
+        }
+        if !apps.problems.is_empty() {
+            outcome = with_problems(outcome, &failures, &apps.problems);
+            failed_besides.get_or_insert_with(|| outcome.clone());
+        }
         if outcome.status != JobStatus::Failed || round == MAX_REPAIRS {
             return finish(outcome, failed_besides, reboot);
         }
-        let failures = choco::parse_failures(&text);
         let refused: Vec<String> = failures
             .iter()
             .filter(|f| f.out_of_step)
@@ -303,7 +731,7 @@ pub async fn install(ctx: &JobCtx, permit: &SystemChange) -> JobResult {
             payload.params.as_deref(),
         )
     };
-    run_choco_in_step(ctx, permit, &choco, install(&[]), install)
+    run_choco_in_step(ctx, permit, &choco, Some(&payload.package), install(&[]), install)
         .await
         .refresh(&[Section::Software])
 }
@@ -320,9 +748,35 @@ pub async fn uninstall(ctx: &JobCtx, permit: &SystemChange) -> JobResult {
     if let Err(r) = prepare(ctx, permit, &choco).await {
         return r;
     }
-    run_choco(ctx, choco::uninstall_command(permit, &choco, &payload.package))
-        .await
-        .refresh(&[Section::Software])
+    // Read first: Chocolatey removes the folder.
+    let app = match choco_apps::installed_folder(choco::folder_of(&choco), &payload.package) {
+        Some(folder) => {
+            let read = move || choco_apps::read_folder(&folder, choco_apps::architectures());
+            match tokio::task::spawn_blocking(read).await {
+                Ok(choco_apps::Found::App(app)) => Some(app.identity),
+                _ => None,
+            }
+        }
+        None => None,
+    };
+    let mut result = run_choco(ctx, choco::uninstall_command(permit, &choco, &payload.package)).await;
+    if let Some(app) = app.filter(|_| result.outcome.status == JobStatus::Success) {
+        // The package's own script removes a Windows app for the account it runs as, which never had it.
+        ctx.reporter
+            .line(&format!("Removing the Windows app {} for all users...", app.name));
+        match choco_apps::remove_for_all_users(permit, &app).await {
+            Ok(true) => ctx.reporter.line("Removed."),
+            Ok(false) => ctx.reporter.line("It was not installed (any more)."),
+            Err(e) => {
+                result.outcome.status = JobStatus::Failed;
+                result.outcome.error = Some(format!(
+                    "the package is uninstalled, but its Windows app {} could not be removed for all users: {e:#}",
+                    app.name
+                ));
+            }
+        }
+    }
+    result.refresh(&[Section::Software])
 }
 
 pub async fn upgrade(ctx: &JobCtx, permit: &SystemChange) -> JobResult {
@@ -341,6 +795,7 @@ pub async fn upgrade(ctx: &JobCtx, permit: &SystemChange) -> JobResult {
         ctx,
         permit,
         &choco,
+        None,
         choco::upgrade_command(permit, &choco, &payload.packages, payload.all),
         |refused| choco::upgrade_command(permit, &choco, refused, false),
     )
@@ -515,7 +970,7 @@ pub async fn replace(ctx: &JobCtx, permit: &SystemChange) -> JobResult {
             choco::install_command(permit, &choco, &payload.package, None, None)
         }
     };
-    let installed = run_choco_in_step(ctx, permit, &choco, install(&[]), install).await;
+    let installed = run_choco_in_step(ctx, permit, &choco, Some(&payload.package), install(&[]), install).await;
     let mut outcome = installed.outcome;
     let reboot = done.reboot
         || outcome
@@ -592,6 +1047,27 @@ mod tests {
             repair_packages(&pairs, &["CrystalDiskInfo".into(), "crystaldiskinfo.portable".into()]),
             ["imageglass", "dotnet", "dotnetapp"]
         );
+    }
+
+    #[test]
+    fn app_problems_become_the_error() {
+        let failure = |package: &str| choco::Failure {
+            package: package.into(),
+            out_of_step: false,
+        };
+        let run = || choco_outcome(Ended::Exited(1));
+        let first = run().error.expect("an error");
+        let problems = ["imageglass: Windows did not install its app for all users: no".to_string()];
+        let alone = with_problems(run(), &[failure("ImageGlass")], &problems);
+        assert_eq!(alone.status, JobStatus::Failed);
+        assert_eq!(alone.error.as_deref(), Some(problems[0].as_str()));
+        // Another package failed on its own: Chocolatey's error stays in front.
+        let both = with_problems(run(), &[failure("imageglass"), failure("zoom")], &problems);
+        assert_eq!(both.error, Some(format!("{first}; {}", problems[0])));
+        // The app is in place and only the old program stayed: still a failure to look at.
+        let old = with_problems(Outcome::success(), &[], &problems);
+        assert_eq!(old.status, JobStatus::Failed);
+        assert_eq!(old.error.as_deref(), Some(problems[0].as_str()));
     }
 
     #[test]

@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"regexp"
 	"strconv"
 	"strings"
@@ -127,7 +128,7 @@ func (m *module) backupFromEmail(ctx context.Context, in *mail.Inbound) (bool, s
 	var mons []*backupMonitor
 	var err error
 	if in.SenderAuth != "fail" {
-		if mons, err = m.backupMonitors(ctx, `email_enabled and email_from <> ''`); err != nil {
+		if mons, err = m.backupMatches(ctx, `email_enabled and email_from <> ''`); err != nil {
 			return false, "", err
 		}
 	}
@@ -154,7 +155,13 @@ func (m *module) backupFromEmail(ctx context.Context, in *mail.Inbound) (bool, s
 		return true, "Backup email matched monitors of several clients by sender (listed under Unmatched)", nil
 	}
 	if mon := bestMonitor(claim); mon != nil {
-		return m.emailToMonitor(ctx, mon, in, input)
+		taken, note, err := m.emailToMonitor(ctx, mon, in, input)
+		if err == nil {
+			m.jobGoesTo(ctx, mon, claim, func(mon *backupMonitor) backupResult {
+				return emailResult(in, mon.ruleSet("email").evaluate(input))
+			})
+		}
+		return taken, note, err
 	}
 	if toShared {
 		m.emailUnmatched(ctx, in, input, 0, "")
@@ -172,7 +179,15 @@ func (m *module) emailToMonitor(ctx context.Context, mon *backupMonitor, in *mai
 		m.emailUnmatched(ctx, in, input, mon.ClientID, "")
 		return true, fmt.Sprintf("Backup email for job %q, which monitor %s does not watch (listed under Unmatched)", out.Job, mon.Name), nil
 	}
-	res := backupResult{Channel: "email", Job: out.Job, Status: out.Status, Message: out.Message, Raw: emailRaw(in)}
+	if _, err := m.recordBackupResult(ctx, mon, emailResult(in, out)); err != nil {
+		return false, "", err
+	}
+	return true, "Backup monitor " + mon.Name + ": " + out.Status, nil
+}
+
+// emailResult is the result an email gives with what a monitor's rules made of it.
+func emailResult(in *mail.Inbound, out backupOutcome) backupResult {
+	res := backupResult{Channel: "email", Job: out.Job, Part: out.Part, Status: out.Status, Unread: out.unread(), Message: out.Message, Raw: emailRaw(in)}
 	if !in.Date.IsZero() {
 		t := in.Date.UTC()
 		res.FinishedAt = &t
@@ -180,10 +195,7 @@ func (m *module) emailToMonitor(ctx context.Context, mon *backupMonitor, in *mai
 	if in.MessageID != "" {
 		res.DedupeKey = "email:" + in.MessageID
 	}
-	if _, err := m.recordBackupResult(ctx, mon, res); err != nil {
-		return false, "", err
-	}
-	return true, "Backup monitor " + mon.Name + ": " + out.Status, nil
+	return res
 }
 
 // detectEmailSource names the preset a message looks like, if any.
@@ -212,7 +224,7 @@ func (m *module) emailUnmatched(ctx context.Context, in *mail.Inbound, input *ba
 	if note != "" {
 		summary += " (" + note + ")"
 	}
-	res := backupResult{Channel: "email", Job: out.Job, Status: out.Status, Message: out.Message}
+	res := backupResult{Channel: "email", Job: out.Job, Part: out.Part, Status: out.Status, Unread: out.unread(), Message: out.Message}
 	if !in.Date.IsZero() {
 		t := in.Date.UTC()
 		res.FinishedAt = &t
@@ -306,7 +318,7 @@ func (m *module) backupWebhook(w http.ResponseWriter, r *http.Request) error {
 
 // webhookResult builds the result from a webhook's fields: times, size, and duration when the payload has them.
 func webhookResult(input *backupInput, out backupOutcome, body []byte, now time.Time) backupResult {
-	res := backupResult{Channel: "webhook", Job: out.Job, Status: out.Status, Message: out.Message, Raw: string(body)}
+	res := backupResult{Channel: "webhook", Job: out.Job, Part: out.Part, Status: out.Status, Unread: out.unread(), Message: out.Message, Raw: string(body)}
 	if res.Raw == "" {
 		res.Raw = input.get("any")
 	}
@@ -323,11 +335,15 @@ func webhookResult(input *backupInput, out backupOutcome, body []byte, now time.
 			res.DurationSeconds = &d
 		}
 	}
+	job := strings.ToLower(res.Job)
+	if res.Part != "" {
+		job += "/" + strings.ToLower(res.Part) // two servers can finish at the same time
+	}
 	if res.FinishedAt != nil {
-		res.DedupeKey = "webhook:" + strings.ToLower(res.Job) + ":" + res.FinishedAt.UTC().Format(time.RFC3339) + ":" + res.Status
+		res.DedupeKey = "webhook:" + job + ":" + res.FinishedAt.UTC().Format(time.RFC3339) + ":" + res.Status
 	} else {
 		// Without a time, repeated calls in the same minute are one result (a retrying or looping sender).
-		res.DedupeKey = "webhook:" + strings.ToLower(res.Job) + ":none:" + res.Status + ":" + now.UTC().Format("2006-01-02T15:04")
+		res.DedupeKey = "webhook:" + job + ":none:" + res.Status + ":" + now.UTC().Format("2006-01-02T15:04")
 	}
 	return res
 }
@@ -426,6 +442,15 @@ type trapRelay struct {
 	Key                string    // the same relayed trap is stored once
 }
 
+// trapPart is the part of a job a trap names. The address it came from tells nothing apart on a monitor that takes traps
+// from one address, and its jobs then go on when that address changes.
+func (mon *backupMonitor) trapPart(part, ip string) string {
+	if _, err := netip.ParseAddr(strings.TrimSpace(mon.SNMPSource)); err == nil && part == ip {
+		return ""
+	}
+	return part
+}
+
 // backupFromTrap routes a trap to the monitor whose source address, community, rules, and job match it; a trap no
 // monitor claims goes to the unmatched list. A trap at the server's receiver goes only to monitors without a relay,
 // and a relayed one only to the monitors that use that relay.
@@ -435,9 +460,9 @@ func (m *module) backupFromTrap(ctx context.Context, pkt *gosnmp.SnmpPacket, ip 
 	var err error
 	if relay.DeviceID != 0 {
 		// The relay must still belong to the monitor's client (a device can move to another client).
-		mons, err = m.backupMonitors(ctx, `snmp_enabled and snmp_relay_device_id = $1 and client_id = $2`, relay.DeviceID, relay.ClientID)
+		mons, err = m.backupMatches(ctx, `snmp_enabled and snmp_relay_device_id = $1 and client_id = $2`, relay.DeviceID, relay.ClientID)
 	} else {
-		mons, err = m.backupMonitors(ctx, `snmp_enabled and snmp_relay_device_id is null`)
+		mons, err = m.backupMatches(ctx, `snmp_enabled and snmp_relay_device_id is null`)
 	}
 	if err != nil {
 		return false
@@ -464,18 +489,22 @@ func (m *module) backupFromTrap(ctx context.Context, pkt *gosnmp.SnmpPacket, ip 
 		}
 		claim = append(claim, mon)
 	}
-	raw := "trap = " + input.get("trap") + "\n" + input.get("varbinds")
+	raw := "trap = " + input.get("trap") + "\nsource = " + ip + "\n" + input.get("varbinds")
 	if mon := bestMonitor(claim); mon != nil {
-		out := mon.ruleSet("snmp").evaluate(input)
-		res := backupResult{Channel: "snmp", Job: out.Job, Status: out.Status, Message: out.Message, Raw: raw}
-		if !relay.At.IsZero() {
-			at := relay.At
-			res.FinishedAt, res.DedupeKey = &at, relay.Key
+		as := func(mon *backupMonitor) backupResult {
+			out := mon.ruleSet("snmp").evaluate(input)
+			res := backupResult{Channel: "snmp", Job: out.Job, Part: mon.trapPart(out.Part, ip), Status: out.Status, Unread: out.unread(), Message: out.Message, Raw: raw}
+			if !relay.At.IsZero() {
+				at := relay.At
+				res.FinishedAt, res.DedupeKey = &at, relay.Key
+			}
+			return res
 		}
-		_, err := m.recordBackupResult(ctx, mon, res)
-		if err != nil {
+		if _, err := m.recordBackupResult(ctx, mon, as(mon)); err != nil {
 			slog.Warn("record SNMP backup result", "monitor", mon.ID, "err", err)
+			return true
 		}
+		m.jobGoesTo(ctx, mon, claim, as)
 		return true
 	}
 	var src *backupSource
@@ -496,7 +525,7 @@ func (m *module) backupFromTrap(ctx context.Context, pkt *gosnmp.SnmpPacket, ip 
 	}
 	m.addUnmatched(ctx, backupUnmatched{Channel: "snmp", ClientID: relay.ClientID, DeviceID: relay.DeviceID, Source: key, Sender: ip,
 		Job: out.Job, Status: out.Status, Summary: "Trap " + input.get("trap"), Raw: raw,
-		Result: backupResult{Channel: "snmp", Job: out.Job, Status: out.Status, Message: out.Message}})
+		Result: backupResult{Channel: "snmp", Job: out.Job, Status: out.Status, Unread: out.unread(), Message: out.Message}})
 	return false
 }
 

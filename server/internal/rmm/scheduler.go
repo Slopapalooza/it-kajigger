@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"time"
 
+	"kajigger/internal/auth"
 	"kajigger/internal/retention"
 )
 
@@ -28,6 +29,7 @@ func (m *module) runWorkers(ctx context.Context) {
 		}
 		m.runSchedules(ctx)
 	})
+	go m.every(ctx, "bitlocker by configuration", time.Minute, func() { m.sweepBitlocker(ctx) })
 	tick := time.NewTicker(30 * time.Second)
 	defer tick.Stop()
 	n := 0
@@ -47,7 +49,10 @@ func (m *module) runWorkers(ctx context.Context) {
 		m.safely("ghost shell", func() { m.sweepGhost(ctx) })
 		if n%2 == 0 {
 			m.safely("agent updates", func() { m.sweepUpdates(ctx) })
+			m.safely("waiting enrollments", func() { m.sweepClaims(ctx) })
+			m.safely("lost lockdowns", func() { m.sweepLockdownLost(ctx) })
 			m.safely("backups", func() { m.backupTick(ctx) })
+			m.safely("configuration pilots", func() { m.releaseDuePilots(ctx) })
 		}
 		if n%4 == 0 {
 			// Catches a signing change made through another server that shares this database.
@@ -109,6 +114,7 @@ func (m *module) housekeeping(ctx context.Context) {
 			m.recomputeHealth(ctx, id)
 		}
 	}
+	m.putBackUnsent(ctx)
 	// A job sent to a device that is gone without the agent saying it started (written into a connection that was
 	// already dead) goes back in the queue, so it waits for the device until it expires like any queued job, instead
 	// of timing out (review D1-12). Reconnecting does the same (requeueLost).
@@ -126,11 +132,12 @@ func (m *module) housekeeping(ctx context.Context) {
 func (m *module) prune(ctx context.Context) {
 	// Metrics, activity, jobs, alerts, backup results, email logs, and the audit log, as configured.
 	retention.Purge(ctx, m.a)
-	_, _ = m.a.DB.Exec(ctx, `delete from sessions where expires_at < now()`)
+	_, _ = m.a.DB.Exec(ctx, `delete from sessions s where not `+auth.SessionAliveSQL)
 	m.pruneSoftwareIcons(ctx)
 	m.pruneLibraryUploads(ctx)
 	m.sweepPreviews(ctx)
 	m.pruneOldBuilds(ctx) // agent_builds.go
+	m.pruneAdminPasswords(ctx)
 }
 
 type scheduledTask struct {

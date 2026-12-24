@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 23:14:23 -0500
+Subject: [PATCH 124/124] Viewer: a session that ended as it should says "Session
+ ended"
+
+When a session is ended in IT-Kajigger, or its time is up, the viewer's message is
+now titled "Session ended". It said "Connection Error", as for a dropped connection.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/client/io_loop.rs |  3 ++-
+ src/itkj.rs           | 25 +++++++++++++++++++++++++
+ 2 files changed, 27 insertions(+), 1 deletion(-)
+
+diff --git a/src/client/io_loop.rs b/src/client/io_loop.rs
+index e18566dd1..c63483de5 100644
+--- a/src/client/io_loop.rs
++++ b/src/client/io_loop.rs
+@@ -2650,7 +2650,8 @@ impl<T: InvokeUiSession> Remote<T> {
+                     }
+                     Some(misc::Union::CloseReason(c)) => {
+                         self.sent_close_reason = true; // The controlled end will close, no need to send close reason
+-                        self.handler.msgbox("error", "Connection Error", &c, "");
++                        self.handler
++                            .msgbox("error", crate::itkj::close_reason_title(&c), &c, "");
+                         return false;
+                     }
+                     Some(misc::Union::BackNotification(notification)) => {
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 445d2f45a..4eda6d87e 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -2085,6 +2085,17 @@ pub fn device_report_allowed(kind: &str) -> bool {
+ pub const SESSION_TIME_UP: &str =
+     "Connection not allowed: the session's time is up. Start a new session from IT-Kajigger.";
+ 
++/// The title of the viewer's message when the device closed the session, for the reason the
++/// device gave. A session that was ended in IT-Kajigger, or whose time is up, went as it should:
++/// "Connection Error" made technicians look for a fault. Every other reason keeps that title,
++/// which `client::check_if_retry` and `retry_after_drop` go by.
++pub fn close_reason_title(reason: &str) -> &'static str {
++    match reason {
++        CLOSED_BY_SERVER | SESSION_TIME_UP => "Session ended",
++        _ => "Connection Error",
++    }
++}
++
+ fn set_connection_token_expiry(context: &mut hbb_common::rendezvous_proto::ControlledContext, exp: i64) {
+     let fields = context.special_fields.mut_unknown_fields();
+     fields.remove(FIELD_TOKEN_EXPIRES);
+@@ -3086,6 +3097,20 @@ pub(crate) mod tests {
+             .starts_with("C:\\x\\a<U+2066>b was not downloaded: its name contains a character"));
+     }
+ 
++    #[test]
++    fn a_session_that_ended_as_it_should_is_not_an_error() {
++        assert_eq!(close_reason_title(CLOSED_BY_SERVER), "Session ended");
++        assert_eq!(close_reason_title(SESSION_TIME_UP), "Session ended");
++        for other in ["", "Closed manually by the peer", "Connection not allowed", "Reset by the peer"] {
++            assert_eq!(close_reason_title(other), "Connection Error", "{other}");
++        }
++        // Neither text was tried again under the old title, so the title changes nothing there.
++        for text in [CLOSED_BY_SERVER, SESSION_TIME_UP] {
++            assert!(!retry_after_drop("Connection Error", text));
++            assert!(!retry_after_drop(close_reason_title(text), text));
++        }
++    }
++
+     #[test]
+     fn retry_after_drop_tries_again_until_refused() {
+         const E: &str = "Connection Error";

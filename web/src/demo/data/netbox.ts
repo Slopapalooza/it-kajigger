@@ -879,7 +879,7 @@ export function register() {
   const config = { url: NB, has_token: true, verify_tls: true, configured: true, public_url: "" };
   get("/netbox/config", () => config);
   on("PUT", "/netbox/config", () => { throw notSaved(); });
-  on("POST", "/netbox/test", () => ({ ok: true, netbox_version: NETBOX_VERSION, error: null }));
+  on("POST", "/netbox/test", () => ({ ok: true, netbox_version: NETBOX_VERSION, error: null, warning: "" }));
   get("/netbox/registry", () => ({ groups }));
   get("/netbox/meta/:app/:model", (c) => {
     const e = entryOf(c);

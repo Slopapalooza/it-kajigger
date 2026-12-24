@@ -321,9 +321,15 @@ func ts(s string) *time.Time {
 	return &t
 }
 
+// heard makes a job's latest state the only one a monitor has.
+func heard(mon *backupMonitor, job, status string, at *time.Time, failures int, message string) {
+	mon.LastResultAt = at
+	mon.Jobs = []backupMonitorJob{{CreatedAt: mon.CreatedAt,
+		backupState: backupState{Job: job, Status: status, ResultAt: at, Failures: failures, Message: message}}}
+}
+
 func TestBackupHealth(t *testing.T) {
 	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC) // a Wednesday
-	status := func(s string) *string { return &s }
 	base := func() *backupMonitor {
 		return &backupMonitor{Name: "Nightly", Enabled: true, Schedule: backupSchedule{Type: "interval", Hours: 26}, Timezone: "UTC",
 			AlertFailure: true, AlertMissed: true, FailuresToAlert: 1, CreatedAt: now.Add(-30 * 24 * time.Hour)}
@@ -337,24 +343,24 @@ func TestBackupHealth(t *testing.T) {
 		t.Errorf("new monitor: %s", h)
 	}
 	mon = base()
-	mon.LastStatus, mon.LastResultAt = status("success"), ts("2026-12-02T01:00:00Z")
+	heard(mon, "", "success", ts("2026-12-02T01:00:00Z"), 0, "")
 	if h, _, _ := mon.evaluate(now); h != "ok" {
 		t.Errorf("recent success: %s", h)
 	}
-	mon.LastResultAt = ts("2026-12-01T09:00:00Z") // 27 hours ago
+	heard(mon, "", "success", ts("2026-12-01T09:00:00Z"), 0, "") // 27 hours ago
 	if h, r, _ := mon.evaluate(now); h != "missed" || !strings.Contains(r, "26 hours") {
 		t.Errorf("late: %s %s", h, r)
 	}
-	mon.LastStatus, mon.LastResultAt, mon.ConsecutiveFailures, mon.LastMessage = status("failed"), ts("2026-12-02T01:00:00Z"), 1, "disk full"
+	heard(mon, "", "failed", ts("2026-12-02T01:00:00Z"), 1, "disk full")
 	mon.FailuresToAlert = 2
 	if h, r, alert := mon.evaluate(now); h != "failed" || alert || !strings.Contains(r, "disk full") {
 		t.Errorf("one failure of two: %s %v %s", h, alert, r)
 	}
-	mon.ConsecutiveFailures = 2
+	mon.Jobs[0].Failures = 2
 	if h, r, alert := mon.evaluate(now); h != "failed" || !alert || !strings.Contains(r, "last 2 backups") {
 		t.Errorf("two failures: %s %v %s", h, alert, r)
 	}
-	mon.LastStatus = status("warning")
+	heard(mon, "", "warning", ts("2026-12-02T01:00:00Z"), 0, "disk full")
 	if h, _, alert := mon.evaluate(now); h != "warning" || alert {
 		t.Errorf("warning without warning alerts: %s %v", h, alert)
 	}
@@ -366,23 +372,23 @@ func TestBackupHealth(t *testing.T) {
 	// Results due by 08:00 on weekdays.
 	mon = base()
 	mon.Schedule = backupSchedule{Type: "days", Days: []int{1, 2, 3, 4, 5}, Due: "08:00"}
-	mon.LastStatus, mon.LastResultAt = status("success"), ts("2026-12-02T01:30:00Z") // today's run, before today's 08:00
+	heard(mon, "", "success", ts("2026-12-02T01:30:00Z"), 0, "") // today's run, before today's 08:00
 	if h, _, _ := mon.evaluate(now); h != "ok" {
 		t.Errorf("days, on time: %s", h)
 	}
-	mon.LastResultAt = ts("2026-12-01T01:30:00Z") // yesterday's run only
+	heard(mon, "", "success", ts("2026-12-01T01:30:00Z"), 0, "") // yesterday's run only
 	if h, r, alert := mon.evaluate(now); h != "missed" || !alert || !strings.Contains(r, "Wed Dec 2 08:00") {
 		t.Errorf("days, missed: %s %s", h, r)
 	}
 	// On Monday, Friday's run covers the weekend.
 	monday := time.Date(2026, 12, 7, 7, 0, 0, 0, time.UTC)
-	mon.LastResultAt = ts("2026-12-04T01:30:00Z")
+	heard(mon, "", "success", ts("2026-12-04T01:30:00Z"), 0, "")
 	if h, _, _ := mon.evaluate(monday); h != "ok" {
 		t.Errorf("weekend: %s", h)
 	}
 	// In the monitor's time zone: 08:00 in New York is 13:00 UTC.
 	mon.Timezone = "America/New_York"
-	mon.LastResultAt = ts("2026-12-01T06:30:00Z")
+	heard(mon, "", "success", ts("2026-12-01T06:30:00Z"), 0, "")
 	if h, _, _ := mon.evaluate(now); h != "ok" {
 		t.Errorf("time zone: today's deadline has not passed yet in New York, got %s", h)
 	}
@@ -393,11 +399,11 @@ func TestBackupHealth(t *testing.T) {
 	if h, _, _ := mon.evaluate(now); h != "ok" {
 		t.Errorf("failures, nothing reported: %s", h)
 	}
-	mon.LastStatus, mon.LastResultAt, mon.ConsecutiveFailures = status("failed"), ts("2026-12-02T06:00:00Z"), 1
+	heard(mon, "", "failed", ts("2026-12-02T06:00:00Z"), 1, "")
 	if h, _, alert := mon.evaluate(now); h != "failed" || !alert {
 		t.Errorf("failures, recent: %s", h)
 	}
-	mon.LastResultAt = ts("2026-12-01T06:00:00Z")
+	heard(mon, "", "failed", ts("2026-12-01T06:00:00Z"), 1, "")
 	if h, _, _ := mon.evaluate(now); h != "ok" {
 		t.Errorf("failures, cleared: %s", h)
 	}
@@ -441,6 +447,25 @@ func TestBackupDays(t *testing.T) {
 	if days[10].Status != "none" || days[9].Status != "none" { // the weekend is not due
 		t.Errorf("weekend: %+v %+v", days[9], days[10])
 	}
+	// Each job's latest result of the day counts, and the worst of them shows; a monitor that names one job has only
+	// that job's results, whatever they call it.
+	several := []backupRunAt{
+		{Job: "SQL", Status: "failed", At: *ts("2026-12-02T01:00:00Z")},
+		{Job: "Files", Status: "failed", At: *ts("2026-12-02T01:30:00Z")},
+		{Job: "files", Status: "warning", At: *ts("2026-12-02T02:00:00Z")},
+		{Job: "Mail", Status: "success", At: *ts("2026-12-02T03:00:00Z")},
+	}
+	if d := backupDays(mon, several, now, 14)[13]; d.Status != "failed" || d.Count != 4 {
+		t.Errorf("a day with a failed job: %+v", d)
+	}
+	if d := backupDays(mon, several[1:], now, 14)[13]; d.Status != "warning" {
+		t.Errorf("a day with a job with warnings: %+v", d)
+	}
+	mon.JobMatch = "SQL"
+	if d := backupDays(mon, several, now, 14)[13]; d.Status != "success" {
+		t.Errorf("a day of one job: %+v", d)
+	}
+	mon.JobMatch = ""
 	// Interval schedules never show missed days.
 	mon.Schedule = backupSchedule{Type: "interval", Hours: 26}
 	for _, d := range backupDays(mon, runs, now, 14) {
@@ -635,11 +660,9 @@ func TestBuiltinScriptsBefore(t *testing.T) {
 // repeat it.
 func TestBackupHealthNamesTheJob(t *testing.T) {
 	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
-	status := func(s string) *string { return &s }
 	mon := &backupMonitor{Name: "Veeam", Enabled: true, Schedule: backupSchedule{Type: "interval", Hours: 26}, Timezone: "UTC",
-		AlertFailure: true, AlertMissed: true, FailuresToAlert: 1, CreatedAt: now.Add(-30 * 24 * time.Hour),
-		LastStatus: status("warning"), LastResultAt: ts("2026-12-02T04:10:00Z"), LastJob: "Host-01 Nightly Backup",
-		LastMessage: "SQL-2012: warning, Changed block tracking is disabled for this VM."}
+		AlertFailure: true, AlertMissed: true, FailuresToAlert: 1, CreatedAt: now.Add(-30 * 24 * time.Hour)}
+	at, message := ts("2026-12-02T04:10:00Z"), "SQL-2012: warning, Changed block tracking is disabled for this VM."
 	for _, c := range []struct {
 		match, status string
 		failures      int
@@ -654,14 +677,83 @@ func TestBackupHealthNamesTheJob(t *testing.T) {
 		{"", "success", 0, "Host-01 Nightly Backup succeeded"},
 		{"", "running", 0, "Host-01 Nightly Backup is running"},
 	} {
-		mon.JobMatch, mon.LastStatus, mon.ConsecutiveFailures = c.match, status(c.status), c.failures
+		mon.JobMatch = c.match
+		heard(mon, "Host-01 Nightly Backup", c.status, at, c.failures, message)
 		if _, r, _ := mon.evaluate(now); !strings.HasPrefix(r, c.want) {
 			t.Errorf("%q %s %d: %q, want %q…", c.match, c.status, c.failures, r, c.want)
 		}
 	}
-	mon.JobMatch, mon.LastJob, mon.LastStatus = "", "", status("warning")
+	mon.JobMatch = ""
+	heard(mon, "", "warning", at, 0, message)
 	if _, r, _ := mon.evaluate(now); !strings.HasPrefix(r, "The last backup finished with warnings") {
 		t.Errorf("no job: %q", r)
+	}
+}
+
+// A monitor that hears from several jobs is as healthy as its worst one, and says which jobs have a problem.
+func TestBackupHealthOfSeveralJobs(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	job := func(name, status string, hoursAgo, failures int) backupMonitorJob {
+		at := now.Add(-time.Duration(hoursAgo) * time.Hour)
+		return backupMonitorJob{CreatedAt: now.Add(-60 * 24 * time.Hour), backupState: backupState{Job: name, Status: status, ResultAt: &at, Failures: failures}}
+	}
+	own := func(j backupMonitorJob, s backupSchedule) backupMonitorJob { j.Schedule = &s; return j }
+	many := func(n int) (list []backupMonitorJob) {
+		for i := 0; i < n; i++ {
+			list = append(list, job(string(rune('A'+i)), "failed", i+1, 1))
+		}
+		return list
+	}
+	daily, problems := backupSchedule{Type: "interval", Hours: 26}, backupSchedule{Type: "failures", Hours: 24}
+	for _, c := range []struct {
+		what         string
+		schedule     backupSchedule
+		threshold    int
+		jobs         []backupMonitorJob
+		health, want string
+		alert        bool
+	}{
+		{"a later success of another job", daily, 1, []backupMonitorJob{job("Files", "success", 1, 0), job("SQL", "failed", 5, 1)}, "failed", "SQL failed", true},
+		{"all well", daily, 1, []backupMonitorJob{job("Files", "success", 1, 0), job("SQL", "success", 5, 0)}, "ok", "The last backup of each job succeeded (2 jobs)", false},
+		{"a weekly job", daily, 1, []backupMonitorJob{job("Files", "success", 1, 0), job("Weekly", "success", 150, 0)}, "ok", "The last backup of each job succeeded (2 jobs)", false},
+		{"nothing from any job", daily, 1, []backupMonitorJob{job("Files", "success", 30, 0), job("SQL", "success", 40, 0)}, "missed", "No result in the last 26 hours", true},
+		{"an old failure, and nothing from any job", daily, 1, []backupMonitorJob{job("Files", "success", 30, 0), job("SQL", "failed", 40, 1)}, "failed",
+			"SQL failed; No result in the last 26 hours", true},
+		{"nothing from any job since a failure", daily, 2, []backupMonitorJob{job("Files", "success", 40, 0), job("SQL", "failed", 30, 1)}, "failed",
+			"SQL failed; No result in the last 26 hours", true},
+		{"failures and warnings", daily, 1, []backupMonitorJob{job("Files", "warning", 1, 0), job("Mail", "failed", 9, 1), job("SQL", "failed", 5, 3)}, "failed",
+			"SQL failed (3 failed results in a row); Mail failed; Files finished with warnings", true},
+		{"each job counts its own failures", daily, 2, []backupMonitorJob{job("Files", "failed", 1, 1), job("SQL", "failed", 5, 1)}, "failed", "Files failed; SQL failed", false},
+		{"one job over the threshold", daily, 2, []backupMonitorJob{job("Files", "failed", 1, 1), job("SQL", "failed", 5, 2)}, "failed",
+			"SQL failed (2 failed results in a row); Files failed", true},
+		{"no more than five are described", daily, 1, many(7), "failed", "A failed; B failed; C failed; D failed; E failed; and 2 more", true},
+		{"results without a job name", daily, 1, []backupMonitorJob{job("", "failed", 5, 1), job("SQL", "success", 1, 0)}, "failed", "A backup without a job name failed", true},
+		{"running", daily, 1, []backupMonitorJob{job("Files", "running", 20, 0), job("SQL", "success", 1, 0)}, "running", "Files is running", false},
+		{"running, and another failed", daily, 1, []backupMonitorJob{job("Files", "running", 20, 0), job("SQL", "failed", 1, 1)}, "failed", "SQL failed", true},
+		{"a job's own schedule", daily, 1, []backupMonitorJob{job("Files", "success", 1, 0), own(job("Weekly", "success", 200, 0), backupSchedule{Type: "interval", Hours: 170})}, "missed",
+			"Weekly: no result in the last 170 hours", true},
+		{"a late job that failed once of two", daily, 2, []backupMonitorJob{job("Files", "success", 1, 0), own(job("SQL", "failed", 50, 1), daily)}, "missed",
+			"SQL: no result in the last 26 hours", true},
+		{"due on Sundays", daily, 1, []backupMonitorJob{job("Files", "success", 1, 0),
+			own(job("Weekly", "success", 24*11, 0), backupSchedule{Type: "days", Days: []int{0}, Due: "08:00"})}, "missed", "Weekly: no result for the backup due by Sun Nov 29 08:00", true},
+		{"only problems are reported", problems, 1, []backupMonitorJob{job("Files", "success", 1, 0), job("SQL", "failed", 5, 1)}, "failed", "SQL failed", true},
+		{"a problem that cleared", problems, 1, []backupMonitorJob{job("Files", "failed", 30, 1), job("SQL", "failed", 50, 1)}, "ok", "No problem reported in the last 24 hours", false},
+	} {
+		mon := &backupMonitor{Name: "Veeam", Enabled: true, Schedule: c.schedule, Timezone: "UTC", AlertFailure: true, AlertMissed: true,
+			FailuresToAlert: c.threshold, CreatedAt: now.Add(-60 * 24 * time.Hour), Jobs: c.jobs}
+		for i := range c.jobs {
+			if at := c.jobs[i].ResultAt; mon.LastResultAt == nil || at.After(*mon.LastResultAt) {
+				mon.LastResultAt = at
+			}
+		}
+		if h, r, alert := mon.evaluate(now); h != c.health || r != c.want || alert != c.alert {
+			t.Errorf("%s: %s, %q, alert %v; want %s, %q, %v", c.what, h, r, alert, c.health, c.want, c.alert)
+		}
+	}
+	// Every job was removed: the next result starts again.
+	mon := &backupMonitor{Enabled: true, Schedule: daily, Timezone: "UTC", CreatedAt: now.Add(-60 * 24 * time.Hour), LastResultAt: ts("2026-12-02T01:00:00Z")}
+	if h, r, alert := mon.evaluate(now); h != "pending" || alert || r != "Waiting for the next result" {
+		t.Errorf("no jobs: %s %q %v", h, r, alert)
 	}
 }
 

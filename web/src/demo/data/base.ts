@@ -7,11 +7,11 @@ import { daysAgo, hoursAgo, minutesAgo } from "../server";
 export const COMPANY = "Brightline IT";
 
 /** The release the demo shows: what the server runs, the newest release, and What's new up to it. */
-export const SERVER_VERSION = "0.1.25";
+export const SERVER_VERSION = "0.1.26";
 /** The newest agent, matching the latest release. The offline device is one version behind. */
-export const AGENT_VERSION = "0.1.43";
+export const AGENT_VERSION = "0.1.47";
 /** ITKJ Remote (the module on devices and the viewer), as the latest release ships it. */
-export const REMOTE_VERSION = "1.5.3-itkj.13";
+export const REMOTE_VERSION = "1.5.3-itkj.15";
 /** The version before `v` (same major and minor, patch minus one). */
 export const previousVersion = (v: string) => v.replace(/(\d+)$/, (n) => String(Math.max(0, Number(n) - 1)));
 export const AGENT_PREVIOUS = previousVersion(AGENT_VERSION);
@@ -51,7 +51,7 @@ export const clientName = (id: number | null | undefined) => clientSeeds.find((c
 type Profile = {
   name: string; role: "workstation" | "server"; os: string; ver: string; build: string; maker: string; model: string; virtual?: boolean;
   /** What the agent reports from the computer's chassis (agent 0.1.37 and later). */
-  chassis: "laptop" | "desktop" | "other";
+  chassis: "laptop" | "desktop" | "tablet" | "other";
   cores: number; ramGB: number; diskGB: number; cpu: string;
   /** What is wrong with it in the demo, if anything. */
   trait?: "lowdisk" | "busy" | "reboot" | "threat" | "avoff" | "offline" | "patchfail";
@@ -124,12 +124,14 @@ function makeDevice(clientId: number, code: string, p: Profile, index: number, i
       logged_in_users: p.role === "server" ? [] : [user], last_user: user, reboot_pending: trait === "reboot",
     } : null,
     patch_summary: {
-      last_scan_at: online ? hoursAgo(3 + (id % 6)) : daysAgo(1), last_install_at: daysAgo(3 + (id % 4)),
+      last_scan_at: online ? hoursAgo(3 + (id % 6)) : daysAgo(1), software_scan_at: online ? hoursAgo(3 + (id % 6)) : daysAgo(1),
+      scans: { os: { state: "complete" as const }, software: { state: "complete" as const } }, last_install_at: daysAgo(3 + (id % 4)),
       pending: trait === "patchfail" ? 2 : id % 3, approved: id % 4 === 0 ? 1 : 0, failed: trait === "patchfail" ? 1 : 0, rejected: 0,
     },
     netbox_object_type: p.virtual ? "virtualization.virtualmachine" : null, netbox_object_id: null, tags: p.role === "server" ? ["server"] : [],
-    created_at: daysAgo(120 - id), open_alerts: 0, active_threats: trait === "threat" ? 1 : 0,
-    av_realtime: trait === "avoff" ? false : true, av_product: "Microsoft Defender Antivirus",
+    created_at: daysAgo(120 - id), claims_waiting: 0, open_alerts: 0, active_threats: trait === "threat" ? 1 : 0,
+    // Not known for a device whose report is overdue (rmm.ts avReport).
+    av_realtime: trait !== "avoff", av_product: "Microsoft Defender Antivirus",
     remote: { policy_enabled: true, access: "prompt_if_signed_in", installed: true, version: REMOTE_VERSION, id: String(812_000_000 + id * 7919), service: "running", configured: true, error: null, reported_at: minutesAgo(10) },
     remote_ready: online,
     /** Demo only: what the other fixture modules key their data on. Not part of the server's shape. */
@@ -137,13 +139,13 @@ function makeDevice(clientId: number, code: string, p: Profile, index: number, i
   };
 }
 
-export type DemoDeviceType = "laptop" | "desktop" | "server" | "vm";
+export type DemoDeviceType = "laptop" | "desktop" | "tablet" | "server" | "vm";
 /** What a device looks like, as the server works it out (deviceDetectedTypeSQL in server/internal/rmm/devices.go): a
- * laptop by the chassis its agent reports, else (agents before 0.1.37) by its model's name. */
+ * laptop or tablet by the chassis its agent reports, else (agents before 0.1.37) by its model's name. */
 export function detectedType(isVirtual: boolean, role: string, model: string | null, chassis: string | null): DemoDeviceType {
   if (isVirtual) return "vm";
   if (role === "server") return "server";
-  if (chassis === "laptop") return "laptop";
+  if (chassis === "laptop" || chassis === "tablet") return chassis;
   if (chassis && chassis !== "other") return "desktop";
   return /laptop|notebook|book|thinkpad|latitude|surface (pro|go)|yoga|ideapad|xps 1[3-7]/i.test(model ?? "") ? "laptop" : "desktop";
 }

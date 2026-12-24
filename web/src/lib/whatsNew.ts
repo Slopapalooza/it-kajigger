@@ -18,6 +18,123 @@ export type WhatsNewRelease = { version: string; items: WhatsNewItem[] };
 
 export const WHATS_NEW: WhatsNewRelease[] = [
   {
+    version: "0.1.26",
+    items: [
+      {
+        title: "Update the agents soon after the server",
+        body: "Configurations and several fixes work only once a device has the new agent 0.1.47, among them scripts that read custom fields, reinstalling without a question, a repair for Chocolatey's folder, and a Microsoft Defender that is switched off. Older agents go on as before.",
+        to: "/admin/agent-updates",
+        link: "Open Agent updates",
+        admin: true,
+      },
+      {
+        title: "Configurations",
+        body: "Bundle Wi-Fi networks, browser settings (Chrome, Edge, Brave, and Firefox), and a taskbar layout under one name in Automation › Configurations, then add the bundle to a policy or a single device. Devices apply it, put it back within the hour when something changes it, and undo it when it is removed. The device page's Configurations tab shows how each one and each of its parts is doing. Needs agent 0.1.47.",
+        to: "/configurations",
+        link: "Open Configurations",
+      },
+      {
+        title: "Security baselines, pilots, and report only",
+        body: "A new configuration can start from a ready-made baseline for workstations, servers, browsers and Office, or the desktop. It can turn BitLocker on wherever a device is ready and keep Windows Firewall on. Try a change on some devices before it reaches the rest, or have devices only report what differs.",
+        to: "/configurations/new",
+        link: "New configuration",
+      },
+      {
+        title: "Compliance",
+        body: "RMM › Compliance lists which devices meet your security requirements: encryption, firewall, antivirus, updates, a supported version of Windows, and their configurations. Each device shows what it is missing. Excuse a device with a reason when it cannot meet one, and print Security compliance under Reports for an audit or an insurance form.",
+        to: "/compliance",
+        link: "Open Compliance",
+      },
+      {
+        title: "Group Policy settings without a domain",
+        body: "Import Microsoft's administrative templates once, or a software vendor's, then pick any of their settings by name in a configuration.",
+        to: "/admin/policy-templates",
+        link: "Open Policy templates",
+        admin: true,
+      },
+      {
+        title: "Refresh policy",
+        body: "Devices get policy changes as soon as you save them. When you fixed something on a device and don't want to wait for its next check, choose Refresh policy in the device's menu, for selected devices under More, or for every online device under Devices using this policy in a policy. They apply everything again now, and BitLocker is tried without the wait after a failure.",
+        to: "/policies",
+        link: "Open Policies",
+      },
+      {
+        title: "You stay signed in while you work",
+        body: "You are signed out after 12 hours without using IT-Kajigger, no longer 12 hours after you signed in. Choose another time, from 15 minutes to 7 days, in Settings.",
+        to: "/admin/settings?tab=sign-in",
+        link: "Open Settings",
+        admin: true,
+      },
+      {
+        title: "Name devices by their type",
+        body: "The name pattern in a configuration takes {type}: LAPTOP, DESKTOP, TABLET, SERVER, or VM, and {type:3} for the first three letters. Tablets are a type of their own once a device has agent 0.1.47.",
+        to: "/configurations",
+        link: "Open Configurations",
+      },
+      {
+        title: "Some failing software updates fix themselves",
+        body: "Chrome's package often refuses a new version for a day or two, because Google already replaced the file. The agent now installs that file when Google signed it, and does the same for other packages whose publisher it can confirm. It also installs packages whose script looks for an installer under the wrong name, and installs a package that is a Windows app for all users of the device. This needs agent 0.1.47.",
+        to: "/patching",
+        link: "Open Patching",
+      },
+      {
+        title: "Clients with two or more agreements: check past invoices",
+        body: "Hours that one of several agreements includes could lose their cover later and go on an automatic invoice. That no longer happens. Hours that are not billed yet are covered again where that is certain; the rest waits under Unbilled work, and the activity feed says how much for each client. Please look through past invoices of these clients for hours an agreement includes.",
+        to: "/unbilled",
+        link: "Open Unbilled work",
+        admin: true,
+      },
+      {
+        title: "Ending an agreement keeps the days that are paid for",
+        body: "When you set an agreement to Ended, the form fills in the last day that is invoiced, or today if that is later, and you can choose another. Labor up to that day stays covered. Agreements shows how many ended ones still have a later end date: open them and check the date.",
+        to: "/agreements",
+        link: "Open Agreements",
+        admin: true,
+      },
+      {
+        title: "Reinstalled computers wait for your decision",
+        body: "A computer that enrolls as a device you already have, and cannot prove that it is the same one, waits until you accept it, reject it, or add it as a separate device. The device's page shows what differs. The new agent proves it by itself, so update agents before you reinstall many of them. Run itkj-agent uninstall --forget before you make a disk image of a computer that had the agent.",
+        to: "/devices",
+        link: "Open Devices",
+      },
+      {
+        title: "Backup monitors follow each job",
+        body: "A monitor that takes several jobs now lists each one and is as healthy as its worst. A failed job keeps its alert until that job succeeds, so failures that another job's success used to cover can show up now. Open the monitor to give a job its own due time or to remove one that was renamed or retired. Scripts you installed for SQL Server on a named instance, or for Veeam Agent for Linux, may need the new version from the monitor's Setup tab.",
+        to: "/backups",
+        link: "Open Backups",
+      },
+      {
+        title: "Antivirus reports have an age",
+        body: "When a device stops reporting its antivirus, its pages say so instead of showing the last state as protected, and the Antivirus health condition raises an alert. Devices whose Defender was off before this update show as not known until their agent is updated.",
+        to: "/antivirus",
+        link: "Open Antivirus",
+      },
+      {
+        title: "Patch compliance counts only what is known",
+        body: "Security updates that Microsoft did not rate count as Important, and devices without a full search for updates in the last 30 days are listed as not known. Your percentage may be lower than before. When Windows Update or a package source does not answer, a device keeps its approvals and rejections, and its Patching tab says what happened.",
+        to: "/patching",
+        link: "Open Patching",
+      },
+      {
+        title: "Scripts read custom fields again",
+        body: "Scripts and script checks on devices with custom field values run again and get the values once the agent is updated. A secret field goes only to scripts that have its variable's name in their text. A check that could not run opens a minor alert with the reason instead of being judged.",
+        to: "/scripts",
+        link: "Open Scripts",
+      },
+      {
+        title: "NetBox 4.4.8 or later for a client's interfaces",
+        body: "A client's NetBox lists show only that client's records and no longer apply NetBox's saved filters. With a NetBox older than 4.4.8, a client's interfaces, ports, bays, inventory items, and virtual chassis are not shown until you update it, best to 4.5 or later. Test the connection to see whether yours is new enough.",
+        to: "/admin/netbox",
+        link: "Open NetBox integration",
+        admin: true,
+      },
+      {
+        title: "Remote sessions share the clipboard only with the window in front",
+        body: "With several sessions open, what you copy goes to the session you are working in, not to all of them. A copy from another program, such as a password manager, goes to each session you bring to the front, so select the right session first, then copy the password and go back to it. After you close a session you worked in, copy again for the next one. Install the new ITKJ Viewer to get this.",
+      },
+    ],
+  },
+  {
     version: "0.1.25",
     items: [
       {

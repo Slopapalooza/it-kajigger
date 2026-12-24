@@ -2,14 +2,14 @@
 // The policy's own `config` is edited here; inherited values come from the parent's merged settings.
 import { useQuery } from "@tanstack/react-query";
 import {
-  Activity, AppWindow, ArrowLeft, BellRing, CalendarClock, FileDown, Folder, Ghost, GitBranch, Globe2, Lock, Monitor, PackagePlus, RefreshCcw, Save, ScreenShare, ShieldAlert, SlidersHorizontal,
+  Activity, AppWindow, ArrowLeft, BellRing, CalendarClock, FileDown, Settings2, Folder, Ghost, GitBranch, Globe2, ListRestart, Lock, Monitor, PackagePlus, RefreshCcw, Save, ScreenShare, ShieldAlert, SlidersHorizontal,
   type LucideIcon,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, useParams, useSearchParams } from "react-router";
 import { OnlineDot } from "@/components/bits";
 import { Badge, Button, Card, cx, EmptyState, ErrorNote, Field, HelpTip, Input, Loading, MetaList, PageHeader, Select, Switch, Tabs, Textarea, useFeedback } from "@/components/ui";
-import { api, errorMessage, type List } from "@/lib/api";
+import { api, errorMessage, noPage, type List } from "@/lib/api";
 import { plural, timeAgo } from "@/lib/format";
 import { useCan, useCanWrite, useInvalidate, useMode, useScope } from "@/lib/scope";
 import { validateSchedule, type Schedule } from "../ScheduleEditor";
@@ -21,6 +21,7 @@ import AgentTraySection from "./sections/AgentTray";
 import AgentUpdateSection, { AgentUpdateIcon } from "./sections/AgentUpdate";
 import AntivirusSection from "./sections/Antivirus";
 import ConditionsSection from "./sections/Conditions";
+import ConfigurationsSection from "./sections/Configurations";
 import DesktopPreviewSection, { DesktopPreviewIcon } from "./sections/DesktopPreview";
 import FilesSection from "./sections/Files";
 import GhostShellSection from "./sections/GhostShell";
@@ -45,6 +46,7 @@ const SECTIONS: SectionDef[] = [
   { id: "scripts", label: "Scheduled scripts", icon: CalendarClock, component: ScheduledScriptsSection, list: ["scripts"] },
   { id: "software", label: "Software deployment", icon: PackagePlus, component: SoftwareSection, list: ["software", "packages"] },
   { id: "files", label: "Files", icon: FileDown, component: FilesSection, list: ["files"] },
+  { id: "configurations", label: "Configurations", icon: Settings2, component: ConfigurationsSection, list: ["configurations"] },
   { id: "third-party", label: "Third-party updates", icon: AppWindow, component: ThirdPartySection, keys: ["third_party"] },
   { id: "patching", label: "Windows updates", icon: RefreshCcw, component: PatchingSection, keys: ["patching"] },
   { id: "antivirus", label: "Antivirus", icon: ShieldAlert, component: AntivirusSection, keys: ["antivirus"] },
@@ -134,7 +136,7 @@ function Editor({ id }: { id: number }) {
   }, [data, header, parentChanged, newParent.data]);
   const parentName = header?.parent_id == null ? "" : rows.find((r) => r.id === header.parent_id)?.name ?? data?.parent_name ?? "the parent policy";
 
-  if (error) {
+  if (noPage(error, data)) {
     return (
       <>
         <BackLink to={scope.to("/policies")} />
@@ -349,6 +351,24 @@ function DevicesTab({ id, enabled, row, assignments }: {
 }) {
   const scope = useScope();
   const { single } = useMode();
+  const { toast } = useFeedback();
+  const canRun = useCan("devices.run");
+  const canManage = useCan("devices.manage");
+  const canEdit = useCan("automation.edit");
+  const [refreshing, setRefreshing] = useState(false);
+  const refreshPolicy = async () => {
+    setRefreshing(true);
+    try {
+      const r = await api.post<{ sent: number; offline: number }>(`/rmm/policies/${id}/refresh`);
+      const rest = r.offline > 0 ? ` ${plural(r.offline, "offline device")} will get it on connecting.` : "";
+      if (r.sent > 0) toast(`${plural(r.sent, "online device")} ${r.sent === 1 ? "applies" : "apply"} the policy again now.${rest}`);
+      else toast(`No device of this policy is online.${rest}`, "info");
+    } catch (e) {
+      toast(errorMessage(e), "error");
+    } finally {
+      setRefreshing(false);
+    }
+  };
   const devices = useQuery({
     queryKey: ["list", "/rmm/devices", "policy-devices", id],
     queryFn: () => api.get<List<PolicyDevice>>("/rmm/devices", { policy_id: id, limit: 25, sort: "hostname" }),
@@ -385,7 +405,17 @@ function DevicesTab({ id, enabled, row, assignments }: {
       <Card
         title="Devices it applies to"
         pad={false}
-        actions={<Link to={scope.to(`/devices?policy_id=${id}`)} className="text-[13px] font-medium text-brand-700 hover:underline">Open in the device grid</Link>}
+        actions={
+          <div className="flex items-center gap-3">
+            {enabled && (canRun || canManage || canEdit) && (
+              <>
+                <Button size="sm" icon={ListRestart} loading={refreshing} onClick={() => void refreshPolicy()}>Refresh online devices</Button>
+                <HelpTip>Changes to a policy reach online devices as soon as you save them. This has the devices apply all of it again now, for example after you fixed what a device reported: configurations run again, and BitLocker is tried without waiting.</HelpTip>
+              </>
+            )}
+            <Link to={scope.to(`/devices?policy_id=${id}`)} className="text-[13px] font-medium text-brand-700 hover:underline">Open in the device grid</Link>
+          </div>
+        }
       >
         {devices.error ? <div className="p-4"><ErrorNote error={devices.error} /></div> : devices.isLoading ? <Loading /> : (devices.data?.items.length ?? 0) === 0 ? (
           <EmptyState icon={Monitor} title="It applies to no devices" />

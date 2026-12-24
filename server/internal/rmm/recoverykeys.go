@@ -189,6 +189,7 @@ func (m *module) ingestEncryption(ctx context.Context, deviceID int64, data json
 			Message: "The agent reported a different recovery password for BitLocker key " + id[:8] + "; the stored password was kept",
 			Data:    map[string]any{"protector_id": id}})
 	}
+	m.noteEncryptionReport(ctx, deviceID)
 	return nil
 }
 

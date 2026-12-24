@@ -91,6 +91,15 @@ pub fn is_valid_env_name(s: &str) -> bool {
     b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
 }
 
+/// The environment variable of a custom field value: `KJ_FIELD_<KEY>` (the device's) or `KJ_CLIENT_FIELD_<KEY>` (its
+/// client's). Scripts cannot declare these names themselves ([`is_reserved_env_name`]).
+pub fn is_field_env_name(s: &str) -> bool {
+    ["KJ_FIELD_", "KJ_CLIENT_FIELD_"]
+        .iter()
+        .any(|p| s.strip_prefix(p).is_some_and(|key| !key.is_empty()))
+        && is_valid_env_name(s)
+}
+
 /// Variables a script may not override: they decide which programs and
 /// libraries the interpreter loads, or they are used by the agent itself.
 pub fn is_reserved_env_name(s: &str) -> bool {

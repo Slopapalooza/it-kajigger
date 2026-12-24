@@ -676,12 +676,12 @@ func (m *module) remoteOpened(r *http.Request, src reportSource, rep remoteConnR
 		// A guest session takes one viewer at a time: a connection from another address while it has one is someone
 		// else using the guest's launch link (remote_guest.go).
 		// A support session the same (remote_support.go).
-		var oneViewer, known bool
-		var conns int
+		var oneViewer, known, prompt bool
+		var conns, ttl int
 		var peerIP string
 		if err := m.a.DB.QueryRow(ctx, `select guest_link_id is not null or support_request_id is not null, cardinality(conn_ids), coalesce(peer_ip, ''),
-				$2 = any(conn_ids)
-			from remote_sessions where id = $1::text::uuid`, s.id, rep.ConnID).Scan(&oneViewer, &conns, &peerIP, &known); err != nil {
+				$2 = any(conn_ids), mode = 'prompt', ttl_seconds
+			from remote_sessions where id = $1::text::uuid`, s.id, rep.ConnID).Scan(&oneViewer, &conns, &peerIP, &known, &prompt, &ttl); err != nil {
 			return err
 		}
 		if guestSecondViewer(oneViewer, conns, peerIP, rep.IP) {
@@ -705,6 +705,12 @@ func (m *module) remoteOpened(r *http.Request, src reportSource, rep remoteConnR
 				then coalesce(nullif($4, ''), peer_ip) else coalesce(peer_ip, nullif($4, '')) end, `+rememberConn+`
 			where id = $1::text::uuid and status = $5 and (status <> 'ended' or coalesce(reconnect_until, ended_at + interval '1 hour') > now())`,
 			s.id, rep.ConnID, remoteMaxConns, rep.IP, s.status)
+		// The device's user is asked from now on. The device takes an answer only while it is armed, and part of that
+		// time went by until the viewer was open, so its time starts again: once, with the session's first connection
+		// (peer_ip is set from then on).
+		if err == nil && prompt && s.status == "launched" && peerIP == "" && rep.IP != "" {
+			m.armAgain(ctx, s.id, "launched", ttl)
+		}
 	case connKick:
 		err = m.kickRemoteConn(ctx, s, rep, "A remote control connection arrived for a session that was already over; the device is being told to close it")
 	}

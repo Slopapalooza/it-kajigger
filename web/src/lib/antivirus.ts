@@ -1,5 +1,9 @@
 // Microsoft Defender protections that can be found off, and the vocabulary of the av_enable job that turns them back
 // on (docs/agent-protocol.md section 3). Shared by the antivirus pages and the job drawer.
+import { overdueText, passive, type ReportState } from "./antivirusFacts";
+import { fmtDateTime } from "./format";
+
+export { DEFENDER_SILENT, otherProductProblems, showDefender } from "./antivirusFacts";
 
 /** Protections the agent can turn on, in the agent's order. */
 export const AV_FEATURES = [
@@ -89,29 +93,30 @@ export const avEnableResultLabel: Record<AvEnableFeatureResult["result"], string
   turned_on: "Turned on", already_on: "Already on", still_off: "Still off", not_supported: "Not possible here",
 };
 
-const passive = (status: AvStatusLike) => /passive|edr block/i.test(status.running_mode ?? "");
-
-/**
- * Whether to show Microsoft Defender's settings and actions (protections, scans, attack surface reduction rules) for
- * a device: its policy manages Defender, or Defender is a working antivirus there (real-time protection on, not in
- * passive mode), with or without another product installed. Devices protected only by another product see that
- * product instead. Other antivirus and EDR products get their own checks here as they are supported.
- */
-export function showDefender(status: AvStatusLike | null | undefined, managedByPolicy: boolean): boolean {
-  if (managedByPolicy) return true;
-  if (!status || passive(status)) return false;
-  return status.antivirus_enabled !== false && status.realtime_enabled === true;
-}
-
 /** Whether the agent's av_enable job can bring Defender back (it is not turned off by Windows or in passive mode). */
 export function defenderCanTurnOn(status: AvStatusLike | null | undefined): boolean {
   return !!status && !passive(status) && status.antivirus_enabled !== false;
 }
 
-/** Problems with the antivirus products other than Defender, for devices that do not use Defender. */
-export function otherProductProblems(others: { name: string; enabled?: boolean; up_to_date?: boolean }[] | null | undefined): string[] {
-  const list = others ?? [];
-  if (!list.some((o) => o.enabled !== false)) return ["No active antivirus"];
-  // A disabled product beside an enabled one is usually a leftover; only the working ones matter.
-  return list.filter((o) => o.enabled !== false && o.up_to_date === false).map((o) => `${o.name} is out of date`);
+/** What the server says about the age of a device's antivirus report (AvRow and DeviceDetail). */
+export type AvReportAge = {
+  av_reported_at?: string | null; av_report_overdue?: boolean; av_report_state?: ReportState; av_last_online_at?: string | null;
+  av_known_product?: string | null; av_known_product_at?: string | null;
+};
+
+/**
+ * Why the stored antivirus state no longer counts, or null when it does or another product is known. The server marks a
+ * report overdue when the next one should have arrived long ago; what the device reported then may no longer be so.
+ */
+export function overdueReport(r: AvReportAge): string | null {
+  if (!r.av_report_overdue || r.av_known_product) return null;
+  return overdueText(r.av_report_state, r.av_reported_at ? fmtDateTime(r.av_reported_at) : "");
 }
+
+/** When a known product was last seen, to follow its name. */
+export const knownProductSeen = (r: AvReportAge): string => r.av_known_product_at ? `last seen ${fmtDateTime(r.av_known_product_at)}` : "from an earlier report";
+
+/** Why the server knows a product but not whether it is on. */
+export const knownProductNote = (r: AvReportAge): string => r.av_report_overdue
+  ? "This version of the agent does not report while another product keeps Microsoft Defender off. Update the agent to see the product's state."
+  : "Windows Server does not list antivirus products. This one is in the installed software; whether it is on is not known.";

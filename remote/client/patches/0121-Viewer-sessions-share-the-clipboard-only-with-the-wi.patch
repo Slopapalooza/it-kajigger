@@ -1,0 +1,1114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 15:31:12 -0500
+Subject: [PATCH 121/123] Viewer: sessions share the clipboard only with the
+ window in front
+
+A technician with several sessions open has one clipboard. Every copy
+went to every session, and every session could replace it. Now the
+clipboard belongs to the session whose window is in front
+(src/itkj_clipboard.rs has the rules and their tests):
+
+- Text, images, files, and every other format go only to the session in
+  front, and only that session changes the technician's clipboard. A
+  copy made on the device may still arrive for 10 seconds after its
+  window went behind another program, unless something was copied on
+  this computer since.
+- A copy made in a session's window is for that session. A copy made in
+  another program goes to a session when its window comes to the front,
+  and to each further one brought to the front while it is on the
+  clipboard.
+- What a session put on the clipboard goes to no other session.
+- A paste that runs goes on when another window comes to the front or
+  other files are copied: the device reads on from the list it was given.
+
+"Sync clipboard between sessions" (off by default) stays. A copy then
+goes to the next session brought to the front, whichever session it came
+from, and no longer to sessions behind. Its English description says so.
+
+The session windows report when they come to the front and leave it,
+through a key of main_get_common_sync, so no FFI signature changed. On
+Windows the viewer also asks whether one of its windows is in front at
+all, because a busy window reports late.
+
+Support sessions follow the same rules. On Linux and macOS, files copied
+on this computer are still not offered to a device, as before.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ flutter/lib/common.dart                       |   9 +
+ flutter/lib/desktop/pages/remote_page.dart    |   7 +
+ .../lib/desktop/pages/remote_tab_page.dart    |   3 +
+ src/client.rs                                 |  10 +
+ src/client/io_loop.rs                         | 139 ++++-
+ src/clipboard.rs                              |  21 +
+ src/flutter.rs                                |  26 +
+ src/flutter_ffi.rs                            |   7 +
+ src/itkj_clipboard.rs                         | 575 ++++++++++++++++++
+ src/lang/en.rs                                |   2 +-
+ src/lib.rs                                    |   3 +
+ 11 files changed, 794 insertions(+), 8 deletions(-)
+ create mode 100644 src/itkj_clipboard.rs
+
+diff --git a/flutter/lib/common.dart b/flutter/lib/common.dart
+index b65786322..d831968be 100644
+--- a/flutter/lib/common.dart
++++ b/flutter/lib/common.dart
+@@ -3475,6 +3475,15 @@ const int _itkjDeviceNameMax = 64;
+ final _itkjUnsafeTitleChars = RegExp(r'[\u0000-\u001f\u007f-\u009f'
+     r'\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]');
+ 
++/// ITKJ Remote: reports that a window of the remote control session `sessionId`
++/// came to the front or left it. This computer's clipboard is shared with the
++/// session in front only (src/itkj_clipboard.rs).
++void itkjSessionWindow(SessionID sessionId, {required bool inFront}) {
++  if (isWeb) return;
++  final report = inFront ? 'front' : 'left';
++  bind.mainGetCommonSync(key: 'itkj-session-window:$report:$sessionId');
++}
++
+ /// ITKJ Remote: notes the device name a launch link gave for `peerId`, so its
+ /// tab and window are titled with the name instead of the bare ID. The name is
+ /// shown only: it decides nothing about the connection. Control and
+diff --git a/flutter/lib/desktop/pages/remote_page.dart b/flutter/lib/desktop/pages/remote_page.dart
+index d8fd573f7..3e14a3525 100644
+--- a/flutter/lib/desktop/pages/remote_page.dart
++++ b/flutter/lib/desktop/pages/remote_page.dart
+@@ -510,6 +510,7 @@ class _RemotePageState extends State<RemotePage>
+       _rawKeyFocusNode.unfocus();
+     }
+     stateGlobal.isFocused.value = false;
++    itkjSessionWindow(sessionId, inFront: false);
+     _syncMacOSKeyboardGrab();
+ 
+     // When window loses focus, temporarily release relative mouse mode constraints
+@@ -529,6 +530,7 @@ class _RemotePageState extends State<RemotePage>
+     }
+     if (isMacOS) stateGlobal.getInputSource(force: true);
+     stateGlobal.isFocused.value = true;
++    if (_isSelectedTab) itkjSessionWindow(sessionId, inFront: true);
+ 
+     // Normal macOS windows wait for PointerEnter or PointerDown. A focused
+     // fullscreen Space queues delayed recovery; if this window blurs again, the
+@@ -759,6 +761,8 @@ class _RemotePageState extends State<RemotePage>
+                         });
+                       }
+                       if (imageFocused) {
++                        // ITKJ Remote: a new window can miss its focus event.
++                        itkjSessionWindow(sessionId, inFront: true);
+                         _ffi.inputModel.enterOrLeave(true);
+                       } else {
+                         _ffi.inputModel.enterOrLeave(false);
+@@ -974,6 +978,9 @@ class _RemotePageState extends State<RemotePage>
+       onEnter: onEnter,
+       onExit: onExit,
+       onPointerDown: (event) {
++        // ITKJ Remote: a click brings the window to the front, also when the
++        // focus event is missing.
++        itkjSessionWindow(sessionId, inFront: true);
+         // A double check for blur status on Windows and macOS.
+         // Note: If there's an `onPointerDown` event is triggered, `_isWindowBlur` is expected being false.
+         // Sometimes the system does not send the necessary focus event to flutter. We should manually
+diff --git a/flutter/lib/desktop/pages/remote_tab_page.dart b/flutter/lib/desktop/pages/remote_tab_page.dart
+index ec22d42e6..c7e603d1d 100644
+--- a/flutter/lib/desktop/pages/remote_tab_page.dart
++++ b/flutter/lib/desktop/pages/remote_tab_page.dart
+@@ -72,6 +72,9 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
+         if (remotePage is RemotePage) {
+           final ffi = remotePage.ffi;
+           bind.setCurSessionId(sessionId: ffi.sessionId);
++          if (stateGlobal.isFocused.value) {
++            itkjSessionWindow(ffi.sessionId, inFront: true);
++          }
+         }
+         WindowController.fromWindowId(params['windowId'])
+             .setTitle(getWindowNameWithId(id));
+diff --git a/src/client.rs b/src/client.rs
+index 42b6d707a..144608a01 100644
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -2010,6 +2010,7 @@ impl Client {
+     // After all sessions are end, the loop exists.
+     //
+     // If clipboard update is detected, the text will be sent to all sessions by `send_clipboard_msg`.
++    // ITKJ Remote: to the session in front only (see `itkj_clipboard`).
+     #[cfg(not(any(target_os = "android", target_os = "ios")))]
+     fn try_start_clipboard(
+         _client_clip_ctx: Option<ClientClipboardContext>,
+@@ -2045,6 +2046,11 @@ impl Client {
+                 }
+                 match rx_cb_result.recv_timeout(Duration::from_millis(CLIPBOARD_INTERVAL)) {
+                     Ok(ClipboardEvent::Changed) => {
++                        // ITKJ Remote: whom this copy is for (see `itkj_clipboard`).
++                        #[cfg(feature = "flutter")]
++                        crate::itkj_clipboard::copied(crate::clipboard::is_set_by_session(
++                            &mut handler.ctx,
++                        ));
+                         handler.check_clipboard(true);
+                     }
+                     #[cfg(all(target_os = "linux", feature = "unix-file-copy-paste"))]
+@@ -5153,6 +5159,10 @@ pub enum Data {
+     Message(Message),
+     #[cfg(not(any(target_os = "android", target_os = "ios")))]
+     InitialClipboard(usize, Option<Message>),
++    // ITKJ Remote: the session's window came to the front, and the clipboard holds something
++    // for its device (see `itkj_clipboard`).
++    #[cfg(not(any(target_os = "android", target_os = "ios")))]
++    OfferClipboard,
+     SendFiles((i32, JobType, String, String, i32, bool, bool)),
+     RemoveDirAll((i32, String, bool, bool)),
+     ConfirmDeleteFiles((i32, i32)),
+diff --git a/src/client/io_loop.rs b/src/client/io_loop.rs
+index f4532b511..a9a0ab43c 100644
+--- a/src/client/io_loop.rs
++++ b/src/client/io_loop.rs
+@@ -103,6 +103,10 @@ pub struct Remote<T: InvokeUiSession> {
+     // formats), the only ones the device may ask for.
+     #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
+     offered_clip_formats: Vec<i32>,
++    // ITKJ Remote: whether the device was offered files before the copy that is on the
++    // clipboard now, which is for another session. It may still be reading them.
++    #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
++    offered_files_before: bool,
+     // ITKJ Remote: how many of the device's data requests were passed to this side's clipboard
+     // and not yet answered (see `handle_cliprdr_msg`).
+     clip_answers_owed: u32,
+@@ -163,6 +167,8 @@ impl<T: InvokeUiSession> Remote<T> {
+             client_conn_id: 0,
+             #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
+             offered_clip_formats: Vec::new(),
++            #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
++            offered_files_before: false,
+             clip_answers_owed: 0,
+             data_count: Arc::new(AtomicUsize::new(0)),
+             video_format: CodecFormat::Unknown,
+@@ -498,6 +504,7 @@ impl<T: InvokeUiSession> Remote<T> {
+             crate::flutter::update_text_clipboard_required();
+             #[cfg(all(feature = "flutter", feature = "unix-file-copy-paste"))]
+             crate::flutter::update_file_clipboard_required();
++            crate::itkj_clipboard::disconnected(&self.handler.get_id());
+             Client::try_stop_clipboard();
+         }
+ 
+@@ -528,6 +535,14 @@ impl<T: InvokeUiSession> Remote<T> {
+                 _ if !self.is_connected => {
+                     log::debug!("Discarding local file clipboard message before login");
+                 }
++                // ITKJ Remote: every session hears of files copied on this computer; only the
++                // one in front offers them to its device (see `itkj_clipboard`).
++                clipboard::ClipboardFile::FormatList { .. }
++                    if !crate::itkj_clipboard::offers_files_to(&self.handler.get_id()) =>
++                {
++                    self.offered_files_before |= !self.offered_clip_formats.is_empty();
++                    self.offered_clip_formats.clear();
++                }
+                 _ => {
+                     let is_stopping_allowed = clip.is_stopping_allowed();
+                     let server_file_transfer_enabled =
+@@ -762,6 +777,11 @@ impl<T: InvokeUiSession> Remote<T> {
+                 None
+             };
+             let msg_out = msg_out.filter(|_| permission_config.is_text_clipboard_required());
++            // ITKJ Remote: not what a session put there a moment ago (see `itkj_clipboard`).
++            #[cfg(feature = "flutter")]
++            let msg_out = msg_out.filter(|_| {
++                crate::itkj_clipboard::may_use_read(crate::clipboard::is_set_by_session(&mut None))
++            });
+             // Empty or failed reads must also finish the pending initial-sync attempt.
+             if let Err(err) = sender.send(Data::InitialClipboard(generation, msg_out)) {
+                 log::debug!("Failed to send initial clipboard result: {}", err);
+@@ -840,6 +860,10 @@ impl<T: InvokeUiSession> Remote<T> {
+                 if !self.handler.is_text_clipboard_required() {
+                     return true;
+                 }
++                // ITKJ Remote: only what is for this session, while it is in front.
++                if !crate::itkj_clipboard::may_send_read(&self.handler.get_id()) {
++                    return true;
++                }
+                 if generation != clipboard_listener::current_generation() {
+                     // A clipboard change or listener restart can invalidate the snapshot
+                     // without sending a live update that supersedes it.
+@@ -851,6 +875,21 @@ impl<T: InvokeUiSession> Remote<T> {
+                     allow_err!(peer.send(&msg).await);
+                 }
+             }
++            #[cfg(not(any(target_os = "android", target_os = "ios")))]
++            Data::OfferClipboard => {
++                if !self.is_connected {
++                    return true;
++                }
++                #[cfg(target_os = "windows")]
++                if crate::itkj::clipboard_offer_current() {
++                    let offer = crate::itkj_clipboard::file_offer();
++                    self.handle_local_clipboard_msg(peer, Some(offer)).await;
++                    return true;
++                }
++                if self.handler.is_text_clipboard_required() {
++                    self.start_initial_clipboard_sync();
++                }
++            }
+             Data::Message(msg) => {
+                 let msg = self.trusted_device.outgoing(msg);
+                 // The Flutter clipboard broadcast is process-wide, so a clipboard can reach this
+@@ -1867,6 +1906,17 @@ impl<T: InvokeUiSession> Remote<T> {
+                                 timeout(CLIPBOARD_INTERVAL, rx.recv()).await.ok();
+                             }
+ 
++                            // ITKJ Remote: from here on this session is one the clipboard can
++                            // be for (see `itkj_clipboard`).
++                            if !self.is_connected {
++                                let wants_current_copy =
++                                    self.handler.lc.read().unwrap().sync_init_clipboard.v;
++                                crate::itkj_clipboard::connected(
++                                    &self.handler.get_id(),
++                                    wants_current_copy,
++                                );
++                            }
++
+                             // `is_connected`` becomes true after the first PeerInfo.
+                             // Reconnects create a new Remote. Refreshes after a generation change
+                             // use a separate entry point and are not blocked by this guard.
+@@ -1927,6 +1977,7 @@ impl<T: InvokeUiSession> Remote<T> {
+                         !lc.disable_clipboard.v
+                             && !lc.view_only.v
+                             && crate::itkj::viewer_accepts_from_device(&lc, "clipboard")
++                            && crate::itkj_clipboard::shares_with(lc.get_id())
+                     };
+                     if clipboard_allowed {
+                         #[cfg(all(
+@@ -1968,6 +2019,7 @@ impl<T: InvokeUiSession> Remote<T> {
+                         !lc.disable_clipboard.v
+                             && !lc.view_only.v
+                             && crate::itkj::viewer_accepts_from_device(&lc, "clipboard")
++                            && crate::itkj_clipboard::shares_with(lc.get_id())
+                     };
+                     if clipboard_allowed {
+                         #[cfg(all(
+@@ -3030,11 +3082,14 @@ impl<T: InvokeUiSession> Remote<T> {
+             return;
+         }
+         log::debug!("handling cliprdr msg from server peer");
+-        #[cfg(feature = "flutter")]
+-        if let Some(base::message_proto::cliprdr::Union::FormatList(_)) = &clip.union {
+-            if self.client_conn_id
+-                != clipboard::get_client_conn_id(&crate::flutter::get_cur_peer_id()).unwrap_or(0)
+-            {
++        // ITKJ Remote: only the session in front changes the technician's clipboard, by putting
++        // files there or by taking them away (see `itkj_clipboard`).
++        if let Some(
++            base::message_proto::cliprdr::Union::FormatList(_)
++            | base::message_proto::cliprdr::Union::TryEmpty(_),
++        ) = &clip.union
++        {
++            if !crate::itkj_clipboard::shares_with(&self.handler.get_id()) {
+                 return;
+             }
+         }
+@@ -3065,12 +3120,20 @@ impl<T: InvokeUiSession> Remote<T> {
+             // (see `itkj::clipboard_offer_current`).
+             if !crate::itkj::clipboard_offer_current() {
+                 self.offered_clip_formats.clear();
++                self.offered_files_before = false;
+             }
+-            if !crate::itkj::viewer_answers_clipboard_request(
++            // ITKJ Remote: which files were copied is told only to the session in front; a paste
++            // that has begun goes on (see `itkj_clipboard`).
++            let answers = crate::itkj::viewer_answers_clipboard_request(
+                 file_transfer_enabled,
+                 &self.offered_clip_formats,
+                 requested,
+-            ) {
++            ) && (requested.is_none()
++                || crate::itkj_clipboard::shares_with(&self.handler.get_id()));
++            let reads_on = file_transfer_enabled
++                && self.offered_files_before
++                && crate::itkj_clipboard::reads_on(&clip);
++            if !answers && !reads_on {
+                 hbb_common::throttled_log!(
+                     std::time::Duration::from_secs(60),
+                     warn,
+@@ -3515,6 +3578,7 @@ mod tests {
+         let (fgd, fc) = (0xC0A1, 0xC0A2);
+         remote.offered_clip_formats = vec![fgd, fc];
+         crate::itkj::tests::set_clipboard_has_files(Some(true));
++        crate::itkj_clipboard::tests::put_in_front(&remote.handler.get_id());
+ 
+         // Text: never offered, so refused, and an answer arriving anyway is withheld.
+         remote.handle_cliprdr_msg(format_data_request(13), &mut peer).await;
+@@ -3538,6 +3602,67 @@ mod tests {
+         crate::itkj::tests::set_clipboard_has_files(None);
+     }
+ 
++    // ITKJ Remote: what a session behind another one copied does not reach the clipboard here.
++    #[tokio::test]
++    async fn a_clipboard_from_a_session_behind_is_dropped() {
++        let (mut remote, mut peer, _far) = remote_and_peer().await;
++        remote.is_connected = true;
++        crate::itkj_clipboard::tests::put_in_front("another device");
++        let mut one = Message::new();
++        one.set_clipboard(Clipboard::default());
++        let mut several = Message::new();
++        several.set_multi_clipboards(MultiClipboards::default());
++        for msg in [one, several] {
++            remote.initial_clipboard_pending = true;
++            let bytes = msg.write_to_bytes().unwrap();
++            remote.handle_msg_from_peer(&bytes, &mut peer).await;
++            assert!(remote.initial_clipboard_pending, "it was taken");
++        }
++    }
++
++    // ITKJ Remote: files copied on this computer are offered only to the session in front. One
++    // behind may read on from the list it was given, and learns nothing about the new files.
++    #[cfg(target_os = "windows")]
++    #[tokio::test]
++    async fn files_are_offered_only_to_the_session_in_front() {
++        let (mut remote, mut peer, mut far) = remote_and_peer().await;
++        remote.is_connected = true;
++        remote.handler.lc.write().unwrap().config.enable_file_copy_paste.v = true;
++        *remote.handler.server_file_transfer_enabled.write().unwrap() = true;
++        *remote.handler.server_keyboard_enabled.write().unwrap() = true;
++        crate::itkj::tests::set_clipboard_has_files(Some(true));
++        let id = remote.handler.get_id();
++        let offer = || Some(crate::itkj_clipboard::file_offer());
++        let read_on = |clip_data_id| {
++            crate::clipboard_file::clip_2_msg(clipboard::ClipboardFile::FileContentsRequest {
++                stream_id: 1,
++                list_index: 0,
++                dw_flags: 2,
++                n_position_low: 0,
++                n_position_high: 0,
++                cb_requested: 4096,
++                have_clip_data_id: true,
++                clip_data_id,
++            })
++            .take_cliprdr()
++        };
++
++        crate::itkj_clipboard::tests::put_in_front(&id);
++        remote.handle_local_clipboard_msg(&mut peer, offer()).await;
++        assert!(arrives(&mut far).await, "the session in front got no offer");
++        let format = remote.offered_clip_formats[0];
++
++        crate::itkj_clipboard::tests::put_in_front("another device");
++        remote.handle_cliprdr_msg(format_data_request(format), &mut peer).await;
++        assert_eq!(remote.clip_answers_owed, 0, "a session behind was told which files");
++        remote.handle_local_clipboard_msg(&mut peer, offer()).await;
++        assert!(!arrives(&mut far).await, "a session behind was offered files");
++        assert!(remote.offered_clip_formats.is_empty());
++        remote.handle_cliprdr_msg(read_on(77), &mut peer).await;
++        assert_eq!(remote.clip_answers_owed, 1, "a paste that runs was ended");
++        crate::itkj::tests::set_clipboard_has_files(None);
++    }
++
+     #[tokio::test]
+     async fn manual_fps_update_allows_the_same_automatic_limit_again() {
+         let (mut remote, mut peer, mut far) = remote_and_peer().await;
+diff --git a/src/clipboard.rs b/src/clipboard.rs
+index 78136a852..5206e6ff3 100644
+--- a/src/clipboard.rs
++++ b/src/clipboard.rs
+@@ -81,6 +81,27 @@ pub fn check_clipboard(
+     Some(msg)
+ }
+ 
++/// ITKJ Remote: whether a session put there what is on the clipboard now (the owner mark
++/// `append_owner_marker` leaves; files from a device carry none).
++#[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
++pub fn is_set_by_session(ctx: &mut Option<ClipboardContext>) -> bool {
++    if ctx.is_none() {
++        *ctx = ClipboardContext::new().ok();
++    }
++    let Some(ctx) = ctx.as_mut() else {
++        return false;
++    };
++    let _lock = ARBOARD_MTX.lock().unwrap();
++    // `get_formats` logs why it failed.
++    ctx.get_formats(&[ClipboardFormat::Special(RUSTDESK_CLIPBOARD_OWNER_FORMAT)])
++        .map_or(false, |data| {
++            data.iter().any(|c| {
++                matches!(c, ClipboardData::Special((s, d))
++                    if s == RUSTDESK_CLIPBOARD_OWNER_FORMAT && ClipboardSide::Client.is_owner(d))
++            })
++        })
++}
++
+ #[cfg(target_os = "linux")]
+ pub fn peek_clipboard(
+     ctx: &mut Option<ClipboardContext>,
+diff --git a/src/flutter.rs b/src/flutter.rs
+index f2e3651ef..bbd6a8e5e 100644
+--- a/src/flutter.rs
++++ b/src/flutter.rs
+@@ -1497,6 +1497,10 @@ fn send_clipboard_msg_impl(msg: Message, _is_file: bool, except_session_id: Opti
+                 continue;
+             }
+         }
++        // ITKJ Remote: only the session in front takes part (see `itkj_clipboard`).
++        if !crate::itkj_clipboard::copy_goes_to(&s.get_id()) {
++            continue;
++        }
+         #[cfg(feature = "unix-file-copy-paste")]
+         if _is_file {
+             if crate::is_support_file_copy_paste_num(s.lc.read().unwrap().version)
+@@ -1702,6 +1706,28 @@ pub fn set_cur_session_id(session_id: SessionID) {
+     }
+ }
+ 
++/// ITKJ Remote: a window of the remote control session `session_id` came to the front, or left it.
++/// `report` is `front:<session ID>` or `left:<session ID>` (see `itkj_clipboard`).
++#[cfg(not(any(target_os = "android", target_os = "ios")))]
++pub fn session_window(report: &str) {
++    let Some((what, session_id)) = report.split_once(':') else {
++        return;
++    };
++    let Ok(session_id) = SessionID::parse_str(session_id) else {
++        return;
++    };
++    if what != "front" {
++        crate::itkj_clipboard::window_left(session_id);
++        return;
++    }
++    let session = sessions::get_session_by_session_id(&session_id).filter(|s| s.is_default());
++    if let Some(session) = session {
++        if crate::itkj_clipboard::window_in_front(session_id, &session.get_id()) {
++            session.send(Data::OfferClipboard);
++        }
++    }
++}
++
+ #[inline]
+ fn serialize_resolutions(resolutions: &Vec<Resolution>) -> String {
+     #[derive(Debug, serde::Serialize)]
+diff --git a/src/flutter_ffi.rs b/src/flutter_ffi.rs
+index 26b743ad5..51ee5f3a9 100644
+--- a/src/flutter_ffi.rs
++++ b/src/flutter_ffi.rs
+@@ -308,6 +308,7 @@ pub fn will_session_close_close_session(session_id: SessionID) -> SyncReturn<boo
+ pub fn session_close(session_id: SessionID) {
+     if let Some(session) = sessions::remove_session_by_session_id(&session_id) {
+         crate::keyboard::shortcuts::clear_session_state(&session_id);
++        crate::itkj_clipboard::window_left(session_id);
+         // `release_remote_keys` is not required for mobile platforms in common cases.
+         // But we still call it to make the code more stable.
+         #[cfg(any(target_os = "android", target_os = "ios"))]
+@@ -2849,6 +2850,12 @@ pub fn main_get_common_sync(key: String) -> SyncReturn<String> {
+     if let Some(answer) = crate::itkj_support::common_sync(&key) {
+         return SyncReturn(answer);
+     }
++    // ITKJ Remote: a session's window came to the front, or left it.
++    #[cfg(not(any(target_os = "android", target_os = "ios")))]
++    if let Some(report) = key.strip_prefix(crate::itkj_clipboard::SESSION_WINDOW_KEY_PREFIX) {
++        crate::flutter::session_window(report);
++        return SyncReturn("".to_owned());
++    }
+     // ITKJ Remote: whether to try again after a connected session dropped.
+     if let Some(args) = key.strip_prefix(crate::itkj::RETRY_AFTER_DROP_KEY_PREFIX) {
+         let (title, text) = args.split_once('\n').unwrap_or((args, ""));
+diff --git a/src/itkj_clipboard.rs b/src/itkj_clipboard.rs
+new file mode 100644
+index 000000000..74292f3b9
+--- /dev/null
++++ b/src/itkj_clipboard.rs
+@@ -0,0 +1,575 @@
++//! ITKJ Remote, viewer: which session shares the technician's clipboard.
++//!
++//! The technician has one clipboard and may have several sessions open, each to a device of
++//! another company. Upstream sends every copy to every session and takes the clipboard from any
++//! of them. Here the clipboard belongs to the session whose window is in front:
++//!
++//! 1. Text, images, files, and every other format go only to the session in front.
++//! 2. A copy made while a session's window is in front is for that session. The next session
++//!    that comes to the front does not get it.
++//! 3. A copy made while no session's window is in front (in a browser, in Explorer) goes to a
++//!    session when its window comes to the front. While it is on the clipboard, that is every
++//!    session the technician brings to the front, so that one copy can be pasted on several
++//!    devices in turn, and so that a copy still arrives when another tab was in front first.
++//! 4. Only the session in front changes the technician's clipboard. When its window goes behind
++//!    another program, a copy made on the device just before may still arrive for `LATE_COPY`,
++//!    unless something was copied on this computer in the meantime.
++//! 5. What a session put on the technician's clipboard goes to no other session.
++//! 6. A device may ask what the copied files are only while its session is in front, or as long
++//!    after that as rule 4 says. A paste it has begun goes on: it may read on from a file list it
++//!    was given.
++//!
++//! The viewer's option "Sync clipboard between sessions" (off by default) lifts rules 2 and 5: a
++//! copy then goes to every session the technician brings to the front, whichever session it was
++//! made for or came from. It never sends anything to a session behind.
++//!
++//! The front is what the session windows report (`flutter::session_window`). Windows is asked as
++//! well whether a window of this program is in front at all, because a busy window reports late.
++//! A copy made before a session connected is not sent to it unless its own option asks for the
++//! clipboard at the start, as upstream does. Support sessions are sessions like any other.
++
++use std::{
++    collections::HashMap,
++    sync::Mutex,
++    time::{Duration, Instant},
++};
++use uuid::Uuid;
++
++/// `main_get_common_sync` key a session's window reports with, `itkj-session-window:front:<UI
++/// session ID>` when it came to the front and `itkj-session-window:left:<UI session ID>` when it
++/// left it.
++pub const SESSION_WINDOW_KEY_PREFIX: &str = "itkj-session-window:";
++
++/// How long a copy made on a device may take to arrive after its window left the front.
++const LATE_COPY: Duration = Duration::from_secs(10);
++
++/// Off where no window reports to be in front: the mobile apps and the old Sciter interface,
++/// which has one session in each process.
++const ENABLED: bool = cfg!(all(
++    feature = "flutter",
++    not(any(target_os = "android", target_os = "ios"))
++));
++
++/// Whom the copy on the clipboard is for.
++#[derive(Default, Debug, Clone, PartialEq)]
++enum CopyFor {
++    /// Made while no session was in front: any session that comes to the front.
++    #[default]
++    NextInFront,
++    /// The session with this device.
++    Device(String),
++    /// A session put it there: its device has it already.
++    Nobody,
++}
++
++/// Devices are named by their session's peer ID (`Session::get_id`).
++#[derive(Default)]
++struct Sharing {
++    // The UI session whose window is in front, and its device. Two windows can show one device.
++    front: Option<(Uuid, String)>,
++    // The device whose window was in front last, and when it left.
++    left: Option<(String, Instant)>,
++    // Something was copied in another program since a session's window came to the front last.
++    copied_behind: bool,
++    // Counts the changes of the clipboard.
++    copy: u64,
++    copy_for: CopyFor,
++    // The connected devices, each with the newest copy that was sent to it or that it is not
++    // to get because it was made earlier. None: it is to get whatever is on the clipboard.
++    has: HashMap<String, Option<u64>>,
++}
++
++impl Sharing {
++    fn window_in_front(&mut self, window: Uuid, device: &str) {
++        self.front = Some((window, device.to_owned()));
++        self.left = None;
++        self.copied_behind = false;
++    }
++
++    fn window_left(&mut self, window: Uuid, now: Instant) {
++        if self.front.as_ref().map_or(false, |(w, _)| *w == window) {
++            self.left = self.front.take().map(|(_, device)| (device, now));
++        }
++    }
++
++    fn connected(&mut self, device: &str, wants_current_copy: bool) {
++        let has = (!wants_current_copy).then_some(self.copy);
++        self.has.insert(device.to_owned(), has);
++    }
++
++    fn disconnected(&mut self, device: &str) {
++        self.has.remove(device);
++    }
++
++    fn in_front(&self, device: &str) -> bool {
++        self.front.as_ref().map_or(false, |(_, d)| d == device)
++    }
++
++    /// The clipboard changed. `from_session`: a session put the new content there.
++    fn copied(&mut self, from_session: bool, program_in_front: bool) {
++        self.copy += 1;
++        let front = self.front.as_ref().map(|(_, device)| device.clone());
++        // The device that has this copy already, or gets it at once.
++        let device = if from_session {
++            self.copy_for = CopyFor::Nobody;
++            front.or_else(|| self.left.as_ref().map(|(device, _)| device.clone()))
++        } else {
++            let front = front.filter(|_| program_in_front);
++            self.copied_behind |= front.is_none();
++            self.copy_for = front.clone().map_or(CopyFor::NextInFront, CopyFor::Device);
++            front
++        };
++        if let Some(has) = device.and_then(|device| self.has.get_mut(&device)) {
++            *has = Some(self.copy);
++        }
++    }
++
++    /// Whether the copy just made goes to `device` at once.
++    fn goes_to(&self, device: &str) -> bool {
++        self.in_front(device) && matches!(&self.copy_for, CopyFor::Device(d) if d == device)
++    }
++
++    /// The copy just made was not sent to `device`: it is still owed to it, if it is for it.
++    fn not_sent(&mut self, device: &str) {
++        if let Some(has) = self.has.get_mut(device) {
++            *has = None;
++        }
++    }
++
++    fn is_for(&self, device: &str, sync_sessions: bool) -> bool {
++        sync_sessions
++            || match &self.copy_for {
++                CopyFor::NextInFront => true,
++                CopyFor::Device(d) => d == device,
++                CopyFor::Nobody => false,
++            }
++    }
++
++    /// Whether `device`, in front, is still to get what is on the clipboard. It counts as sent
++    /// then.
++    fn take_owed(&mut self, device: &str, sync_sessions: bool) -> bool {
++        let for_device = self.in_front(device) && self.is_for(device, sync_sessions);
++        match self.has.get_mut(device) {
++            Some(has) if for_device && *has != Some(self.copy) => {
++                *has = Some(self.copy);
++                true
++            }
++            _ => false,
++        }
++    }
++
++    /// Whether the content just read from the clipboard may go to `device` now. If not, it is
++    /// still owed to it.
++    fn may_send_read(&mut self, device: &str, program_in_front: bool, sync_sessions: bool) -> bool {
++        let may = program_in_front && self.in_front(device) && self.is_for(device, sync_sessions);
++        if let Some(has) = self.has.get_mut(device) {
++            *has = may.then_some(self.copy);
++        }
++        may
++    }
++
++    /// Whether `device` takes part: its session is in front, or was until just now.
++    fn shares_with(&self, device: &str, now: Instant) -> bool {
++        !self.copied_behind
++            && match (&self.front, &self.left) {
++                (Some((_, front)), _) => front == device,
++                (None, Some((left, at))) => {
++                    left == device && now.saturating_duration_since(*at) <= LATE_COPY
++                }
++                (None, None) => false,
++            }
++    }
++}
++
++#[cfg(not(test))]
++fn with<R>(f: impl FnOnce(&mut Sharing) -> R) -> R {
++    lazy_static::lazy_static! {
++        static ref SHARING: Mutex<Sharing> = Default::default();
++    }
++    f(&mut SHARING.lock().unwrap())
++}
++
++// Tests run side by side in one process: each thread has its own.
++#[cfg(test)]
++fn with<R>(f: impl FnOnce(&mut Sharing) -> R) -> R {
++    thread_local! {
++        static SHARING: Mutex<Sharing> = Default::default();
++    }
++    SHARING.with(|sharing| f(&mut sharing.lock().unwrap()))
++}
++
++/// Whether the window in front belongs to this program.
++fn program_in_front() -> bool {
++    #[cfg(all(windows, not(test)))]
++    return unsafe {
++        use winapi::um::winuser::{GetForegroundWindow, GetWindowThreadProcessId};
++        let window = GetForegroundWindow();
++        let mut process = 0;
++        !window.is_null()
++            && GetWindowThreadProcessId(window, &mut process) != 0
++            && process == std::process::id()
++    };
++    #[cfg(not(all(windows, not(test))))]
++    return true;
++}
++
++fn sync_sessions() -> bool {
++    #[cfg(all(
++        feature = "flutter",
++        not(test),
++        not(any(target_os = "android", target_os = "ios"))
++    ))]
++    return crate::clipboard::is_sync_clipboard_between_sessions_enabled();
++    #[cfg(not(all(
++        feature = "flutter",
++        not(test),
++        not(any(target_os = "android", target_os = "ios"))
++    )))]
++    return false;
++}
++
++/// The window `window` of the session with `device` came to the front. Returns whether the
++/// device is to get what is on the clipboard now (`Data::OfferClipboard`).
++pub fn window_in_front(window: Uuid, device: &str) -> bool {
++    // It may have left the front again since it reported.
++    if !program_in_front() {
++        return false;
++    }
++    let sync_sessions = sync_sessions();
++    with(|s| {
++        s.window_in_front(window, device);
++        s.take_owed(device, sync_sessions)
++    })
++}
++
++/// The window `window` is no longer in front.
++pub fn window_left(window: Uuid) {
++    with(|s| s.window_left(window, Instant::now()));
++}
++
++/// The session with `device` has logged in. `wants_current_copy`: its option asks for what is
++/// on the clipboard already.
++pub fn connected(device: &str, wants_current_copy: bool) {
++    with(|s| s.connected(device, wants_current_copy));
++}
++
++/// The session with `device` has ended or dropped.
++pub fn disconnected(device: &str) {
++    with(|s| s.disconnected(device));
++}
++
++/// The clipboard changed, to something a session put there (`from_session`) or not.
++pub fn copied(from_session: bool) {
++    let program_in_front = program_in_front();
++    with(|s| s.copied(from_session, program_in_front));
++}
++
++/// Whether the files just copied are offered to `device` at once. If not, they are when its
++/// window comes to the front, should they be for it.
++pub fn offers_files_to(device: &str) -> bool {
++    let program_in_front = program_in_front();
++    !ENABLED
++        || with(|s| {
++            let offers = program_in_front && s.in_front(device);
++            if !offers {
++                s.not_sent(device);
++            }
++            offers
++        })
++}
++
++/// Whether the copy just made (`copied`) goes to `device` at once.
++pub fn copy_goes_to(device: &str) -> bool {
++    !ENABLED || with(|s| s.goes_to(device))
++}
++
++/// Whether what was just read from the clipboard may be sent at all. A session can have put it
++/// there so recently that `copied` was not called for it yet (rule 5).
++pub fn may_use_read(from_session: bool) -> bool {
++    !ENABLED || !from_session || sync_sessions() || with(|s| s.copy_for != CopyFor::NextInFront)
++}
++
++/// Whether content read from the clipboard for `device` may go out now (rules 1 to 3).
++pub fn may_send_read(device: &str) -> bool {
++    let (program_in_front, sync_sessions) = (program_in_front(), sync_sessions());
++    !ENABLED || with(|s| s.may_send_read(device, program_in_front, sync_sessions))
++}
++
++/// Whether the viewer takes the clipboard `device` sends (rule 4), and tells it which files were
++/// copied (rule 6).
++pub fn shares_with(device: &str) -> bool {
++    !ENABLED || with(|s| s.shares_with(device, Instant::now()))
++}
++
++/// Whether the device's request reads on from a file list it was given earlier (rule 6). The
++/// clipboard code looks the list up by its ID and serves only lists that went to the same
++/// connection. Without an ID the request is for the files copied last, whoever they are for.
++#[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
++pub fn reads_on(request: &clipboard::ClipboardFile) -> bool {
++    matches!(
++        request,
++        clipboard::ClipboardFile::FileContentsRequest {
++            have_clip_data_id: true,
++            clip_data_id,
++            ..
++        } if *clip_data_id != 0
++    )
++}
++
++/// The offer of the files on the clipboard: the two formats the clipboard code itself offers
++/// when files are copied (`cliprdr_send_format_list`).
++#[cfg(windows)]
++pub fn file_offer() -> clipboard::ClipboardFile {
++    let format_list = ["FileGroupDescriptorW", "FileContents"]
++        .iter()
++        .map(|name| {
++            let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
++            let id = unsafe { winapi::um::winuser::RegisterClipboardFormatW(wide.as_ptr()) };
++            (id as i32, name.to_string())
++        })
++        .collect();
++    clipboard::ClipboardFile::FormatList { format_list }
++}
++
++#[cfg(test)]
++pub(crate) mod tests {
++    use super::*;
++
++    const A: &str = "111111111@a.example";
++    const B: &str = "222222222@b.example";
++
++    /// Two connected sessions, A in window 1 and B in window 2, neither in front.
++    fn two_sessions() -> Sharing {
++        let mut s = Sharing::default();
++        s.connected(A, false);
++        s.connected(B, false);
++        s
++    }
++
++    fn window(n: u128) -> Uuid {
++        Uuid::from_u128(n)
++    }
++
++    /// Brings the session with `device` to the front on this thread, connected.
++    #[cfg(feature = "flutter")]
++    pub(crate) fn put_in_front(device: &str) {
++        connected(device, false);
++        window_in_front(window(1), device);
++    }
++
++    #[test]
++    fn a_copy_made_in_a_session_window_is_for_that_session_only() {
++        let mut s = two_sessions();
++        s.window_in_front(window(1), A);
++        s.copied(false, true);
++        assert!(s.goes_to(A));
++        assert!(!s.goes_to(B));
++
++        s.window_in_front(window(2), B);
++        assert!(
++            !s.take_owed(B, false),
++            "the next session in front got the copy made for A"
++        );
++        assert!(!s.may_send_read(B, true, false));
++        assert!(
++            s.take_owed(B, true),
++            "the option to sync sessions had no effect"
++        );
++    }
++
++    #[test]
++    fn a_copy_made_in_another_program_goes_to_a_session_that_comes_to_the_front() {
++        let mut s = two_sessions();
++        s.window_in_front(window(1), A);
++        s.window_left(window(1), Instant::now());
++        s.copied(false, false);
++        assert!(!s.goes_to(A) && !s.goes_to(B), "sent to a session behind");
++        assert!(!s.take_owed(A, true), "sent to a session behind");
++
++        // Tab B was selected in the viewer's window; the technician goes on to tab A.
++        s.window_in_front(window(2), B);
++        assert!(s.take_owed(B, false));
++        assert!(!s.take_owed(B, false), "sent twice");
++        s.window_in_front(window(1), A);
++        assert!(s.take_owed(A, false));
++    }
++
++    #[test]
++    fn a_window_that_reports_late_does_not_get_the_copy_at_once() {
++        let mut s = two_sessions();
++        s.window_in_front(window(1), A);
++        // The browser is in front already, the session's window has not said so yet.
++        s.copied(false, false);
++        assert_eq!(s.copy_for, CopyFor::NextInFront);
++        assert!(!s.may_send_read(A, false, false));
++        assert!(
++            !s.shares_with(A, Instant::now()),
++            "it replaced what was just copied"
++        );
++        s.window_left(window(1), Instant::now());
++        assert!(
++            !s.shares_with(A, Instant::now()),
++            "it replaced what was just copied"
++        );
++        s.window_in_front(window(2), B);
++        assert!(s.take_owed(B, false));
++    }
++
++    #[test]
++    fn content_that_was_not_sent_after_all_is_sent_the_next_time() {
++        let mut s = two_sessions();
++        s.copied(false, false);
++        s.window_in_front(window(1), A);
++        assert!(s.take_owed(A, false));
++        s.window_in_front(window(2), B);
++        assert!(!s.may_send_read(A, true, false), "A was no longer in front");
++        s.window_in_front(window(1), A);
++        assert!(s.take_owed(A, false));
++        assert!(s.may_send_read(A, true, false));
++    }
++
++    #[test]
++    fn only_the_session_in_front_changes_the_clipboard() {
++        let mut s = two_sessions();
++        let now = Instant::now();
++        assert!(!s.shares_with(A, now));
++        s.window_in_front(window(1), A);
++        assert!(s.shares_with(A, now));
++        assert!(!s.shares_with(B, now));
++        s.window_in_front(window(2), B);
++        assert!(!s.shares_with(A, now), "a session behind another one");
++        assert!(s.shares_with(B, now));
++    }
++
++    #[test]
++    fn a_copy_on_the_device_may_arrive_just_after_its_window_left() {
++        let mut s = two_sessions();
++        let left = Instant::now();
++        s.window_in_front(window(1), A);
++        s.window_left(window(1), left);
++        assert!(s.shares_with(A, left + Duration::from_secs(1)));
++        assert!(!s.shares_with(B, left + Duration::from_secs(1)));
++        // The clipboard changes to what A sent. That is no copy made on this computer.
++        s.copied(true, false);
++        assert!(s.shares_with(A, left + LATE_COPY));
++        assert!(!s.shares_with(A, left + LATE_COPY + Duration::from_secs(1)));
++
++        // Something copied on this computer is not replaced.
++        s.window_in_front(window(1), A);
++        s.window_left(window(1), left);
++        s.copied(false, false);
++        assert!(!s.shares_with(A, left + Duration::from_secs(1)));
++    }
++
++    #[test]
++    fn what_a_device_copied_is_not_sent_on() {
++        let mut s = two_sessions();
++        s.window_in_front(window(1), A);
++        s.copied(true, true);
++        assert!(!s.goes_to(A) && !s.goes_to(B));
++        s.window_in_front(window(2), B);
++        assert!(!s.take_owed(B, false));
++        assert!(!s.may_send_read(B, true, false));
++
++        // With the option to sync sessions, B gets it now, and A does not get its own copy back.
++        assert!(s.take_owed(B, true));
++        s.window_in_front(window(1), A);
++        assert!(!s.take_owed(A, true));
++    }
++
++    #[test]
++    fn two_windows_of_one_device_are_one_session() {
++        let mut s = two_sessions();
++        s.window_in_front(window(1), A);
++        s.window_in_front(window(3), A);
++        // The first window's report comes last.
++        s.window_left(window(1), Instant::now());
++        assert!(s.in_front(A));
++        s.copied(false, true);
++        assert!(s.goes_to(A));
++    }
++
++    #[test]
++    fn a_session_gets_what_was_copied_before_it_connected_only_when_asked_for() {
++        let mut s = Sharing::default();
++        s.copied(false, false);
++        s.window_in_front(window(1), A);
++        assert!(!s.take_owed(A, false), "not connected yet");
++        s.connected(A, false);
++        assert!(!s.take_owed(A, false));
++
++        // Asked for, but another window is in front when it connects.
++        s.connected(B, true);
++        assert!(!s.may_send_read(B, true, false));
++        s.window_in_front(window(2), B);
++        assert!(s.take_owed(B, false));
++    }
++
++    #[test]
++    fn files_that_were_not_offered_are_when_the_window_comes_to_the_front() {
++        let mut s = two_sessions();
++        s.window_in_front(window(1), A);
++        // Copied in Explorer; both sessions hear of it, before or after `copied`.
++        s.not_sent(A);
++        s.copied(false, false);
++        s.not_sent(B);
++        s.window_left(window(1), Instant::now());
++        s.window_in_front(window(1), A);
++        assert!(s.take_owed(A, false));
++        // Copied in A's window: B is not offered them later.
++        s.copied(false, true);
++        s.not_sent(B);
++        s.window_in_front(window(2), B);
++        assert!(!s.take_owed(B, false));
++    }
++
++    #[test]
++    fn a_session_that_ended_gets_and_gives_nothing() {
++        let mut s = two_sessions();
++        s.copied(false, false);
++        s.window_in_front(window(1), A);
++        s.disconnected(A);
++        assert!(!s.take_owed(A, true));
++        // Its window was closed while it was in front.
++        s.window_left(window(1), Instant::now());
++        s.copied(false, true);
++        s.window_in_front(window(2), B);
++        assert!(s.take_owed(B, false));
++    }
++
++    #[cfg(windows)]
++    #[test]
++    fn only_a_request_that_names_its_file_list_reads_on() {
++        let request =
++            |have_clip_data_id, clip_data_id| clipboard::ClipboardFile::FileContentsRequest {
++                stream_id: 1,
++                list_index: 0,
++                dw_flags: 2,
++                n_position_low: 0,
++                n_position_high: 0,
++                cb_requested: 4096,
++                have_clip_data_id,
++                clip_data_id,
++            };
++        assert!(reads_on(&request(true, 77)));
++        assert!(!reads_on(&request(true, 0)));
++        assert!(!reads_on(&request(false, 77)));
++        assert!(!reads_on(&clipboard::ClipboardFile::FormatDataRequest {
++            requested_format_id: 77,
++        }));
++    }
++
++    #[cfg(windows)]
++    #[test]
++    fn the_file_offer_names_the_formats_windows_knows() {
++        let clipboard::ClipboardFile::FormatList { format_list } = file_offer() else {
++            panic!("not a format list");
++        };
++        assert_eq!(format_list.len(), 2);
++        assert_eq!(format_list[0].1, "FileGroupDescriptorW");
++        assert_eq!(format_list[1].1, "FileContents");
++        assert!(format_list
++            .iter()
++            .all(|(id, _)| (0xC000..=0xFFFF).contains(id)));
++    }
++}
+diff --git a/src/lang/en.rs b/src/lang/en.rs
+index acf86b971..a3c4d81fc 100644
+--- a/src/lang/en.rs
++++ b/src/lang/en.rs
+@@ -274,7 +274,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
+         ("id_whitelist_caveat_tip", "The ID is reported by the connecting client. This whitelist reduces exposure and does not replace the password or 2FA."),
+         ("whitelist_cidr_tip", "CIDR notation is supported, e.g. 192.168.1.0/24"),
+         ("Your ip is blocked by the peer", "Your IP is blocked by the peer"),
+-        ("sync-clipboard-between-sessions-tip", "Text or images copied in one remote session are also sent to the clipboard of your other connected sessions."),
++        ("sync-clipboard-between-sessions-tip", "What you copy in one remote session is also sent to the next session you bring to the front."),
+         ("terminal-clipboard-write-tip", "An app in the terminal wants to copy text to this device's clipboard. If granted, this permission applies to terminal apps in all connections until you turn it off in Settings. Manual copy and paste are unaffected."),
+         ("port-forward-mux-tip", "Carry every connection of a port-forward mapping over a single connection to the peer, instead of connecting and logging in again for each one."),
+         ("relay-fallback-delay-tip", "How long a relay connection that is already up waits for the direct WebRTC connection before it is used instead. Raise it to give a slow direct connection more time to win; lower it to settle on the relay sooner on networks where a direct connection cannot be made. Leave empty for the default of 2.5 seconds."),
+diff --git a/src/lib.rs b/src/lib.rs
+index c81c50f91..34a3fbf97 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -24,6 +24,9 @@ pub mod common;
+ /// cbindgen:ignore
+ pub mod itkj;
+ /// cbindgen:ignore
++// ITKJ Remote: which session shares the technician's clipboard.
++pub mod itkj_clipboard;
++/// cbindgen:ignore
+ // ITKJ Remote Support (ITKJ_FLAVOR=support).
+ #[cfg(not(any(target_os = "android", target_os = "ios")))]
+ pub mod itkj_support;

@@ -48,7 +48,7 @@ forward DCT comes from mozjpeg, so the helper is based in part on the work of th
 
 ```
 itkj-agent install --server <url> --deploy <deployment ID>     (or --token <kje_...>)
-itkj-agent uninstall
+itkj-agent uninstall [--forget]
 itkj-agent service
 itkj-agent run [--server <url>] [--deploy <ID> | --token <kje_...>] [--data-dir <dir>] [--safe]
 itkj-agent status [--data-dir <dir>]
@@ -62,9 +62,16 @@ itkj-agent collect <system|software|patches|antivirus|threats|encryption|metrics
   on failure); registers the tray under `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run`; and starts the
   service. `--deploy` takes the deployment ID of the client or folder the device joins (Add device in the web app);
   `--token` an enrollment token from before deployment IDs. A refused ID or token stops the installation; a server
-  that cannot be reached does not (the service keeps trying).
+  that cannot be reached does not (the service keeps trying). Over an installation for the same server it proves with
+  that installation's device key that this is the same device; without a proof a technician has to accept the computer
+  on the device's page, and `install` says so (protocol section 1.1).
 - `uninstall` (elevated) reverses all of it and releases network isolation if it is active. It finishes from a copy
-  of the agent in `%ProgramFiles%\ITKJ` (`itkj-uninstall-<random>.exe`, deleted at the next restart).
+  of the agent in `%ProgramFiles%\ITKJ` (`itkj-uninstall-<random>.exe`, deleted at the next restart). It tells
+  the server, which ends the device's key, and leaves the key in `reinstall.json`: for 30 days it proves that a new
+  installation is the same device, and the server accepts it for nothing else. The next installation deletes the file;
+  without one the file stays, and after 30 days the key in it is worth nothing. If the server does not confirm, no file
+  is left. With `--forget` it leaves no file and does not call the server: use that before the computer becomes a disk
+  image or goes to someone else.
 - `service` is what the service manager runs. It is not meant to be started by hand.
 - `run` runs the agent in a terminal until Ctrl+C. `--server` and `--deploy` (or `--token`) are only needed the
   first time for a data directory.
@@ -114,7 +121,8 @@ which the tray honors too; both are for development).
 
 | Path | Contents | Access |
 |---|---|---|
-| `agent.json` | Server URL, device id, device key, and the client's deployment ID (or, until the server sends that, an enrollment token). The device key and the token are encrypted with DPAPI in machine scope. | SYSTEM, Administrators |
+| `agent.json` | Server URL, device id, device key, and the client's deployment ID (or, until the server sends that, an enrollment token), and up to three earlier device keys as proof for a later enrollment. The keys and the token are encrypted with DPAPI in machine scope. | SYSTEM, Administrators |
+| `reinstall.json` | Only after `uninstall`: the device's key, encrypted the same way. For 30 days from the uninstall the server takes it as proof that a new installation on this computer is the same device, and for nothing else. The next installation that completes deletes the file; nothing else does. | SYSTEM, Administrators |
 | `policy.json` | The last policy the server sent, as received. | SYSTEM, Administrators |
 | `state.json` | Bookkeeping: reported threats, triggered conditions, last version, when Defender settings were applied. | SYSTEM, Administrators |
 | `runtime-status.json` | Connection state, and the last policy the agent refused, for `status`. | SYSTEM, Administrators |
@@ -150,6 +158,7 @@ and becomes SYSTEM's. `uninstall` removes data folders an earlier install moved 
 
 ## How it is put together
 
+- `config` keeps `agent.json`, and `reinstall` gathers the keys an installation proves with.
 - `session` enrolls when there is no device key, connects the WebSocket, and reconnects with backoff
   (2 seconds doubling to 5 minutes, with jitter). The connection is closed when no frame arrives for three
   heartbeat intervals. While approval is pending only heartbeats and `system` inventory are sent, and jobs

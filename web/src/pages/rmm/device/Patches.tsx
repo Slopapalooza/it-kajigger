@@ -1,6 +1,6 @@
 // Patching tab: every Windows and third-party update the device needs or has, with the same columns, badges, and
 // actions as the Patching page, plus the device's install windows.
-import { Check, Download, RefreshCcw, RotateCcw, ScanSearch, X } from "lucide-react";
+import { Check, Download, RefreshCcw, RotateCcw, ScanSearch, TriangleAlert, X } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { Link } from "react-router";
 import { SoftwareName } from "@/components/SoftwareIcon";
@@ -10,10 +10,12 @@ import { fmtBytes, fmtDate, plural } from "@/lib/format";
 import { useCan, useScope } from "@/lib/scope";
 import { describeSchedule } from "@/pages/automation/ScheduleEditor";
 import { decidePatches, errorMessage } from "../actions";
+import { ChocoProblem, useChocoProblem } from "../ChocoProblem";
 import { useAll, useLocalList, useParam } from "../lists";
-import { Ago, Chips, dash, LabelBadge } from "../parts";
+import { Ago, Banner, Chips, dash, LabelBadge, SeverityBadge } from "../parts";
+import { scanNotices, updatesKnown } from "../patchScans";
 import {
-  autoApproveNote, autoApproveTip, decidedBy, failedTriesNote, OPTIONAL_ONE, PATCH_STATUS_HELP, PATCH_STATUSES, patchActionLabel, patchCategoryLabel, patchSeverityTone, patchStatusLabel, patchStatusTone,
+  autoApproveNote, autoApproveTip, decidedBy, failedTriesNote, OPTIONAL_ONE, PATCH_STATUS_HELP, PATCH_STATUSES, patchActionLabel, patchCategoryLabel, patchStatusLabel, patchStatusTone,
   RESTART_REQUIRED, SEVERITY_HELP, updateKindLabel, updateKindShort, updateKindTone,
 } from "../patchTerms";
 import type { DevicePatch } from "../types";
@@ -87,7 +89,7 @@ export default function PatchesTab() {
       ),
     },
     { key: "kind", header: "Type", sort: true, cell: (p) => <Badge tone={updateKindTone[p.kind]}>{updateKindShort[p.kind]}</Badge> },
-    { key: "severity", header: "Severity", sort: true, help: SEVERITY_HELP, cell: (p) => (p.kind === "os" ? <LabelBadge value={p.severity} tones={patchSeverityTone} /> : dash) },
+    { key: "rated_severity", header: "Severity", sort: true, help: SEVERITY_HELP, cell: (p) => (p.kind === "os" ? <SeverityBadge update={p} /> : dash) },
     { key: "released_at", header: "Released", className: "hidden min-[1400px]:table-cell", sort: true, cell: (p) => (p.released_at ? <span className="whitespace-nowrap tabular-nums">{fmtDate(p.released_at)}</span> : dash) },
     {
       key: "status", header: "Status", sort: true, help: PATCH_STATUS_HELP,
@@ -112,8 +114,20 @@ export default function PatchesTab() {
     } satisfies Column<DevicePatch>] : []),
   ];
 
+  const summary = device.patch_summary;
+  const chocoProblem = useChocoProblem();
+  const notices = scanNotices(summary, rows.filter((p) => p.kind === "software" && p.status !== "installed").length, chocoProblem);
+  const known = updatesKnown(summary) && !notices.length && !chocoProblem;
+
   return (
     <>
+      <ChocoProblem />
+      {notices.map((n) => (
+        <Banner key={n.kind} tone="yellow" icon={TriangleAlert}>
+          {n.text}{n.reason && <> Reason: {n.reason}</>}{" "}
+          {n.since ? <>Last full search: <Ago ts={n.since} />.</> : "No full search has finished yet."}
+        </Banner>
+      ))}
       <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
         <Chips
           value={status}
@@ -124,7 +138,7 @@ export default function PatchesTab() {
           ]}
         />
         <div className="text-[12.5px] text-ink-500">
-          Last scan <Ago ts={device.patch_summary?.last_scan_at} empty="never" /> · last install <Ago ts={device.patch_summary?.last_install_at} empty="never" />
+          Last full scan <Ago ts={summary?.last_scan_at} empty="never" /> · last install <Ago ts={summary?.last_install_at} empty="never" />
         </div>
       </div>
       <DataTable
@@ -161,8 +175,8 @@ export default function PatchesTab() {
           </>
         )}
         empty={
-          <EmptyState icon={RefreshCcw} title={status || list.q ? "No updates match" : "Up to date"}>
-            {status || list.q ? null : "Nothing was missing at the last scan."}
+          <EmptyState icon={RefreshCcw} title={status || list.q ? "No updates match" : known ? "Up to date" : "Not known"}>
+            {status || list.q ? null : known ? "Nothing was missing at the last scan." : summary?.last_scan_at ? "The last scan was not complete, or it is too old to rely on." : "This device has not completed a scan yet."}
           </EmptyState>
         }
       />

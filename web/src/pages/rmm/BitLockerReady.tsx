@@ -232,6 +232,7 @@ export default function BitLockerReady() {
               <option value="">Any type</option>
               <option value="laptop">Laptops</option>
               <option value="desktop">Desktops</option>
+              <option value="tablet">Tablets</option>
               <option value="vm">Virtual machines</option>
             </Select>
             <Select className="w-32" aria-label="Online state" value={online} onChange={(e) => setOnline(e.target.value)}>

@@ -24,7 +24,35 @@ const (
 	// RestoredFile is written by the updater while a restore starts the restored server, which reads it at startup
 	// (before it serves agents) and moves past what agents may have seen after the backup (docs/self-update.md).
 	RestoredFile = "restored.json"
+	// SetupCodeFile holds the code a new server's first-run page asks for, and SetupDoneFile says that the server was set
+	// up (docs/self-update.md, section 11). They are here because a restore replaces the database and the data folder,
+	// but not this folder. The server writes both; the updater writes SetupDoneFile when it restores a backup on the
+	// first-run page, and removes it when it puts the empty server back.
+	SetupCodeFile = "setup-code.json"
+	SetupDoneFile = "setup-done.json"
 )
+
+// SetupCode is the one-time code of the first-run page.
+type SetupCode struct {
+	Code      string    `json:"code"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// How a server was set up (SetupDone.How).
+const (
+	SetupAccount = "account" // the first administrator was created, or the server had accounts when it started
+	SetupRestore = "restore" // a backup was restored on the first-run page
+)
+
+// SetupDone says that a server was set up, so that its first-run page stays closed even when its database has no
+// accounts. For a restore it names the run, the backup, and the address the page was used from.
+type SetupDone struct {
+	How    string    `json:"how"`
+	At     time.Time `json:"at"`
+	RunID  string    `json:"run_id,omitempty"`
+	Backup string    `json:"backup,omitempty"`
+	From   string    `json:"from,omitempty"`
+}
 
 // Restored says the database was just restored from a backup.
 type Restored struct {
@@ -222,8 +250,12 @@ type Updater struct {
 	Restores bool `json:"restores,omitempty"`
 	// FirstRun says the updater can restore an archive on the first-run page; Incoming lists the archives in the
 	// deployment folder's backups/incoming.
-	FirstRun bool       `json:"first_run,omitempty"`
-	Incoming []Incoming `json:"incoming,omitempty"`
+	FirstRun bool `json:"first_run,omitempty"`
+	// SetupMarker says the updater closes the first-run page for good when it restores a backup there (SetupDoneFile),
+	// and puts the empty server back when the backup has no active administrator. The server hands first-run restores
+	// only to an updater that does.
+	SetupMarker bool       `json:"setup_marker,omitempty"`
+	Incoming    []Incoming `json:"incoming,omitempty"`
 }
 
 // Backup is one backup folder kept by the updater.
@@ -603,6 +635,15 @@ func writeTemp(dir, name string, raw []byte, mode os.FileMode) (string, error) {
 	}
 	ok = true
 	return tmp.Name(), nil
+}
+
+// Exists reports whether dir/name exists. A symbolic link counts as existing, whatever it points to.
+func Exists(dir, name string) (bool, error) {
+	_, err := os.Lstat(filepath.Join(dir, name))
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // SyncDir flushes a folder's entries (a rename or a new file in it) to disk. Best effort: not every system can

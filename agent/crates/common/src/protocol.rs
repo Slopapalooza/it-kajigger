@@ -102,6 +102,40 @@ pub const CAPABILITIES: &[&str] = &[
     "software_replace",
     "choco_business",
     "file_library",
+    "script_fields",
+    crate::configs::CAPABILITY,
+    crate::configs::CAPABILITY_WIFI,
+    crate::configs::CAPABILITY_BROWSER,
+    crate::configs::CAPABILITY_TASKBAR,
+    crate::configs::CAPABILITIES_STAGE2[0],
+    crate::configs::CAPABILITIES_STAGE2[1],
+    crate::configs::CAPABILITIES_STAGE2[2],
+    crate::configs::CAPABILITIES_STAGE2[3],
+    crate::configs::CAPABILITIES_STAGE2[4],
+    crate::configs::CAPABILITIES_STAGE2[5],
+    crate::configs::CAPABILITIES_STAGE2[6],
+    crate::configs::CAPABILITIES_STAGE2[7],
+    crate::configs::CAPABILITIES_STAGE2[8],
+    crate::configs::CAPABILITIES_STAGE2[9],
+    crate::configs::CAPABILITIES_STAGE2[10],
+    crate::configs::CAPABILITIES_STAGE2[11],
+    crate::configs::CAPABILITIES_STAGE3[0],
+    crate::configs::CAPABILITIES_STAGE3[1],
+    crate::configs::CAPABILITIES_STAGE3[2],
+    crate::configs::CAPABILITIES_STAGE3[3],
+    crate::configs::CAPABILITIES_STAGE3[4],
+    crate::configs::CAPABILITIES_STAGE3[5],
+    crate::configs::CAPABILITIES_STAGE3[6],
+    crate::configs::CAPABILITIES_STAGE3[7],
+    crate::configs::CAPABILITIES_STAGE3[8],
+    crate::configs::CAPABILITIES_STAGE3[9],
+    crate::configs::CAPABILITIES_STAGE3[10],
+    crate::configs::CAPABILITIES_STAGE3[11],
+    crate::configs::CAPABILITIES_STAGE3[12],
+    crate::configs::CAPABILITY_FIREFOX,
+    crate::configs::CAPABILITY_FIREWALL_PROFILES,
+    crate::configs::CAPABILITY_REPORT,
+    "bitlocker_resume",
 ];
 
 /// Announced in `hello` besides [`CAPABILITIES`] when the agent can relay to the JIT module's broker
@@ -118,7 +152,7 @@ pub fn parse_deploy_id(text: &str) -> Option<String> {
 }
 
 /// What an agent enrolls with: exactly one of `token` (an enrollment token) and `deploy_id` (a deployment ID).
-/// `Debug` leaves both out: they let a computer join a client.
+/// `Debug` leaves both out, as it does the device keys: they let a computer join a client, or be a device.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct EnrollRequest {
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -129,6 +163,13 @@ pub struct EnrollRequest {
     /// device a technician removed; an installation (`false`) enrolls it again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reenroll: bool,
+    /// The device key this computer has, or had last: the proof that it is the device the server knows. Without it
+    /// an enrollment for a known device waits for a technician.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub previous_key: String,
+    /// The keys before that one, newest first, for a server restored from a backup that is older than a key change.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub earlier_keys: Vec<String>,
     pub machine_id: String,
     pub hostname: String,
     pub os_family: String,
@@ -151,6 +192,8 @@ impl std::fmt::Debug for EnrollRequest {
             .field("token", &if self.token.is_empty() { "" } else { "***" })
             .field("deploy_id", &if self.deploy_id.is_empty() { "" } else { "***" })
             .field("reenroll", &self.reenroll)
+            .field("previous_key", &if self.previous_key.is_empty() { "" } else { "***" })
+            .field("earlier_keys", &self.earlier_keys.len())
             .field("machine_id", &self.machine_id)
             .field("hostname", &self.hostname)
             .field("os_family", &self.os_family)
@@ -186,6 +229,10 @@ pub struct EnrollResponse {
     pub device_key: String,
     #[serde(default)]
     pub approval: Approval,
+    /// The server knows this computer's record, and the enrollment did not prove that this is the same computer: a
+    /// technician has to confirm it. `approval` is `pending` then, and the key opens only the connection it waits on.
+    #[serde(default, deserialize_with = "lenient")]
+    pub claim: bool,
     #[serde(default)]
     pub server_time: Option<String>,
     /// The publisher list (section 10), so the agent pins it at enrollment.
@@ -203,6 +250,7 @@ impl std::fmt::Debug for EnrollResponse {
             .field("device_id", &self.device_id)
             .field("device_key", &"***")
             .field("approval", &self.approval)
+            .field("claim", &self.claim)
             .field("server_time", &self.server_time)
             .field("signing", &self.signing)
             .field("it_folder", &self.it_folder)
@@ -249,6 +297,13 @@ pub enum AgentMessage {
     DesktopPreview(DesktopPreview),
     /// A frame from the JIT module's broker, relayed unchanged (`docs/jit-admin.md` 3.3 and 4.1).
     JitUp(JitFrame),
+    /// Asks for the secrets of a configuration part (section 16.33). Sent only on the live connection, never queued.
+    ConfigSecretRequest(crate::configs::SecretRequest),
+    /// A local administrator password the agent is about to set (section 16.35). Only on the live connection, never
+    /// queued, never logged.
+    AdminPasswordEscrow(crate::configs::AdminPasswordEscrow),
+    /// Whether it was set (section 16.35).
+    AdminPasswordSet(crate::configs::AdminPasswordSet),
     Pong,
 }
 
@@ -315,15 +370,18 @@ pub enum Section {
     /// The IT folder and the library files on the device (section 15.6). Reported by the file library, not by a
     /// collector.
     Library,
+    /// Configurations (section 16.34). Reported by the configurations engine, not by a collector.
+    Configurations,
 }
 
 impl Section {
     /// In sending order. `remote` comes early so that it never waits behind a Windows Update scan.
-    pub const ALL: [Section; 9] = [
+    pub const ALL: [Section; 10] = [
         Section::System,
         Section::Remote,
         Section::Jit,
         Section::Library,
+        Section::Configurations,
         Section::Software,
         Section::Patches,
         Section::Antivirus,
@@ -342,6 +400,7 @@ impl Section {
             Section::Encryption => "encryption",
             Section::Jit => "jit",
             Section::Library => "library",
+            Section::Configurations => "configurations",
         }
     }
 
@@ -429,6 +488,10 @@ pub enum EventKind {
     ServerAddress,
     /// The IT folder or a library file (section 15.7): `data.action` says what happened.
     Library,
+    /// A configuration (section 16.35): `data.action` says what happened.
+    Configuration,
+    /// The agent refused a policy and keeps the one it has (section 4).
+    PolicyRefused,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1006,6 +1069,13 @@ pub struct BitlockerEnablePayload {
     pub hardware_test: bool,
 }
 
+/// `bitlocker_resume` job payload.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BitlockerResumePayload {
+    /// The Windows drive, such as `C:`.
+    pub mount_point: String,
+}
+
 fn default_bitlocker_method() -> String {
     "XtsAes128".to_string()
 }
@@ -1129,6 +1199,16 @@ pub enum ServerMessage {
     JitDown(JitFrame),
     /// The server's address is now this https URL (section 2.5).
     ServerAddress(ServerAddressMessage),
+    /// The secrets of a configuration part, or why there are none (section 16.33).
+    ConfigSecret(crate::configs::SecretAnswer),
+    /// Run a configurations pass now (section 16.35).
+    ConfigurationsRetry(crate::configs::Retry),
+    /// The server stored an escrowed local administrator password (section 16.35).
+    AdminPasswordEscrowAck(crate::configs::AdminPasswordEscrowAck),
+    /// The server recorded a rotation's outcome.
+    AdminPasswordSetAck(crate::configs::AdminPasswordSetAck),
+    /// Rotate a local administrator password now.
+    AdminPasswordRotate(crate::configs::AdminPasswordRotate),
     /// Any `type` this agent does not know; ignored.
     #[serde(other)]
     Unknown,
@@ -1142,6 +1222,9 @@ pub struct Welcome {
     pub device_id: Option<i64>,
     #[serde(default)]
     pub approval: Approval,
+    /// This computer waits for a technician to confirm that it is the device the server knows (section 1.1).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not", deserialize_with = "lenient")]
+    pub claim: bool,
     #[serde(default)]
     pub policy_version: u64,
     /// `None` when the server did not send the field: the isolation the
@@ -1178,6 +1261,10 @@ pub struct StateMessage {
     pub isolation_desired: Option<bool>,
     #[serde(default)]
     pub isolation_reason: Option<String>,
+    /// The addresses the server's name stands for now, sent to an isolated agent, which may be unable to look the name
+    /// up (section 4.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_addresses: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1269,6 +1356,7 @@ pub const SAFE_MODE_REFUSED_KINDS: &[&str] = &[
     "process_kill",
     "uninstall_agent",
     "bitlocker_enable",
+    "bitlocker_resume",
     "library_fetch",
 ];
 
@@ -1292,6 +1380,7 @@ pub const JOB_KINDS: &[&str] = &[
     "list_processes",
     "uninstall_agent",
     "bitlocker_enable",
+    "bitlocker_resume",
     "library_fetch",
 ];
 
@@ -1302,6 +1391,11 @@ pub struct ScriptPayload {
     pub content: String,
     #[serde(default, deserialize_with = "null_as_default")]
     pub variables: BTreeMap<String, String>,
+    /// The device's and its client's custom field values, by environment variable (`KJ_FIELD_<KEY>`,
+    /// `KJ_CLIENT_FIELD_<KEY>`). Kept as plain JSON: an entry the agent cannot accept is left out and named, and the
+    /// script still runs.
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub fields: BTreeMap<String, Value>,
     /// Library files the script uses (section 15.3), each set as the environment variable it names.
     #[serde(default, deserialize_with = "null_as_default")]
     pub files: Vec<ScriptLibraryFile>,
@@ -1313,6 +1407,7 @@ impl std::fmt::Debug for ScriptPayload {
             .field("language", &self.language)
             .field("content", &format_args!("<{} bytes>", self.content.len()))
             .field("variables", &self.variables.keys().collect::<Vec<_>>())
+            .field("fields", &self.fields.keys().collect::<Vec<_>>())
             .field("files", &self.files)
             .finish()
     }
@@ -1523,11 +1618,22 @@ impl Default for RebootSpec {
     }
 }
 
+/// `chocolatey` is read apart (see [`ChocoSettings`]).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PatchScanPayload {
+    /// Look for Windows updates only, and do not run Chocolatey: the server could not send its settings.
+    #[serde(default)]
+    pub windows_only: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PatchInstallPayload {
     pub update_ids: Vec<String>,
     #[serde(default)]
     pub reboot: RebootSpec,
+    /// The scan after the installation is a `windows_only` one.
+    #[serde(default)]
+    pub windows_only: bool,
 }
 
 /// One entry of the `patch_install` result.
@@ -1998,6 +2104,8 @@ mod tests {
             token: "kje_x".into(),
             deploy_id: String::new(),
             reenroll: false,
+            previous_key: String::new(),
+            earlier_keys: Vec::new(),
             machine_id: "guid".into(),
             hostname: "BLUE-APP01".into(),
             os_family: "windows".into(),
@@ -2029,6 +2137,17 @@ mod tests {
         assert!(v.get("token").is_none());
         assert_eq!(v["deploy_id"], "0b6f2c1e-8d1a-4f43-9d0e-2a7c5b9e4f10");
         assert_eq!(v["reenroll"], true);
+        // The keys that prove which device this is go along when there are any, and never into a log.
+        let proven = EnrollRequest {
+            previous_key: "kjd_42_newest".into(),
+            earlier_keys: vec!["kjd_42_older".into()],
+            ..req.clone()
+        };
+        let v = serde_json::to_value(&proven).expect("serialize");
+        assert_eq!(v["previous_key"], "kjd_42_newest");
+        assert_eq!(v["earlier_keys"], json!(["kjd_42_older"]));
+        let printed = format!("{proven:?}");
+        assert!(!printed.contains("kjd_42"), "{printed}");
 
         let resp: EnrollResponse = serde_json::from_value(json!({
             "device_id": 42, "device_key": "kjd_42_abc", "approval": "pending", "server_time": "2026-01-01T00:00:00Z",
@@ -2037,6 +2156,12 @@ mod tests {
         .expect("response");
         assert_eq!(resp.device_id, 42);
         assert_eq!(resp.approval, Approval::Pending);
+        assert!(!resp.claim);
+        let claim: EnrollResponse = serde_json::from_value(
+            json!({"device_id": 42, "device_key": "kjd_42_abc", "approval": "pending", "claim": true}),
+        )
+        .expect("claim");
+        assert!(claim.claim);
 
         let approved: EnrollResponse =
             serde_json::from_value(json!({"device_id": 1, "device_key": "k", "approval": "approved"}))
@@ -2104,18 +2229,19 @@ mod tests {
     fn secrets_in_jobs_and_terminal_input_never_show_in_debug_output() {
         let job: Job = serde_json::from_value(json!({
             "job_id": 7, "kind": "script", "name": "Map drive",
-            "payload": {"language": "powershell", "content": "net use", "variables": {"DRIVE_PASSWORD": "Hunter2-Secret"}}
+            "payload": {"language": "powershell", "content": "net use", "variables": {"DRIVE_PASSWORD": "Hunter2-Secret"},
+                        "fields": {"KJ_FIELD_ADMIN_PW": "Hunter2-Field"}}
         }))
         .expect("job");
         let printed = format!("{job:?}");
         assert!(
-            !printed.contains("Hunter2-Secret") && printed.contains("Map drive"),
+            !printed.contains("Hunter2") && printed.contains("Map drive"),
             "{printed}"
         );
         let script: ScriptPayload = serde_json::from_value(job.payload.clone()).expect("payload");
         let printed = format!("{script:?}");
         assert!(
-            !printed.contains("Hunter2-Secret") && printed.contains("DRIVE_PASSWORD"),
+            !printed.contains("Hunter2") && printed.contains("DRIVE_PASSWORD") && printed.contains("KJ_FIELD_ADMIN_PW"),
             "{printed}"
         );
         assert_eq!(script.variables["DRIVE_PASSWORD"], "Hunter2-Secret");
@@ -2244,8 +2370,15 @@ mod tests {
         assert_eq!(v["safe_mode"], true);
         assert_eq!(v["server_url"], "https://rmm.example.com");
         assert_eq!(v["capabilities"][0], "script");
-        assert_eq!(v["capabilities"].as_array().map(|a| a.len()), Some(20));
+        assert_eq!(v["capabilities"].as_array().map(|a| a.len()), Some(54));
+        assert!(CAPABILITIES.contains(&"script_fields"));
+        for c in crate::configs::CAPABILITIES_STAGE2.iter().chain(&crate::configs::CAPABILITIES_STAGE3) {
+            assert!(CAPABILITIES.contains(&c), "{c}");
+        }
         assert!(CAPABILITIES.contains(&"file_library"));
+        for c in ["configurations", "config.wifi", "config.browser", "config.taskbar", "config.firefox", "config.firewall_profiles", "config.report"] {
+            assert!(CAPABILITIES.contains(&c), "{c}");
+        }
         assert!(CAPABILITIES.contains(&"software_replace"));
         assert!(CAPABILITIES.contains(&"choco_business"));
         assert!(CAPABILITIES.contains(&"server_address"));
@@ -2255,7 +2388,37 @@ mod tests {
         assert!(CAPABILITIES.contains(&"remote"));
         assert!(CAPABILITIES.contains(&"snmp_relay"));
         assert!(CAPABILITIES.contains(&"bitlocker_enable"));
+        assert!(CAPABILITIES.contains(&"bitlocker_resume"));
         assert!(CAPABILITIES.contains(&"desktop_preview"));
+    }
+
+    #[test]
+    fn admin_password_messages() {
+        use crate::configs::*;
+        let escrow = AgentMessage::AdminPasswordEscrow(AdminPasswordEscrow {
+            item_id: 75,
+            rotation_id: "r1".into(),
+            account: EscrowAccount { sid: "S-1-5-21-1-2-3-1004".into(), name: "itkj-admin".into(), builtin: false },
+            password: SecretText::new("Xy7!abcdEFGH2345"),
+        });
+        let v = serde_json::to_value(&escrow).unwrap();
+        assert_eq!(v["type"], "admin_password_escrow");
+        assert_eq!(v["password"], "Xy7!abcdEFGH2345");
+        assert!(!format!("{escrow:?}").contains("Xy7"), "Debug never shows the password");
+        let set = serde_json::to_value(AgentMessage::AdminPasswordSet(AdminPasswordSet {
+            item_id: 75,
+            rotation_id: "r1".into(),
+            result: SetResult::Unknown,
+            error: None,
+        }))
+        .unwrap();
+        assert_eq!((set["type"].as_str(), set["result"].as_str()), (Some("admin_password_set"), Some("unknown")));
+        let m: ServerMessage = serde_json::from_value(serde_json::json!({ "type": "admin_password_escrow_ack",
+            "item_id": 75, "rotation_id": "r1", "stored": true })).unwrap();
+        assert!(matches!(m, ServerMessage::AdminPasswordEscrowAck(a) if a.stored));
+        let m: ServerMessage = serde_json::from_value(serde_json::json!({ "type": "admin_password_rotate",
+            "id": "x", "item_id": 75 })).unwrap();
+        assert!(matches!(m, ServerMessage::AdminPasswordRotate(r) if r.item_id == 75));
     }
 
     #[test]
@@ -2294,6 +2457,9 @@ mod tests {
             ("XtsAes128", true, false)
         );
         assert!(SAFE_MODE_REFUSED_KINDS.contains(&"bitlocker_enable"));
+        let p: BitlockerResumePayload = serde_json::from_value(json!({"mount_point": "C:"})).expect("resume");
+        assert_eq!(p.mount_point, "C:");
+        assert!(JOB_KINDS.contains(&"bitlocker_resume") && SAFE_MODE_REFUSED_KINDS.contains(&"bitlocker_resume"));
         assert!(CAPABILITIES.contains(&"software_icons"));
     }
 
@@ -2567,8 +2733,9 @@ mod tests {
             assert_eq!(Section::parse(section.as_str()), Some(section));
         }
         assert_eq!(Section::parse("metrics"), None);
-        assert_eq!(Section::ALL.len(), 9);
+        assert_eq!(Section::ALL.len(), 10);
         assert_eq!(Section::parse("library"), Some(Section::Library));
+        assert_eq!(Section::parse("configurations"), Some(Section::Configurations));
         assert_eq!(Section::parse("services"), None);
         assert_eq!(Section::parse("remote"), Some(Section::Remote));
         assert_eq!(Section::parse("jit"), Some(Section::Jit));
@@ -3094,7 +3261,17 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         }
         match parse_server(json!({"type": "state"})) {
-            ServerMessage::State(s) => assert_eq!(s.isolation_desired, None),
+            ServerMessage::State(s) => {
+                assert_eq!(s.isolation_desired, None);
+                assert_eq!(s.server_addresses, None);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse_server(json!({"type": "state", "server_addresses": ["203.0.113.10", "2001:db8::10"]})) {
+            ServerMessage::State(s) => {
+                assert_eq!(s.isolation_desired, None, "the addresses change nothing about the isolation");
+                assert_eq!(s.server_addresses.map(|a| a.len()), Some(2));
+            }
             other => panic!("unexpected {other:?}"),
         }
     }
@@ -3167,7 +3344,7 @@ mod tests {
         .expect("script");
         assert_eq!(p.variables.get("NAME").map(String::as_str), Some("value"));
         let p: ScriptPayload = serde_json::from_value(json!({"language": "cmd", "content": "ver"})).expect("script");
-        assert!(p.variables.is_empty());
+        assert!(p.variables.is_empty() && p.fields.is_empty());
 
         let p: SoftwareInstallPayload = serde_json::from_value(json!({"package": "git"})).expect("install");
         assert_eq!((p.version, p.params), (None, None));
@@ -3188,8 +3365,9 @@ mod tests {
         assert!(p.all && p.packages.is_empty());
         // The same for the other lists and maps a Go server could leave unallocated; a wrong type stays an error.
         let p: ScriptPayload =
-            serde_json::from_value(json!({"language": "cmd", "content": "ver", "variables": null})).expect("script");
-        assert!(p.variables.is_empty());
+            serde_json::from_value(json!({"language": "cmd", "content": "ver", "variables": null, "fields": null}))
+                .expect("script");
+        assert!(p.variables.is_empty() && p.fields.is_empty());
         let p: AvEnablePayload = serde_json::from_value(json!({"features": null, "all": true})).expect("av enable");
         assert!(p.all && p.features.is_empty());
         let p: InventoryPayload = serde_json::from_value(json!({"sections": null})).expect("inventory");
@@ -3206,6 +3384,18 @@ mod tests {
         let p: PatchInstallPayload = serde_json::from_value(json!({"update_ids": []})).expect("patch defaults");
         assert_eq!(p.reboot.mode, RebootMode::None);
         assert_eq!(p.reboot.delay_minutes, 15);
+        assert!(!p.windows_only);
+        let p: PatchInstallPayload =
+            serde_json::from_value(json!({"update_ids": [], "windows_only": true})).expect("windows only");
+        assert!(p.windows_only);
+        for (payload, windows_only) in [
+            (json!({}), false),
+            (json!({"chocolatey": {"community": true}}), false),
+            (json!({"windows_only": true}), true),
+        ] {
+            let p: PatchScanPayload = serde_json::from_value(payload).expect("scan");
+            assert_eq!(p.windows_only, windows_only);
+        }
 
         let item = PatchInstallResultItem {
             update_id: "x".into(),
@@ -3260,8 +3450,8 @@ mod tests {
         for kind in SAFE_MODE_REFUSED_KINDS {
             assert!(JOB_KINDS.contains(kind), "{kind}");
         }
-        assert_eq!(SAFE_MODE_REFUSED_KINDS.len(), 13);
-        assert_eq!(JOB_KINDS.len(), 19);
+        assert_eq!(SAFE_MODE_REFUSED_KINDS.len(), 14);
+        assert_eq!(JOB_KINDS.len(), 20);
         assert!(SAFE_MODE_REFUSED_KINDS.contains(&"library_fetch"));
     }
 

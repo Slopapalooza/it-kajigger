@@ -20,6 +20,8 @@ pub struct Entry {
     pub per_user: bool,
     pub windows_installer: bool,
     pub quiet_uninstall: String,
+    /// Who the program says made it.
+    pub publisher: String,
 }
 
 /// How an entry is removed.
@@ -125,8 +127,19 @@ pub const UNKNOWN_PRODUCT: i32 = 1605;
 
 /// The uninstall entries for a program, by the name and version the inventory reported. Entries the inventory leaves
 /// out (system components, updates of other products) are left out here too, so the program found is the one listed.
-#[cfg(windows)]
 pub fn find(name: &str, version: Option<&str>) -> Vec<Entry> {
+    search(|_, n, v| n == name && v == version)
+}
+
+/// The uninstall entries for a program by its registry key and name, whatever its version is now: a program that updated
+/// itself keeps both.
+pub fn find_key(key: &str, name: &str) -> Vec<Entry> {
+    search(|k, n, _| k.eq_ignore_ascii_case(key) && n == name)
+}
+
+/// The uninstall entries whose key, name, and version `matches` accepts.
+#[cfg(windows)]
+fn search(matches: impl Fn(&str, &str, Option<&str>) -> bool) -> Vec<Entry> {
     use kajigger_common::validate::clean_text;
     use winreg::enums::{HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY};
     use winreg::RegKey;
@@ -139,12 +152,9 @@ pub fn find(name: &str, version: Option<&str>) -> Vec<Entry> {
                 continue;
             };
             let text = |value: &str| key.get_value::<String, _>(value).unwrap_or_default();
-            if clean_text(&text("DisplayName"), 256, false) != name {
-                continue;
-            }
-            let found_version = clean_text(&text("DisplayVersion"), 256, false);
-            let found_version = (!found_version.is_empty()).then_some(found_version);
-            if found_version.as_deref() != version {
+            let name = clean_text(&text("DisplayName"), 256, false);
+            let version = clean_text(&text("DisplayVersion"), 256, false);
+            if name.is_empty() || !matches(&key_name, &name, (!version.is_empty()).then_some(version.as_str())) {
                 continue;
             }
             if key.get_value::<u32, _>("SystemComponent").unwrap_or(0) == 1 || !text("ParentKeyName").is_empty() {
@@ -155,6 +165,7 @@ pub fn find(name: &str, version: Option<&str>) -> Vec<Entry> {
                 per_user,
                 windows_installer: key.get_value::<u32, _>("WindowsInstaller").unwrap_or(0) == 1,
                 quiet_uninstall: text("QuietUninstallString"),
+                publisher: clean_text(&text("Publisher"), 256, false),
             };
             if !out.contains(&entry) {
                 out.push(entry);
@@ -180,7 +191,7 @@ pub fn find(name: &str, version: Option<&str>) -> Vec<Entry> {
 }
 
 #[cfg(not(windows))]
-pub fn find(_name: &str, _version: Option<&str>) -> Vec<Entry> {
+fn search(_matches: impl Fn(&str, &str, Option<&str>) -> bool) -> Vec<Entry> {
     Vec::new()
 }
 
@@ -194,6 +205,7 @@ mod tests {
             per_user: false,
             windows_installer: msi,
             quiet_uninstall: quiet.into(),
+            publisher: String::new(),
         }
     }
 

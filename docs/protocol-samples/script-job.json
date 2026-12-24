@@ -1,0 +1,14 @@
+{
+  "type": "job",
+  "job_id": 991,
+  "kind": "script",
+  "name": "Show the site",
+  "run_as": "system",
+  "timeout_seconds": 300,
+  "payload": {
+    "language": "powershell",
+    "content": "Write-Output \"tag=[$env:KJ_FIELD_ASSET_TAG] site=[$env:KJ_CLIENT_FIELD_SITE_CODE] mode=[$env:MODE]\"",
+    "variables": { "MODE": "quiet" },
+    "fields": { "KJ_CLIENT_FIELD_SITE_CODE": "HQ & East", "KJ_FIELD_ASSET_TAG": "A-1042" }
+  }
+}

@@ -4,7 +4,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ExternalLink, Globe } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Badge, Button, Card, ErrorNote, Field, Input, Loading, PageHeader, Switch, Textarea, useFeedback } from "@/components/ui";
-import { api, errorMessage } from "@/lib/api";
+import { api, errorMessage, noPage } from "@/lib/api";
 import { Link } from "react-router";
 import { useMode } from "@/lib/scope";
 import { useBillingSettings } from "@/pages/billing/common";
@@ -28,7 +28,7 @@ function Page() {
   useEffect(() => { if (data && !form) setForm({ ...defaults, ...data }); }, [data]); // eslint-disable-line react-hooks/exhaustive-deps
   const dirty = !!form && !isJsonEqual(form, saved);
   useUnsavedGuard(dirty);
-  if (error) return <ErrorNote error={error} />;
+  if (noPage(error, data)) return <ErrorNote error={error} />;
   if (isLoading || !form) return <Loading />;
   const set = (p: Partial<Settings>) => setForm({ ...form, ...p });
   const url = `${window.location.origin}/portal`;

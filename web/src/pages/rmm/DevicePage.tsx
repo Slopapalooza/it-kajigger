@@ -1,7 +1,7 @@
 // Device dashboard: header with state and actions, then one tab per area. The active tab lives in the URL (?tab=).
 import { useQuery } from "@tanstack/react-query";
 import {
-  ChevronDown, ChevronLeft, Download, Lock, LockOpen, Monitor, Play, Power, RefreshCcw, RotateCw, ScanSearch, ShieldAlert, ShieldCheck, Ticket,
+  ChevronDown, ChevronLeft, Download, ListRestart, Lock, LockOpen, Monitor, Play, Power, RefreshCcw, RotateCw, ScanSearch, ShieldAlert, ShieldCheck, Ticket,
   Trash2, UserCheck, UserX, Wrench,
   UserPlus,
 } from "lucide-react";
@@ -10,11 +10,13 @@ import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import { healthLabel, healthTone } from "@/components/bits";
 import { JobDrawer, RunScriptDialog } from "@/components/jobs";
 import { Badge, Button, Checkbox, EmptyState, ErrorNote, HelpTip, Loading, Menu, MetaList, Modal, PageHeader, useFeedback, type MenuItem } from "@/components/ui";
-import { api, ApiError, errorMessage } from "@/lib/api";
+import { api, ApiError, errorMessage, noPage } from "@/lib/api";
 import { useCan, useInvalidate, useScope } from "@/lib/scope";
+import { useDeviceConfigurations } from "@/lib/configurations";
 import AdminAccessTab from "@/pages/jit/DeviceTab";
 import { actionLabel, deviceAction } from "./actions";
 import ActivityTab from "./device/Activity";
+import ConfigurationsTab from "./device/Configurations";
 import AntivirusTab from "./device/Antivirus";
 import { DeviceContext, type DeviceOps } from "./device/context";
 import DetailsTab from "./device/Details";
@@ -27,6 +29,7 @@ import SoftwareTab from "./device/Software";
 import { LockdownDialog, MaintenanceDialog } from "./dialogs";
 import { GhostButton } from "./ghost/OpenGhost";
 import { devicesListBack } from "./lists";
+import { DeviceClaims } from "./DeviceClaims";
 import { GuestInviteDialog } from "./GuestInviteDialog";
 import { GuestLiveBanner } from "./GuestLinks";
 import { RemoteControlButton, RemoteControlDialog } from "./RemoteControlDialog";
@@ -40,7 +43,7 @@ const HEALTH_HELP = (
   </>
 );
 
-const TABS = ["overview", "details", "software", "patches", "antivirus", "encryption", "admin-access", "jobs", "activity", "settings"] as const;
+const TABS = ["overview", "details", "software", "patches", "antivirus", "encryption", "configurations", "admin-access", "jobs", "activity", "settings"] as const;
 
 function DeleteDeviceDialog({ device, open, onClose }: { device: DeviceDetail; open: boolean; onClose: () => void }) {
   const scope = useScope();
@@ -117,6 +120,11 @@ export default function DevicePage() {
     refetchInterval: 10_000,
     enabled: Number.isFinite(id),
   });
+  // The Configurations tab's count; the tab itself reads the same query.
+  const windows = device?.os_family === "windows";
+  const configs = useDeviceConfigurations(id, Number.isFinite(id) && windows);
+  const configCount = configs.data?.items?.length ?? 0;
+  const configFailed = (configs.data?.items ?? []).filter((c) => c.state === "failed").length;
 
   const ops = useMemo<DeviceOps | null>(() => {
     if (!device) return null;
@@ -173,7 +181,7 @@ export default function DevicePage() {
 
   if (!Number.isFinite(id)) return <EmptyState icon={Monitor} title="Device not found" />;
   if (isLoading) return <Loading label="Loading device" />;
-  if (error || !device || !ops) {
+  if (!device || !ops || noPage(error, device)) {
     if (error instanceof ApiError && error.status === 404) {
       return (
         <EmptyState icon={Monitor} title="Device not found" action={<Link to={scope.to("/devices")}><Button>Back to devices</Button></Link>}>
@@ -202,6 +210,7 @@ export default function DevicePage() {
       { label: "Restart", icon: RotateCw, onSelect: () => void ops.act("reboot", {}, { ask: { title: `Restart ${name}?`, message: "The device restarts right away. Anyone signed in will lose unsaved work.", confirmLabel: "Restart", danger: true } }) },
       { label: "Shut down", icon: Power, onSelect: () => void ops.act("shutdown", {}, { ask: { title: `Shut down ${name}?`, message: "The device powers off and cannot be managed until someone turns it back on.", confirmLabel: "Shut down", danger: true } }) },
       { label: "Refresh inventory", icon: RefreshCcw, onSelect: () => void ops.act("inventory") },
+      { label: "Refresh policy", icon: ListRestart, onSelect: () => void ops.act("policy_refresh", {}, { done: `${name} applies its policy again now` }) },
     ] : [],
     canRun ? [
       { label: "Scan for updates", icon: ScanSearch, onSelect: () => void ops.act("patch_scan") },
@@ -296,6 +305,7 @@ export default function DevicePage() {
       {device.approval === "pending" && (
         <Banner tone="purple" icon={UserCheck}>This device is waiting for approval. Its agent stays dormant, so no monitoring, scripts, or patching run until you approve it.</Banner>
       )}
+      <DeviceClaims device={device} canManage={canManage} onDone={ops.refresh} />
       {device.isolation_desired !== device.isolation_actual && (
         <Banner tone="yellow" icon={Lock}>
           {device.isolation_desired ? "Lockdown has been requested." : "Lockdown release has been requested."} Waiting for the agent to apply it{device.online ? "." : "; the device is offline, so it applies when the device reconnects."}
@@ -311,6 +321,7 @@ export default function DevicePage() {
           { id: "patches", label: "Patching", count: patchCount, alert: device.patches_failed > 0 },
           { id: "antivirus", label: "Antivirus", count: device.active_threats, alert: true },
           { id: "encryption", label: "Encryption" },
+          ...(windows ? [{ id: "configurations", label: "Configurations", count: configFailed || configCount, alert: configFailed > 0 }] : []),
           ...(canJit ? [{ id: "admin-access", label: "Admin access" }] : []),
           { id: "jobs", label: "Jobs", count: device.jobs_active },
           { id: "activity", label: "Activity" },
@@ -321,6 +332,7 @@ export default function DevicePage() {
       {tab === "overview" && <OverviewTab />}
       {tab === "details" && <DetailsTab />}
       {tab === "encryption" && <EncryptionTab />}
+      {tab === "configurations" && <ConfigurationsTab />}
       {tab === "admin-access" && canJit && <AdminAccessTab />}
       {tab === "software" && <SoftwareTab />}
       {tab === "patches" && <PatchesTab />}

@@ -220,6 +220,7 @@ if ($t) {
     domain = if ($cs) { [string]$cs.Domain } else { '' }
     serial = if ($bios) { ([string]$bios.SerialNumber).Trim() } else { '' }
     pc_system_type = if ($cs -and $null -ne $cs.PCSystemType) { [int]$cs.PCSystemType } else { 0 }
+    pc_system_type_ex = if ($cs -and $null -ne $cs.PCSystemTypeEx) { [int]$cs.PCSystemTypeEx } else { 0 }
     chassis_types = $chassis
     disks = $disks
     nics = $nics
@@ -229,6 +230,54 @@ if ($t) {
 } | ConvertTo-Json -Depth 5 -Compress
 "#;
 
+/// Windows Firewall's service, the state in effect per network profile, and the firewalls Security Center knows
+/// (workstations only). The active store holds what Group Policy and the local settings come to; it cannot be read
+/// while the service is stopped, and nothing is filtered then.
+const FIREWALL_SCRIPT: &str = r#"
+$service = KjTry { Get-Service -Name mpssvc }
+if (-not $service) { 'null'; return }
+$running = ([string]$service.Status -eq 'Running')
+$profiles = @()
+if ($running) {
+    foreach ($p in @(Get-NetFirewallProfile -PolicyStore ActiveStore)) {
+        $profiles += [pscustomobject]@{ name = [string]$p.Name; enabled = ([string]$p.Enabled -eq 'True') }
+    }
+}
+$products = @()
+foreach ($f in @(KjTry { Get-CimInstance -Namespace 'root/SecurityCenter2' -ClassName FirewallProduct })) {
+    if ($f) { $products += [pscustomobject]@{ name = [string]$f.displayName; state = [int64]$f.productState } }
+}
+@{ running = $running; profiles = $profiles; products = $products } | ConvertTo-Json -Depth 4 -Compress
+"#;
+
+/// The `firewall` object from what the script printed; `None` when it could not be read (the object is then left out).
+fn firewall_object(raw: &Value) -> Option<Value> {
+    let running = raw["running"].as_bool()?;
+    let mut profiles = serde_json::Map::new();
+    for name in ["domain", "private", "public"] {
+        let row = raw["profiles"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|p| p["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name)));
+        // Without its service the firewall is on for no network.
+        let on = if running { row?["enabled"].as_bool()? } else { false };
+        profiles.insert(name.into(), json!(on));
+    }
+    let mut products: Vec<String> = raw["products"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| crate::defender::decode_product_state(p["state"].as_i64().unwrap_or(0)).0)
+        .filter_map(|p| p["name"].as_str())
+        .map(|n| kajigger_common::validate::clean_text(n, 100, false))
+        .filter(|n| !n.is_empty())
+        .take(20)
+        .collect();
+    products.dedup();
+    Some(json!({ "running": running, "profiles": profiles, "products": products }))
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct Hardware {
@@ -236,6 +285,7 @@ struct Hardware {
     domain: String,
     serial: String,
     pc_system_type: i64,
+    pc_system_type_ex: i64,
     chassis_types: Vec<i64>,
     disks: Vec<Value>,
     nics: Vec<Value>,
@@ -260,17 +310,23 @@ pub fn bitlocker_status(code: i64) -> &'static str {
     }
 }
 
-/// What the computer is built as, for its icon: "laptop", "desktop", or "" when the firmware does not say (rack
-/// servers, most virtual machines). `pc_system_type` is `Win32_ComputerSystem.PCSystemType`, which Windows takes from
-/// the firmware's power profile (2 is Mobile); `chassis_types` are the SMBIOS enclosure types of
+/// What the computer is built as, for its icon and its name: "laptop", "desktop", "tablet", or "" when the firmware does not
+/// say (rack servers, most virtual machines). `pc_system_type` and `pc_system_type_ex` are
+/// `Win32_ComputerSystem.PCSystemType` and `PCSystemTypeEx`, which Windows takes from the firmware's power profile (2 is
+/// Mobile; 8, only in the second, is Slate); `chassis_types` are the SMBIOS enclosure types of
 /// `Win32_SystemEnclosure.ChassisTypes`.
-pub fn chassis(pc_system_type: i64, chassis_types: &[i64]) -> &'static str {
-    // Portable, Laptop, Notebook, Hand Held, Sub Notebook, Tablet, Convertible, Detachable.
-    const PORTABLE: &[i64] = &[8, 9, 10, 11, 14, 30, 31, 32];
+pub fn chassis(pc_system_type: i64, pc_system_type_ex: i64, chassis_types: &[i64]) -> &'static str {
+    // Tablet, Detachable (the keyboard comes off).
+    const TABLET: &[i64] = &[30, 32];
+    // Portable, Laptop, Notebook, Hand Held, Sub Notebook, Convertible (the screen folds over).
+    const PORTABLE: &[i64] = &[8, 9, 10, 11, 14, 31];
     // Desktop, Low Profile Desktop, Pizza Box, Mini Tower, Tower, All in One, Space-saving, Lunch Box, Sealed-case PC,
     // Embedded PC, Mini PC, Stick PC.
     const DESK: &[i64] = &[3, 4, 5, 6, 7, 13, 15, 16, 24, 34, 35, 36];
-    if pc_system_type == 2 || chassis_types.iter().any(|t| PORTABLE.contains(t)) {
+    // Tablets often call their enclosure a laptop, and are Mobile in the older of the two fields.
+    if pc_system_type_ex == 8 || chassis_types.iter().any(|t| TABLET.contains(t)) {
+        "tablet"
+    } else if pc_system_type == 2 || chassis_types.iter().any(|t| PORTABLE.contains(t)) {
         "laptop"
     } else if pc_system_type == 1 || pc_system_type == 3 || chassis_types.iter().any(|t| DESK.contains(t)) {
         "desktop"
@@ -316,6 +372,8 @@ pub async fn enroll_request() -> EnrollRequest {
         token: String::new(),
         deploy_id: String::new(),
         reenroll: false,
+        previous_key: String::new(),
+        earlier_keys: Vec::new(),
         machine_id: platform::machine_id().unwrap_or_default(),
         hostname: b.hostname,
         os_family: platform::os_family().to_string(),
@@ -360,6 +418,13 @@ pub async fn collect() -> Result<Value> {
             Hardware::default()
         }
     };
+    let firewall = match crate::ps::run_json::<Value>(FIREWALL_SCRIPT, &[], Duration::from_secs(60)).await {
+        Ok(raw) => firewall_object(&raw),
+        Err(e) => {
+            log::debug!(target: "inventory", "the firewall's state is unavailable: {e:#}");
+            None
+        }
+    };
     let (cpu_model, cpu_cores, ram_bytes) = tokio::task::spawn_blocking(|| {
         let mut sys = System::new();
         sys.refresh_cpu_all();
@@ -391,7 +456,7 @@ pub async fn collect() -> Result<Value> {
         json!({ "present": null, "version": null })
     };
 
-    Ok(json!({
+    let mut out = json!({
         "hostname": b.hostname,
         "domain": domain,
         "os_name": b.os_name,
@@ -402,7 +467,7 @@ pub async fn collect() -> Result<Value> {
         "model": b.model,
         "serial": clean_serial(&hw.serial),
         "is_virtual": b.is_virtual,
-        "chassis": chassis(hw.pc_system_type, &hw.chassis_types),
+        "chassis": chassis(hw.pc_system_type, hw.pc_system_type_ex, &hw.chassis_types),
         "cpu_model": cpu_model,
         "cpu_cores": cpu_cores,
         "ram_bytes": ram_bytes,
@@ -418,7 +483,11 @@ pub async fn collect() -> Result<Value> {
         "bitlocker": bitlocker,
         "tpm": tpm,
         "secure_boot": b.secure_boot,
-    }))
+    });
+    if let Some(f) = firewall {
+        out["firewall"] = f;
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -454,17 +523,21 @@ mod tests {
 
     #[test]
     fn chassis_kinds() {
-        // A laptop's power profile says Mobile even when its enclosure reads oddly; tablets and convertibles count.
-        assert_eq!(chassis(2, &[3]), "laptop");
-        assert_eq!(chassis(0, &[10]), "laptop");
-        assert_eq!(chassis(1, &[31]), "laptop");
-        assert_eq!(chassis(1, &[3]), "desktop");
-        assert_eq!(chassis(3, &[]), "desktop");
-        assert_eq!(chassis(0, &[35]), "desktop");
+        // A laptop's power profile says Mobile even when its enclosure reads oddly; convertibles count.
+        assert_eq!(chassis(2, 2, &[3]), "laptop");
+        assert_eq!(chassis(0, 0, &[10]), "laptop");
+        assert_eq!(chassis(1, 1, &[31]), "laptop");
+        assert_eq!(chassis(1, 1, &[3]), "desktop");
+        assert_eq!(chassis(3, 3, &[]), "desktop");
+        assert_eq!(chassis(0, 0, &[35]), "desktop");
+        // A tablet by its power profile, though its enclosure says laptop, or by its enclosure.
+        assert_eq!(chassis(2, 8, &[9]), "tablet");
+        assert_eq!(chassis(2, 2, &[30]), "tablet");
+        assert_eq!(chassis(0, 0, &[32]), "tablet");
         // A rack server, a virtual machine ("Other"), or nothing read: not said.
-        assert_eq!(chassis(4, &[23]), "");
-        assert_eq!(chassis(0, &[1]), "");
-        assert_eq!(chassis(0, &[]), "");
+        assert_eq!(chassis(4, 4, &[23]), "");
+        assert_eq!(chassis(0, 0, &[1]), "");
+        assert_eq!(chassis(0, 0, &[]), "");
     }
 
     #[test]
@@ -493,6 +566,35 @@ mod tests {
             vec!["10.0.0.2".to_string(), "fe80::1".to_string()]
         );
         assert_eq!(string_list(&nics, "mac"), vec!["AA:BB".to_string()]);
+    }
+
+    #[test]
+    fn the_firewall_is_reported_only_when_it_was_read() {
+        let rows = |d: bool, p: bool, u: bool| json!([{ "name": "Domain", "enabled": d }, { "name": "Private", "enabled": p }, { "name": "Public", "enabled": u }]);
+        let raw = json!({ "running": true, "profiles": rows(true, false, true),
+                          "products": [{ "name": "Acme Firewall", "state": 266240 }, { "name": "Old Firewall", "state": 262144 }] });
+        assert_eq!(
+            firewall_object(&raw),
+            Some(
+                json!({ "running": true, "profiles": { "domain": true, "private": false, "public": true },
+                         "products": ["Acme Firewall"] })
+            )
+        );
+        // Stopped: on for no network. Nothing in Security Center: an empty list, not a missing one.
+        assert_eq!(
+            firewall_object(&json!({ "running": false, "profiles": [], "products": [] })),
+            Some(
+                json!({ "running": false, "profiles": { "domain": false, "private": false, "public": false },
+                         "products": [] })
+            )
+        );
+        // Running, but a profile is missing: not read.
+        assert_eq!(
+            firewall_object(&json!({ "running": true, "profiles": [], "products": [] })),
+            None
+        );
+        assert_eq!(firewall_object(&Value::Null), None);
+        assert!(FIREWALL_SCRIPT.is_ascii());
     }
 
     #[cfg(windows)]

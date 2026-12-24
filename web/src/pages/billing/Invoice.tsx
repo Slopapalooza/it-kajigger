@@ -6,7 +6,7 @@ import {
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import { Badge, Button, Card, cx, EmptyState, ErrorNote, Field, Input, Loading, Menu, Textarea, Tooltip, useFeedback, type MenuItem } from "@/components/ui";
-import { api, ApiError, errorMessage } from "@/lib/api";
+import { api, ApiError, errorMessage, noPage } from "@/lib/api";
 import { dateInput, fmtDateTime } from "@/lib/format";
 import { useCanEdit, useInvalidate, useScope } from "@/lib/scope";
 import { CopyButton, useUnsavedGuard } from "@/pages/automation/shared";
@@ -15,11 +15,12 @@ import { ClientSelect } from "@/pages/psa/pickers";
 import {
   addDays, InvoiceStatusBadge, isOpenInvoice, Money, PaymentMethod, paymentStatusLabel, paymentTone, sourceLabel, todayInput,
   useBillingSettings, useClientBilling, useTaxRates, describeMethod,
-  type BillingSettings, type InvoiceDetail, type Payment,
+  type BillingSettings, type ClientProfile, type InvoiceDetail, type Payment,
 } from "./common";
 import { computeTotals, ItemsEditor, ItemsTable, linesFromItems, linesPayload, linesSignature, validateLines, type Line, type Totals } from "./ItemsEditor";
 import { fmtCents, fmtPercent, toCents } from "./money";
 import { ChargeDialog, RecordPaymentDialog, RefundDialog, SendDialog } from "./PaymentDialogs";
+import { voidNote } from "./voidNote";
 
 // The shared Button keeps its horizontal padding on icon-only buttons, which squeezes the icon; this removes it.
 const iconOnly = "px-0!";
@@ -369,7 +370,7 @@ function ExistingInvoice({ id }: { id: string }) {
     [form, inv, rates.data],
   );
 
-  if (error) {
+  if (noPage(error, inv)) {
     if (error instanceof ApiError && error.status === 404) {
       return (
         <>
@@ -443,12 +444,15 @@ function ExistingInvoice({ id }: { id: string }) {
     navigate(scope.to(`/invoices/${res.id}`));
   });
   const voidInvoice = async () => {
+    // Without an answer, the question leaves out what automatic billing does.
+    const client = await api.get<ClientProfile>(`/billing/clients/${inv.client_id}`).catch(() => undefined);
+    const aboutTime = voidNote(inv.items, client);
     if (!(await confirm({
       title: `Void ${inv.display_number}?`,
       message: (
         <div className="space-y-2">
           <p>The invoice and its number stay on record, but it no longer counts as owed and the client can no longer pay it.</p>
-          {inv.items.some((i) => i.kind === "time") && <p>The ticket time on it becomes unbilled again.</p>}
+          {aboutTime && <p>{aboutTime}</p>}
           <p>You can reopen a void invoice as a draft later.</p>
         </div>
       ),

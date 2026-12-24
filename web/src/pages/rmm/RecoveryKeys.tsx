@@ -1,5 +1,5 @@
 // BitLocker page, Recovery keys tab: find a stored BitLocker recovery key by the Key ID on the recovery screen, by device,
-// or by serial number.
+// or by serial number. "Device removed" also lists the local admin passwords kept for deleted device records.
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { KeyRound, Search } from "lucide-react";
 import { useState } from "react";
@@ -9,6 +9,7 @@ import { plural } from "@/lib/format";
 import { useCan, useScope } from "@/lib/scope";
 import { RecoveryKeyTable, type RecoveryKey } from "./keyParts";
 import { Chips } from "./parts";
+import { RemovedDevicePasswords } from "./RemovedDevicePasswords";
 
 export default function RecoveryKeys() {
   const scope = useScope();
@@ -55,6 +56,8 @@ export default function RecoveryKeys() {
         />
       )}
       </div>
+      {/* Passwords of deleted device records are kept as their recovery keys are, so they are found in the same place. */}
+      {show === "orphaned" && <RemovedDevicePasswords q={search} />}
     </>
   );
 }

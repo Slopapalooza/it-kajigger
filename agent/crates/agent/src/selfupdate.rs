@@ -818,6 +818,11 @@ fn discard_downloads() {
 /// both download beside the installed binaries.
 static UPDATING: AtomicBool = AtomicBool::new(false);
 
+/// Whether an agent update is under way (a configuration restart waits for it, protocol section 16.18).
+pub fn in_progress() -> bool {
+    UPDATING.load(Ordering::SeqCst)
+}
+
 /// Holds `UPDATING` and lets go of it when dropped, also when the work in between fails.
 struct Updating;
 

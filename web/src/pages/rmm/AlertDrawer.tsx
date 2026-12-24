@@ -100,6 +100,9 @@ export function AlertDrawer({ id, onClose }: { id: number | null; onClose: () =>
                 ? <Link to={scope.forClient(a.client_id, `/backups?open=${backupMonitor}`)} className="inline-flex items-center gap-1.5 font-medium hover:text-brand-700"><DatabaseBackup className="size-3.5 text-ink-400" />Backup monitor</Link>
                 : <DeviceLink id={a.device_id} clientId={a.client_id} name={a.device_name} online={a.device_online} />}
             </Row>
+            {a.kind === "lockdown" && a.data?.other_device_id && (
+              <Row label="New device"><DeviceLink id={a.data.other_device_id} clientId={a.client_id} name={a.data.other_device_name ?? null} /></Row>
+            )}
             {!scope.clientId && <Row label="Client"><ClientLink id={a.client_id} name={a.client_name} /></Row>}
             <Row label="Kind">{sentence(a.kind)}</Row>
             <Row label="Triggered">{fmtDateTime(a.triggered_at)}</Row>

@@ -75,4 +75,14 @@ func TestTrackSources(t *testing.T) {
 	if ep.sourceOf("antivirus") != nil {
 		t.Error("a section nobody sets has a source")
 	}
+	// An empty list of items with ids keeps the weaker layers' items (mergeByID does), so their sources stay. An empty
+	// list over a whole value, or over nothing, replaces it.
+	trackSources(src, map[string]any{"conditions": []any{}, "reboot": []any{}, "files": []any{}}, "", 0)
+	if src["conditions[c1]"] != 2 || src["conditions[c2]"] != 1 || src["reboot"] != 0 || src["files"] != 0 {
+		t.Errorf("empty lists: %v", src)
+	}
+	merged := mergeConfig(map[string]any{"conditions": []any{map[string]any{"id": "c1"}}}, map[string]any{"conditions": []any{}})
+	if len(merged["conditions"].([]any)) != 1 {
+		t.Errorf("mergeByID no longer keeps items under an empty list: %v", merged)
+	}
 }

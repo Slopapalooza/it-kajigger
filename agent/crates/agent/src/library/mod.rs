@@ -62,6 +62,76 @@ const MAX_FETCH_FILES: usize = 100;
 const MAX_WRITABLE: usize = 20;
 const MAX_FOREIGN: usize = 50;
 
+/// Where images configurations name are kept, in `Library` (protocol section 16.11).
+pub const CONFIG_DIR: &str = ".configurations";
+
+/// The library images the policy's configurations name (16.11), once per file.
+pub fn config_images(config: &kajigger_common::policy::PolicyConfig) -> Vec<LibraryFileEntry> {
+    let kajigger_common::configs::Section::Present(section) = &config.configurations else {
+        return Vec::new();
+    };
+    let mut out: Vec<LibraryFileEntry> = Vec::new();
+    // A report-only item fetches nothing (16.38).
+    for item in section.items.iter().filter(|i| !i.report) {
+        let Ok(kajigger_common::configs::ConfigBody::Wallpaper(w)) = &item.body else { continue };
+        let images = w.desktop.iter().map(|d| &d.file).chain(w.lock_screen.iter());
+        for img in images {
+            if out.iter().any(|e| e.file_id == img.file_id) {
+                continue;
+            }
+            out.push(LibraryFileEntry {
+                file_id: img.file_id,
+                version_id: img.version_id,
+                name: img.name.clone(),
+                sha256: img.sha256.clone(),
+                size: img.size,
+                hidden: false,
+                unpack: "none".into(),
+                path: None,
+            });
+        }
+    }
+    out
+}
+
+/// Where configuration images go: `Library\.configurations\<version_id><extension>`, or nowhere when the policy's
+/// own files already keep that version (the configuration uses that copy). A file the policy keeps in another version
+/// fails.
+pub fn config_targets(
+    images: &[LibraryFileEntry],
+    it_folder: &Path,
+    policy_targets: &[Target],
+) -> (Vec<Target>, Vec<(LibraryFileEntry, String)>) {
+    let mut ok = Vec::new();
+    let mut failed = Vec::new();
+    for img in images {
+        if let Some(t) = policy_targets.iter().find(|t| t.entry.file_id == img.file_id) {
+            if t.entry.version_id != img.version_id || t.kind != Kind::File {
+                failed.push((img.clone(), "the file library keeps this file in another form or version".into()));
+            }
+            continue;
+        }
+        if !kajigger_common::validate::is_sha256_hex(&img.sha256) || img.file_id <= 0 || img.version_id <= 0 {
+            failed.push((img.clone(), "the image entry is not valid".into()));
+            continue;
+        }
+        let ext = img.name.rfind('.').map(|i| img.name[i..].to_ascii_lowercase()).unwrap_or_default();
+        if ![".jpg", ".jpeg", ".png", ".bmp"].contains(&ext.as_str()) {
+            failed.push((img.clone(), "the image is not a .jpg, .jpeg, .png, or .bmp file".into()));
+            continue;
+        }
+        let mut entry = img.clone();
+        entry.sha256 = entry.sha256.to_ascii_lowercase();
+        let path = it_folder.join(LIBRARY_DIR).join(CONFIG_DIR).join(format!("{}{ext}", img.version_id));
+        ok.push(Target {
+            entry,
+            kind: Kind::File,
+            path,
+        });
+    }
+    (ok, failed)
+}
+
 /// Lowercase hex.
 pub fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -113,11 +183,20 @@ struct Status {
     /// Set while the IT folder is usable.
     usable: Option<PathBuf>,
     problem: Option<String>,
+    /// A configurations pass asked for its images before the folder was looked at ([`Library::image_states`]).
+    asked_too_early: bool,
     writable_by_others: Vec<String>,
     foreign: Vec<String>,
     files: BTreeMap<i64, FileState>,
     /// The policy version whose downloads wait, and until when.
     delay: Option<(u64, tokio::time::Instant)>,
+}
+
+impl Status {
+    /// Whether it is known if the IT folder can be used: after a start, not before the first round looked at it.
+    fn knows_folder(&self) -> bool {
+        self.usable.is_some() || self.problem.is_some()
+    }
 }
 
 /// The file library of the running agent.
@@ -129,6 +208,8 @@ pub struct Library {
     in_use: Mutex<BTreeMap<i64, usize>>,
     /// Signaled when a job lets go of its files.
     released: Notify,
+    /// Signaled when it is known whether the IT folder can be used.
+    folder_looked_at: Notify,
     downloads: Semaphore,
     file_locks: Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
     /// Setting up or moving the IT folder (write) against placing and checking files (read).
@@ -223,6 +304,7 @@ impl Library {
             status: Mutex::new(Status::default()),
             in_use: Mutex::new(BTreeMap::new()),
             released: Notify::new(),
+            folder_looked_at: Notify::new(),
             downloads: Semaphore::new(PARALLEL_DOWNLOADS),
             file_locks: Mutex::new(HashMap::new()),
             folder_lock: tokio::sync::RwLock::new(()),
@@ -281,6 +363,59 @@ impl Library {
         self.lock_status().files.remove(&file_id);
     }
 
+    /// Waits until it is known whether the IT folder can be used, at most `limit`.
+    pub async fn folder_known(&self, limit: Duration) {
+        let known = async {
+            loop {
+                let looked_at = self.folder_looked_at.notified();
+                tokio::pin!(looked_at);
+                looked_at.as_mut().enable();
+                if self.lock_status().knows_folder() {
+                    return;
+                }
+                looked_at.await;
+            }
+        };
+        let _ = tokio::time::timeout(limit, known).await;
+    }
+
+    /// The state of each configuration image (16.11) of this policy, by version.
+    pub fn image_states(&self, config: &kajigger_common::policy::PolicyConfig) -> crate::configs::desires::Files {
+        use crate::configs::desires::FileState as S;
+        let images = config_images(config);
+        let mut out = crate::configs::desires::Files::new();
+        if images.is_empty() {
+            return out;
+        }
+        let manifest = self.lock_manifest().clone();
+        let mut status = self.lock_status();
+        let looked_at = status.knows_folder();
+        status.asked_too_early |= !looked_at && config.library.is_some();
+        let problem = if config.library.is_none() {
+            Some("the file library is not set up for this device".to_string())
+        } else if status.usable.is_none() {
+            status.problem.clone()
+        } else {
+            None
+        };
+        for img in images {
+            let state = if let Some(p) = &problem {
+                S::Failed(format!("the file library cannot place files on this device: {p}"))
+            } else if !looked_at {
+                S::Waiting
+            } else if let Some(placed) = manifest.get(img.file_id).filter(|p| p.version_id == img.version_id) {
+                S::Present(placed.path.to_string_lossy().into_owned())
+            } else {
+                match status.files.get(&img.file_id) {
+                    Some(f) if f.version_id == img.version_id && f.state == "failed" => S::Failed(f.error.clone()),
+                    _ => S::Waiting,
+                }
+            };
+            out.insert(img.version_id, state);
+        }
+        out
+    }
+
     /// The IT folder while it is usable.
     pub fn usable_folder(&self) -> Option<PathBuf> {
         self.lock_status().usable.clone()
@@ -310,6 +445,7 @@ impl Library {
             status.usable = None;
             status.problem = Some(why.clone());
         }
+        self.folder_looked_at.notify_waiters();
         let report = self.change(|m| {
             let new = m.folder_problem_reported.as_deref() != Some(why.as_str());
             m.folder_problem_reported = Some(why.clone());
@@ -409,11 +545,14 @@ impl Library {
             m.folder = Some(it.clone());
             m.configured = configured.to_string();
         });
-        let mut status = self.lock_status();
-        status.configured = configured.to_string();
-        status.expanded = Some(it.clone());
-        status.usable = Some(it.clone());
-        status.problem = None;
+        {
+            let mut status = self.lock_status();
+            status.configured = configured.to_string();
+            status.expanded = Some(it.clone());
+            status.usable = Some(it.clone());
+            status.problem = None;
+        }
+        self.folder_looked_at.notify_waiters();
         Ok(it)
     }
 
@@ -572,6 +711,12 @@ impl Library {
             let made = blocking(move || {
                 let staging = disk::make_staging(&library)?;
                 let mut created = Vec::new();
+                // Configuration images (16.11) have a folder of their own in `Library`, readable like it.
+                if let Some(parent) = dest.parent().filter(|p| !rules::same_path(&p.to_string_lossy(), &library.to_string_lossy())) {
+                    if kind == Kind::File && rules::same_path(&parent.to_string_lossy(), &library.join(CONFIG_DIR).to_string_lossy()) {
+                        created = disk::make_folder(parent, DirAcl::PublicRead, true)?.created;
+                    }
+                }
                 if kind == Kind::Folder {
                     let mut made = disk::Made::default();
                     disk::make_parents(&dest, &mut made)?;
@@ -842,13 +987,28 @@ impl Library {
         let Some(section) = policy.config.library.clone() else {
             return next;
         };
-        if self.setup_folder(core, &section.folder).await.is_err() {
+        let problem = self.lock_status().problem.clone();
+        let folder = self.setup_folder(core, &section.folder).await;
+        let changed = {
+            let mut status = self.lock_status();
+            std::mem::take(&mut status.asked_too_early) || status.problem != problem
+        };
+        if changed && !config_images(&policy.config).is_empty() {
+            // What a configurations pass found out about its images does not hold any more.
+            core.configs.wake();
+        }
+        if folder.is_err() {
             core.send_inventory(&[Section::Library]).await;
             return next;
         }
         let Some(it) = self.usable_folder() else { return next };
         let places = Places::system(&core.paths.data_dir);
-        let (targets, refused) = rules::targets(&section.files, &it, &places);
+        let (mut targets, mut refused) = rules::targets(&section.files, &it, &places);
+        // Configuration images (16.11): kept like the policy's files, but placed without the random delay.
+        let (config, config_refused) = config_targets(&config_images(&policy.config), &it, &targets);
+        let config_ids: BTreeSet<i64> = config.iter().map(|t| t.entry.file_id).collect();
+        targets.extend(config);
+        refused.extend(config_refused);
         let mut changed = false;
         for (entry, why) in &refused {
             self.failed(core, entry, &PathBuf::new(), why);
@@ -935,6 +1095,24 @@ impl Library {
             }
             schedule.checked();
         }
+
+        // Configuration images at once; the configurations look again when one is in place.
+        let (now_place, later): (Vec<Target>, Vec<Target>) =
+            plan.place.iter().cloned().partition(|t| config_ids.contains(&t.entry.file_id));
+        if !now_place.is_empty() {
+            let results = futures_util::future::join_all(
+                now_place.iter().map(|t| async move { (t, self.ensure(core, t, false).await) }),
+            )
+            .await;
+            for (t, result) in results {
+                if let Err(e) = result {
+                    self.failed(core, &t.entry, &t.path, &e);
+                }
+            }
+            changed = true;
+            core.configs.wake();
+        }
+        let plan = manifest::Plan { place: later, ..plan };
 
         // New files and versions: after the random delay of this policy version.
         if !plan.place.is_empty() {

@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -66,7 +67,11 @@ func (m *module) remoteReportKey(ctx context.Context) ([]byte, error) {
 		if err != nil || stored == "" {
 			return nil, err
 		}
-		return base64.StdEncoding.DecodeString(stored)
+		key, err := base64.StdEncoding.DecodeString(stored)
+		if err != nil {
+			return nil, fmt.Errorf("remote access report key: %w", errRemoteStored)
+		}
+		return key, nil
 	}
 	key, err := load()
 	if err != nil {
@@ -130,14 +135,13 @@ func checkRemoteReportCredential(key []byte, credential string) (int64, bool) {
 	return deviceID, true
 }
 
-// remoteReportURL is the address a device's module reports to; "" when the key is not available.
-func (m *module) remoteReportURL(ctx context.Context, deviceID int64) string {
+// remoteReportURL is the address a device's module reports to.
+func (m *module) remoteReportURL(ctx context.Context, deviceID int64) (string, error) {
 	key, err := m.remoteReportKey(ctx)
 	if err != nil {
-		slog.Warn("remote access report key unavailable", "err", err)
-		return ""
+		return "", err
 	}
-	return m.a.PublicURL() + "/remote/v1/d/" + remoteReportCredential(key, deviceID)
+	return m.a.PublicURL() + "/remote/v1/d/" + remoteReportCredential(key, deviceID), nil
 }
 
 // minuteCounter is a fixed-window rate limit: at most n events per key per minute.

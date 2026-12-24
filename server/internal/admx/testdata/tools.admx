@@ -1,0 +1,92 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A made-up template for the tests: every kind of value and option once. -->
+<policyDefinitions revision="1.0" schemaVersion="1.0" xmlns="http://schemas.microsoft.com/GroupPolicy/2006/07/PolicyDefinitions">
+  <policyNamespaces>
+    <target prefix="tools" namespace="Example.Policies.Tools" />
+    <using prefix="base" namespace="Example.Policies.Base" />
+  </policyNamespaces>
+  <resources minRequiredRevision="1.0" />
+  <categories>
+    <category name="Editor" displayName="$(string.Editor)">
+      <parentCategory ref="base:Tools" />
+    </category>
+  </categories>
+  <policies>
+    <policy name="Simple" class="Machine" displayName="$(string.Simple)" explainText="$(string.Simple_Help)" key="Software\Policies\Example\Tools" valueName="Simple">
+      <parentCategory ref="base:Tools" />
+      <supportedOn ref="base:Any" />
+    </policy>
+    <policy name="OnOff" class="Both" displayName="$(string.OnOff)" explainText="$(string.OnOff_Help)" key="\Software\Policies\Example\Tools\" valueName="OnOff">
+      <parentCategory ref="Editor" />
+      <supportedOn ref="base:Any" />
+      <enabledValue><string>yes</string></enabledValue>
+      <disabledValue><string>no</string></disabledValue>
+    </policy>
+    <policy name="Lists" class="User" displayName="$(string.Lists)" key="Software\Policies\Example\Lists">
+      <parentCategory ref="Editor" />
+      <supportedOn ref="base:Any" />
+      <enabledList defaultKey="Software\Policies\Example\Lists\Default">
+        <item valueName="A"><value><decimal value="5" /></value></item>
+        <item key="Software\Policies\Example\Lists\Own" valueName="B"><value><longDecimal value="5000000000" /></value></item>
+        <item valueName="C"><value><delete /></value></item>
+      </enabledList>
+      <disabledList>
+        <item valueName="D"><value><decimal value="0" /></value></item>
+      </disabledList>
+    </policy>
+    <policy name="Everything" class="Machine" displayName="$(string.Everything)" explainText="$(string.Everything_Help)" presentation="$(presentation.Everything)" key="Software\Policies\Example\Everything" valueName="On">
+      <parentCategory ref="Editor" />
+      <supportedOn ref="base:Any" />
+      <elements>
+        <boolean id="Plain" valueName="Plain" />
+        <boolean id="Written" valueName="Written">
+          <trueValue><string>on</string></trueValue>
+          <falseValue><string>off</string></falseValue>
+        </boolean>
+        <boolean id="OnlyLists">
+          <trueList><item valueName="L1"><value><decimal value="1" /></value></item></trueList>
+          <falseList><item valueName="L1"><value><decimal value="0" /></value></item></falseList>
+        </boolean>
+        <decimal id="Minutes" valueName="Minutes" minValue="5" maxValue="60" required="true" />
+        <decimal id="AsText" valueName="AsText" storeAsText="true" />
+        <longDecimal id="Bytes" valueName="Bytes" maxValue="18446744073709551615" />
+        <text id="Server" valueName="Server" required="true" maxLength="20" />
+        <text id="Folder" key="Software\Policies\Example\Everything\Paths" valueName="Folder" expandable="true" />
+        <multiText id="Hosts" valueName="Hosts" maxStrings="3" />
+        <enum id="Mode" valueName="Mode" required="true">
+          <item displayName="$(string.Mode_Low)"><value><decimal value="1" /></value></item>
+          <item displayName="$(string.Mode_High)">
+            <value><string>high</string></value>
+            <valueList><item valueName="ModeExtra"><value><decimal value="9" /></value></item></valueList>
+          </item>
+          <item displayName="$(string.Mode_None)"><value><delete /></value></item>
+        </enum>
+        <enum id="Level" valueName="Level">
+          <item displayName="$(string.Mode_Low)"><value><decimal value="1" /></value></item>
+          <item displayName="$(string.Mode_Low)"><value><decimal value="2" /></value></item>
+        </enum>
+        <list id="Named" key="Software\Policies\Example\Everything\Named" explicitValue="true" additive="true" />
+        <list id="Numbered" key="Software\Policies\Example\Everything\Numbered" valuePrefix="Site" expandable="true" />
+        <list id="Bare" key="Software\Policies\Example\Everything\Bare" />
+      </elements>
+    </policy>
+    <policy name="OnlyList" class="Machine" displayName="$(string.OnlyList)" presentation="$(presentation.OnlyList)" key="Software\Policies\Example\OnlyList">
+      <parentCategory ref="Editor" />
+      <supportedOn ref="base:Any" />
+      <elements>
+        <list id="Entries" valuePrefix="" />
+      </elements>
+    </policy>
+    <policy name="Extension" class="Machine" displayName="$(string.Extension)" key="Software\Policies\Example\Extension" valueName="Quota" clientExtension="{00000000-1111-2222-3333-444444444444}">
+      <parentCategory ref="nowhere:Lost" />
+      <supportedOn ref="base:Any" />
+    </policy>
+    <policy name="Broken" class="Machine" displayName="$(string.Simple)" key="Software\Policies\Example\Broken" valueName="X">
+      <parentCategory ref="Editor" />
+      <enabledValue><decimal value="-1" /></enabledValue>
+    </policy>
+    <policy name="Empty" class="Machine" displayName="$(string.Simple)" key="Software\Policies\Example\Empty">
+      <parentCategory ref="Editor" />
+    </policy>
+  </policies>
+</policyDefinitions>

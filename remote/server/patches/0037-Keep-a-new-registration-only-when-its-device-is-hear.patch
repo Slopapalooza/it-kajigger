@@ -1,0 +1,253 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 22:11:04 -0500
+Subject: [PATCH 37/37] Keep a new registration only when its device is heard
+ from again
+
+hbbs removes a registration it took more than a day ago when its device
+was not heard from again. Until now a refresh from any address counted.
+Now it counts when it comes from the address the device registered from,
+with any port. Another accepted registration with the device's uuid
+counts too, for devices whose datagrams each come from another address
+(two lines, or some carrier NATs).
+
+Registrations from the database are never removed this way, as before,
+and a device whose registration was removed is asked to register again
+and keeps its ID.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/peer.rs              |  15 ++--
+ src/rendezvous_server.rs | 156 ++++++++++++++++++++++++++++++++++++++-
+ 2 files changed, 161 insertions(+), 10 deletions(-)
+
+diff --git a/src/peer.rs b/src/peer.rs
+index 67e0c71..d68b89e 100644
+--- a/src/peer.rs
++++ b/src/peer.rs
+@@ -74,8 +74,8 @@ pub const MAX_PEER_ID_LEN: usize = 253;
+ /// ITKJ: the longest registration uuid taken. A device sends its machine's ID, well under 64
+ /// bytes; the uuid is kept in memory and in the database for as long as the registration.
+ pub const MAX_DEVICE_UUID_LEN: usize = 128;
+-/// ITKJ: a registration this run took whose device never registered again (RegisterPeer) is
+-/// removed after this long. A real device registers every few seconds while it runs.
++/// ITKJ: a registration this run took whose device was not heard from again (`Peer::itkj_heard`)
++/// is removed after this long. A real device refreshes it every 15 seconds while it runs.
+ pub const UNHEARD_REGISTRATION_TTL: std::time::Duration = std::time::Duration::from_secs(DAY_SECONDS);
+ 
+ #[derive(Debug, Default, Serialize, Deserialize, Clone)]
+@@ -95,7 +95,10 @@ pub(crate) struct Peer {
+     // pub(crate) disabled: bool,
+     pub(crate) reg_pk: (u32, Instant), // how often register_pk
+     // ITKJ: when this run created the entry (None when it came from the database), and whether
+-    // the device has registered (RegisterPeer) since. See `PeerMap::prune_unheard`.
++    // the device was heard from again since: a refresh (RegisterPeer) from the address it
++    // registered from, or another registration (RegisterPk) with its uuid that was accepted. A
++    // refresh alone would miss a device whose datagrams each come from another address, behind
++    // two lines or some carrier NATs. See `PeerMap::prune_unheard`.
+     pub(crate) itkj_new_at: Option<Instant>,
+     pub(crate) itkj_heard: bool,
+ }
+@@ -507,9 +510,9 @@ impl PeerMap {
+     }
+ 
+     /// ITKJ: removes, from memory and from the database, the entries this run created more than
+-    /// `ttl` ago whose device never registered again. A made-up registration (code review
++    /// `ttl` ago whose device was not heard from again. A made-up registration (code review
+     /// 2026-12-18, C-10) is a single RegisterPk; without this each one was kept for good. A real
+-    /// device sends RegisterPeer every few seconds, and one that went away right after its
++    /// device sends RegisterPeer every 15 seconds, and one that went away right after its
+     /// first registration is told to register again when it comes back. Returns how many went.
+     pub(crate) async fn prune_unheard(&self, ttl: std::time::Duration, now: Instant) -> usize {
+         let candidates: Vec<(String, LockPeer)> = {
+@@ -563,7 +566,7 @@ impl PeerMap {
+     }
+ }
+ 
+-/// ITKJ: an entry this run created more than `ttl` ago whose device never registered again.
++/// ITKJ: an entry this run created more than `ttl` ago whose device was not heard from again.
+ fn is_unheard(p: &Peer, ttl: std::time::Duration, now: Instant) -> bool {
+     !p.itkj_heard
+         && p.itkj_new_at
+diff --git a/src/rendezvous_server.rs b/src/rendezvous_server.rs
+index b4be33a..05a0393 100644
+--- a/src/rendezvous_server.rs
++++ b/src/rendezvous_server.rs
+@@ -648,7 +648,12 @@ impl RendezvousServer {
+                     }
+                     req_pk.0 += 1;
+                     req_pk.1 = Instant::now();
+-                    peer.write().await.reg_pk = req_pk;
++                    {
++                        let mut p = peer.write().await;
++                        p.reg_pk = req_pk;
++                        // ITKJ: registered again, with the uuid it has (see `Peer::itkj_heard`).
++                        p.itkj_heard |= !p.uuid.is_empty();
++                    }
+                     if ip_changed {
+                         let mut lock = IP_CHANGES.lock().await;
+                         let mut pruned = IP_CHANGES_PRUNED.lock().unwrap_or_else(|e| e.into_inner());
+@@ -876,10 +881,9 @@ impl RendezvousServer {
+     ) -> ResultType<()> {
+         let (request_pk, ip_change) = if let Some(old) = self.pm.get_in_memory(&id).await {
+             let mut old = old.write().await;
+-            // ITKJ: a device that registers again is not a made-up registration
+-            // (`PeerMap::prune_unheard`).
+-            old.itkj_heard = true;
+             let ip = socket_addr.ip();
++            // ITKJ: from the address it registered from, any port (see `Peer::itkj_heard`).
++            old.itkj_heard |= ip == old.socket_addr.ip();
+             let ip_change = if old.socket_addr.port() != 0 {
+                 ip != old.socket_addr.ip()
+             } else {
+@@ -2716,6 +2720,150 @@ mod tests {
+         assert_eq!(counts.writes.load(Ordering::SeqCst), 0);
+     }
+ 
++    fn register_peer(id: &str) -> BytesMut {
++        let mut msg = RendezvousMessage::new();
++        msg.set_register_peer(RegisterPeer { id: id.to_owned(), ..Default::default() });
++        BytesMut::from(&msg.write_to_bytes().unwrap()[..])
++    }
++
++    /// Two days on, for `PeerMap::prune_unheard`.
++    fn two_days_on() -> Instant {
++        Instant::now() + UNHEARD_REGISTRATION_TTL * 2
++    }
++
++    #[hbb_common::tokio::test]
++    async fn registrations_nobody_uses_go_after_a_day() {
++        const COUNT: usize = 2_000;
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("peers.sqlite3").to_str().unwrap().to_owned();
++        let mut pm = PeerMap::open(&path, 1_000_000).await.unwrap();
++        let mut rs = server_with(pm.clone());
++        let mut socket = create_udp_listener(Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), 0, 0).await.unwrap();
++        let device = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
++        device.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
++        // The longest of everything, each registered once from one address.
++        let held = crate::itkj_test_memory::held();
++        let id = |i: usize| format!("{i:0>MAX_PEER_ID_LEN$}");
++        let ip = "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff";
++        for i in 0..COUNT {
++            let peer = pm.get_or(&id(i)).await;
++            let uuid = Bytes::from(vec![1u8; MAX_DEVICE_UUID_LEN]);
++            let pk = Bytes::from(vec![1u8; 32]);
++            pm.update_pk(id(i), peer, format!("[{ip}]:40000").parse().unwrap(), uuid, pk, ip.to_owned()).await;
++        }
++        assert!(pm.save_changes().await);
++        let each = (crate::itkj_test_memory::held() - held) as usize / COUNT;
++        println!("{each} bytes in memory for each registration");
++        assert!(each < 2_000, "{each}");
++        // Then refreshed from another one.
++        for i in 0..COUNT {
++            rs.handle_udp(&register_peer(&id(i)), device.local_addr().unwrap(), &mut socket, "").await.unwrap();
++        }
++        assert_eq!(pm.prune_unheard(UNHEARD_REGISTRATION_TTL, Instant::now()).await, 0);
++        assert_eq!(pm.db.ids_after("", 10_000).await.unwrap().len(), COUNT);
++        assert_eq!(pm.prune_unheard(UNHEARD_REGISTRATION_TTL, two_days_on()).await, COUNT);
++        assert!(!pm.is_in_memory(&id(0)).await);
++        assert!(pm.db.ids_after("", 10_000).await.unwrap().is_empty());
++    }
++
++    #[hbb_common::tokio::test]
++    async fn a_removed_device_registers_again_with_its_id() {
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("peers.sqlite3").to_str().unwrap().to_owned();
++        let pm = PeerMap::open(&path, 1_000).await.unwrap();
++        let mut rs = server_with(pm.clone());
++        let mut socket = create_udp_listener(Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), 0, 0).await.unwrap();
++        let device = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
++        device.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
++        let answer = || {
++            let mut buf = [0u8; 1024];
++            let n = device.recv(&mut buf).unwrap();
++            RendezvousMessage::parse_from_bytes(&buf[..n]).unwrap()
++        };
++        for round in 0..2 {
++            // As a device does: a refresh, and the registration hbbs asks for in its answer.
++            rs.handle_udp(&register_peer("400000001"), device.local_addr().unwrap(), &mut socket, "").await.unwrap();
++            assert!(answer().register_peer_response().request_pk, "{round}");
++            // The limit on new IDs is shared with the other tests: wait for a free one.
++            loop {
++                IP_BLOCKER.lock().await.remove("127.0.0.1");
++                rs.handle_udp(&register_pk(400_000_001), device.local_addr().unwrap(), &mut socket, "").await.unwrap();
++                match answer().register_pk_response().result.enum_value().unwrap() {
++                    register_pk_response::Result::OK => break,
++                    other => assert_eq!(other, TOO_FREQUENT),
++                }
++                hbb_common::tokio::time::sleep(Duration::from_millis(100)).await;
++            }
++            assert!(pm.save_changes().await);
++            assert_eq!(pm.db.get_peer("400000001").await.unwrap().unwrap().uuid, b"uuid");
++            // It went away right after that.
++            if round == 0 {
++                assert_eq!(pm.prune_unheard(UNHEARD_REGISTRATION_TTL, two_days_on()).await, 1);
++                assert!(pm.db.get_peer("400000001").await.unwrap().is_none());
++            }
++        }
++        // This time it stays, and refreshes.
++        rs.handle_udp(&register_peer("400000001"), device.local_addr().unwrap(), &mut socket, "").await.unwrap();
++        assert!(!answer().register_peer_response().request_pk);
++        assert_eq!(pm.prune_unheard(UNHEARD_REGISTRATION_TTL, two_days_on()).await, 0);
++    }
++
++    #[hbb_common::tokio::test]
++    async fn a_device_in_use_is_never_removed() {
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("peers.sqlite3").to_str().unwrap().to_owned();
++        let db = crate::database::Database::new(&path).await.unwrap();
++        for id in ["400000100", "400000101"] {
++            db.insert_peer(id, b"uuid", &[7u8; 32], r#"{"ip":"198.51.100.1"}"#).await.unwrap();
++        }
++        let mut pm = PeerMap::open(&path, 1_000).await.unwrap();
++        let mut rs = server_with(pm.clone());
++        // Bound to the loopback address, so no answer to the addresses below leaves this computer.
++        let mut socket = create_udp_listener(Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), 0, 0).await.unwrap();
++        // The address each datagram of a device comes from.
++        let cases: [(&str, fn(usize) -> String); 7] = [
++            ("one address", |_| "192.0.2.1:40000".to_owned()),
++            ("another port for each datagram", |n| format!("192.0.2.2:{}", 40_000 + n)),
++            ("a new address after registering", |n| format!("192.0.2.{}:40000", if n == 0 { 3 } else { 4 })),
++            ("two lines in turn", |n| format!("192.0.2.{}:40000", 5 + n % 2)),
++            ("another address for each datagram", |n| format!("192.0.2.{}:40000", 20 + n)),
++            ("IPv4, then IPv6", |n| if n < 2 { "192.0.2.7:40000".to_owned() } else { "[2001:db8::7]:40000".to_owned() }),
++            ("IPv6 with a new address now and then", |n| format!("[2001:db8::8:{}]:40000", n / 3)),
++        ];
++        for (i, (name, from)) in cases.iter().enumerate() {
++            let id = 400_000_010 + i as u32;
++            let mut sent = 0;
++            let mut next = || {
++                sent += 1;
++                from(sent - 1).parse::<SocketAddr>().unwrap()
++            };
++            // The first registration, past the limit on new IDs that all tests share.
++            let (peer, addr) = (pm.get_or(&id.to_string()).await, next());
++            let (uuid, pk) = (Bytes::from_static(b"uuid"), Bytes::from(vec![7u8; 32]));
++            pm.update_pk(id.to_string(), peer.clone(), addr, uuid, pk, addr.ip().to_string()).await;
++            for _ in 0..6 {
++                let addr = next();
++                let asked = addr.ip() != peer.read().await.socket_addr.ip();
++                rs.handle_udp(&register_peer(&id.to_string()), addr, &mut socket, "").await.ok();
++                if asked {
++                    rs.handle_udp(&register_pk(id), next(), &mut socket, "").await.ok();
++                }
++                // As if the next one were half a minute later.
++                let mut p = peer.write().await;
++                p.last_reg_time = get_expired_time();
++                p.reg_pk = (0, get_expired_time());
++            }
++            assert!(peer.read().await.itkj_heard, "{name}");
++        }
++        // One from an earlier run, asked to register because its address is another one now. Its
++        // refresh never came, and that of the other one did not even start.
++        rs.handle_udp(&register_pk(400_000_100), "192.0.2.9:40000".parse().unwrap(), &mut socket, "").await.ok();
++        assert!(pm.is_in_memory("400000100").await);
++        assert!(pm.save_changes().await);
++        assert_eq!(pm.prune_unheard(UNHEARD_REGISTRATION_TTL, two_days_on()).await, 0);
++        assert_eq!(pm.db.ids_after("", 100).await.unwrap().len(), cases.len() + 2);
++    }
++
+     #[hbb_common::tokio::test]
+     async fn an_id_stays_with_its_device_while_writing_fails() {
+         let dir = tempfile::tempdir().unwrap();

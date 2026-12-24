@@ -87,8 +87,13 @@ pub fn add_to(env: &mut Vec<(String, String)>) {
 
 /// `--cache-location=<folder>` for Chocolatey commands, so its package cache is never in a folder users can prepare.
 pub fn choco_cache_arg() -> Option<String> {
+    choco_cache().map(|dir| format!("--cache-location={}", dir.display()))
+}
+
+/// The folder of [`choco_cache_arg`].
+pub fn choco_cache() -> Option<PathBuf> {
     FOLDERS.get()?;
-    current().map(|dir| format!("--cache-location={}", dir.join("chocolatey").display()))
+    current().map(|dir| dir.join("chocolatey"))
 }
 
 /// Closes `root` to everyone but SYSTEM and Administrators, removes what earlier starts left in it (without following

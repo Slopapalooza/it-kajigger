@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<policyDefinitionResources revision="1.0" schemaVersion="1.0" xmlns="http://schemas.microsoft.com/GroupPolicy/2006/07/PolicyDefinitions">
+  <displayName>Tools</displayName>
+  <description>The example tools</description>
+  <resources>
+    <stringTable>
+      <string id="Editor">Editor</string>
+      <string id="Simple">Start the tools with Windows</string>
+      <string id="Simple_Help">The tools start with Windows.
+
+Without this setting, people start them by hand.</string>
+      <string id="OnOff">Check spelling</string>
+      <string id="OnOff_Help">Checks the spelling of what people write.</string>
+      <string id="Lists">Use the default colors</string>
+      <string id="Everything">Set up the editor</string>
+      <string id="Everything_Help">Sets up the editor for a workplace.</string>
+      <string id="Mode_Low">Low</string>
+      <string id="Mode_High">High</string>
+      <string id="Mode_None">Leave it to the editor</string>
+      <string id="OnlyList">Trusted sites of the editor</string>
+      <string id="Extension">Limit the space of the editor</string>
+    </stringTable>
+    <presentationTable>
+      <presentation id="Everything">
+        <text>These settings apply
+          to new documents.</text>
+        <checkBox refId="Plain" defaultChecked="true">Save automatically</checkBox>
+        <checkBox refId="Written">Show the ruler</checkBox>
+        <checkBox refId="OnlyLists">Use the lists</checkBox>
+        <decimalTextBox refId="Minutes" defaultValue="15">Minutes between saves:</decimalTextBox>
+        <decimalTextBox refId="AsText" defaultValue="7">Copies to keep</decimalTextBox>
+        <longDecimalTextBox refId="Bytes" defaultValue="4294967296">Largest document</longDecimalTextBox>
+        <textBox refId="Server"><label>Server:</label><defaultValue>files.example.com</defaultValue></textBox>
+        <comboBox refId="Folder"><label>Folder</label><default>%USERPROFILE%\Documents</default><suggestion>%USERPROFILE%\Documents</suggestion><suggestion>D:\Documents</suggestion></comboBox>
+        <multiTextBox refId="Hosts">Hosts</multiTextBox>
+        <dropdownList refId="Mode" noSort="true">Mode</dropdownList>
+        <dropdownList refId="Level" defaultItem="1">Level</dropdownList>
+        <listBox refId="Named">Named entries</listBox>
+        <listBox refId="Numbered">Numbered entries</listBox>
+      </presentation>
+      <presentation id="OnlyList">
+        <listBox refId="Entries">Sites</listBox>
+      </presentation>
+    </presentationTable>
+  </resources>
+</policyDefinitionResources>

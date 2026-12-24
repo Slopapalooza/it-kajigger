@@ -1,14 +1,13 @@
 // Small display pieces shared by the RMM pages.
 import { TabStrip, type StripTab } from "@/components/tabstrip";
 import * as Popover from "@radix-ui/react-popover";
-import {
-  Box, CheckCircle2, Laptop, Lock, LockOpen, Monitor, RotateCw, Server, ShieldAlert, UserCheck, Wrench, X, XCircle, type LucideIcon,
-} from "lucide-react";
+import { Box, CheckCircle2, Laptop, Lock, LockOpen, Monitor, RotateCw, Server, ShieldAlert, Tablet, UserCheck, Wrench, X, XCircle, type LucideIcon } from "lucide-react";
 import type { ReactNode } from "react";
 import { Link } from "react-router";
 import { OnlineDot } from "@/components/bits";
 import { Badge, cx, Meter, Tooltip, type Tone } from "@/components/ui";
 import { fmtDateTime, timeAgo } from "@/lib/format";
+import { patchSeverityTone, UNRATED_COUNTS_AS } from "./patchTerms";
 import type { Device, DeviceType } from "./types";
 
 export const dash = <span className="text-ink-300">—</span>;
@@ -17,6 +16,7 @@ export const dash = <span className="text-ink-300">—</span>;
 export const DEVICE_TYPES: { value: DeviceType; label: string; icon: LucideIcon }[] = [
   { value: "laptop", label: "Laptop", icon: Laptop },
   { value: "desktop", label: "Desktop", icon: Monitor },
+  { value: "tablet", label: "Tablet", icon: Tablet },
   { value: "server", label: "Server", icon: Server },
   { value: "vm", label: "Virtual machine", icon: Box },
 ];
@@ -31,7 +31,7 @@ export function deviceTypeIcon(t: DeviceType): LucideIcon {
   return DEVICE_TYPES.find((x) => x.value === t)?.icon ?? Monitor;
 }
 
-/** A small icon for what the device is (laptop, desktop, server, or virtual machine), named on hover. */
+/** A small icon for what the device is (laptop, desktop, tablet, server, or virtual machine), named on hover. */
 export function DeviceTypeIcon({ device, className }: { device: Pick<Device, "device_type" | "role" | "is_virtual">; className?: string }) {
   const t = deviceTypeOf(device);
   const Icon = deviceTypeIcon(t);
@@ -62,6 +62,12 @@ export function LabelBadge({ value, tones, labels }: { value: string | null | un
   return <Badge tone={tones[value] ?? "gray"} dot>{labels?.[value] ?? sentence(value)}</Badge>;
 }
 
+/** The severity a Windows update counts as; pointing at it says when Microsoft gave none. */
+export function SeverityBadge({ update: u }: { update: { severity: string; rated_severity: string } }) {
+  const badge = <LabelBadge value={u.rated_severity} tones={patchSeverityTone} />;
+  return u.rated_severity === u.severity ? badge : <Tooltip content={`Microsoft gave this update no rating. ${UNRATED_COUNTS_AS}`}><span>{badge}</span></Tooltip>;
+}
+
 function IconBadge({ tone, icon: Icon, children, tip }: { tone: Tone; icon: LucideIcon; children: ReactNode; tip?: ReactNode }) {
   const badge = (
     <span>
@@ -81,13 +87,14 @@ export function LockdownBadge({ desired, actual, reason }: { desired: boolean; a
 
 /** The state badges shown in the device grid and the device header. */
 export function DeviceBadges({ d, compact }: { d: Device; compact?: boolean }) {
-  const any = d.isolation_desired || d.isolation_actual || d.in_maintenance || d.approval !== "approved" || d.reboot_pending || d.active_threats > 0;
+  const any = d.isolation_desired || d.isolation_actual || d.in_maintenance || d.approval !== "approved" || d.reboot_pending || d.active_threats > 0 || !!d.claims_waiting;
   if (!any) return null;
   return (
     <span className="inline-flex flex-wrap items-center gap-1">
       <LockdownBadge desired={d.isolation_desired} actual={d.isolation_actual} reason={d.isolation_reason} />
       {d.active_threats > 0 && <IconBadge tone="red" icon={ShieldAlert} tip="Active threats reported by antivirus">{d.active_threats} {d.active_threats === 1 ? "threat" : "threats"}</IconBadge>}
       {d.approval === "pending" && <IconBadge tone="purple" icon={UserCheck} tip="The agent stays dormant until a technician approves this device">Pending approval</IconBadge>}
+      {!!d.claims_waiting && <IconBadge tone="purple" icon={UserCheck} tip="A computer enrolled as this device without proving it. Accept or reject it on the device's page.">To confirm</IconBadge>}
       {d.approval === "rejected" && <IconBadge tone="gray" icon={XCircle}>Rejected</IconBadge>}
       {d.reboot_pending && <IconBadge tone="yellow" icon={RotateCw} tip="Windows is waiting for a restart">{compact ? "Restart" : "Restart pending"}</IconBadge>}
       {d.in_maintenance && (

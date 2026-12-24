@@ -165,7 +165,16 @@ func (m *module) putConfig(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	m.a.Audit(r, "update", "setting", settingKey, 0, "Updated NetBox integration settings")
-	return m.getConfig(w, r)
+	view, err := m.configView(r)
+	if err != nil {
+		return err
+	}
+	view["warning"] = ""
+	if c, err := NewClient(ctx, m.a); err == nil {
+		view["warning"] = c.savedWarning(ctx)
+	}
+	httpx.OK(w, view)
+	return nil
 }
 
 // testConnection checks the saved settings against /api/status/. Administrators may send
@@ -183,7 +192,7 @@ func (m *module) testConnection(w http.ResponseWriter, r *http.Request) error {
 	}
 	ctx := r.Context()
 	fail := func(msg string) error {
-		httpx.OK(w, map[string]any{"ok": false, "netbox_version": nil, "error": msg})
+		httpx.OK(w, map[string]any{"ok": false, "netbox_version": nil, "error": msg, "warning": ""})
 		return nil
 	}
 	var c *Client
@@ -236,7 +245,7 @@ func (m *module) testConnection(w http.ResponseWriter, r *http.Request) error {
 		}
 		return err
 	}
-	httpx.OK(w, map[string]any{"ok": true, "netbox_version": version, "error": nil})
+	httpx.OK(w, map[string]any{"ok": true, "netbox_version": version, "error": nil, "warning": versionWarning(version)})
 	return nil
 }
 

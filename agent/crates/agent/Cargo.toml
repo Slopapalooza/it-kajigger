@@ -65,6 +65,7 @@ windows-sys = { version = "0.101", features = [
   "Win32_System_Time",
   "Win32_System_LibraryLoader",
   "Win32_System_Services",
+  "Win32_System_Power",
   "Win32_System_EventLog",
   "Win32_Graphics_Gdi",
   "Win32_Graphics_Printing",
@@ -76,6 +77,9 @@ windows-sys = { version = "0.101", features = [
   "Win32_Globalization",
   "Win32_NetworkManagement_IpHelper",
   "Win32_NetworkManagement_Ndis",
+  "Win32_NetworkManagement_NetManagement",
+  "Win32_NetworkManagement_Rras",
+  "Win32_Networking_ActiveDirectory",
   "Win32_Networking_WinSock",
 ] }
 

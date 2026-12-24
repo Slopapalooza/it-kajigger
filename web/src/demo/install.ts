@@ -17,6 +17,9 @@ import { register as registerSoftware } from "./data/software";
 import { register as registerFields } from "./data/fields";
 import { register as registerAdmin } from "./data/admin";
 import { register as registerLibrary } from "./data/library";
+import { register as registerConfigurations } from "./data/configurations";
+import { register as registerCompliance } from "./data/compliance";
+import { register as registerPolicyTemplates } from "./data/policyTemplates";
 
 export function installDemo() {
   // Order matters only where patterns overlap: the first registered route that matches answers.
@@ -27,6 +30,9 @@ export function installDemo() {
   registerGhost();
   registerSoftware();
   registerLibrary();
+  registerConfigurations();
+  registerCompliance();
+  registerPolicyTemplates();
   registerRmm();
   registerPsa();
   registerBilling();

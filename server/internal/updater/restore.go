@@ -270,6 +270,16 @@ func (u *Updater) installRestore(ctx context.Context, req *release.Request, st *
 		u.rollback(ctx, st, err.Error(), name)
 		return
 	}
+	// Before the step ends: an updater that restarts after it takes the restore for done.
+	if firstRun {
+		if err := u.checkAdministrator(ctx); err != nil {
+			if u.stopping(ctx, st) {
+				return
+			}
+			u.rollback(ctx, st, err.Error(), name)
+			return
+		}
+	}
 	u.endStep(st, "done", "")
 
 	u.beginStep(st, release.StepCleanup)
@@ -291,6 +301,11 @@ func (u *Updater) installRestore(ctx context.Context, req *release.Request, st *
 func (u *Updater) replaceWith(ctx context.Context, st *release.Status, info backupInfo) error {
 	cctx, cancel := context.WithTimeout(ctx, composeTimeout)
 	defer cancel()
+	if st.Source == release.SourceFirstRun {
+		if err := u.closeFirstRun(st); err != nil {
+			return err
+		}
+	}
 	u.logf(st, "Stopping the server")
 	if err := u.d.compose(cctx, nil, nil, "stop", serverService); err != nil {
 		u.logf(st, "Stopping the server failed (%v); removing its container", err)

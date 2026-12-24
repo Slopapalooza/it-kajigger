@@ -1,0 +1,293 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 17:39:10 -0500
+Subject: [PATCH 34/37] Let devices register while the registration table is
+ full, and search it once a minute
+
+hbbs counts registrations per source address in a table of at most
+100,000 sources. A device whose address had no place in a full table was
+refused until a place became free, up to a day later, and each
+registration from such an address searched the whole table for stale
+sources.
+
+- A source that finds the table full registers without counts of its
+  own, so a new device, or one whose address changed, registers as
+  usual. The limit on new IDs for all sources together, the checks on
+  the uuid and the key, and the rule for live registrations still apply
+  to it.
+- A source that is in the table keeps its place and its limits. The
+  table does not grow beyond 100,000 sources.
+- Stale sources are dropped at most once a minute, however full the
+  table is.
+- The line about a full table and the line about too many new IDs are
+  written at most once a minute each, with the number held back.
+
+The decision is a function of its own now (may_register_from), so the
+tests cover it without a running server.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/peer.rs              |   2 +-
+ src/rendezvous_server.rs | 198 +++++++++++++++++++++++++++------------
+ 2 files changed, 138 insertions(+), 62 deletions(-)
+
+diff --git a/src/peer.rs b/src/peer.rs
+index a024d9b..ec2e782 100644
+--- a/src/peer.rs
++++ b/src/peer.rs
+@@ -10,7 +10,7 @@ use hbb_common::{
+ use serde_derive::{Deserialize, Serialize};
+ use std::{collections::HashMap, collections::HashSet, net::SocketAddr, sync::Arc, time::Instant};
+ 
+-type IpBlockMap = HashMap<String, ((u32, Instant), (HashSet<String>, Instant))>;
++pub(crate) type IpBlockMap = HashMap<String, ((u32, Instant), (HashSet<String>, Instant))>;
+ type UserStatusMap = HashMap<Vec<u8>, Arc<(Option<Vec<u8>>, bool)>>;
+ type IpChangesMap = HashMap<String, (Instant, HashMap<String, i32>)>;
+ lazy_static::lazy_static! {
+diff --git a/src/rendezvous_server.rs b/src/rendezvous_server.rs
+index 56b8aac..a28c7e5 100644
+--- a/src/rendezvous_server.rs
++++ b/src/rendezvous_server.rs
+@@ -545,10 +545,12 @@ impl RendezvousServer {
+                                 .unwrap_or_else(|e| e.into_inner())
+                                 .take(Instant::now());
+                             if !allowed {
+-                                log::warn!(
+-                                    "ITKJ refused to register the new ID {:?} from {addr}: too many new IDs this minute",
+-                                    crate::itkj::printable_id(&id)
+-                                );
++                                if let Some(held) = NEW_ID_LOG.due() {
++                                    log::warn!(
++                                        "ITKJ refused to register the new ID {:?} from {addr}: too many new IDs this minute ({held} more since the last line)",
++                                        crate::itkj::printable_id(&id)
++                                    );
++                                }
+                                 return send_rk_res(socket, addr, TOO_FREQUENT).await;
+                             }
+                             self.pm.get_or(&id).await
+@@ -1339,39 +1341,8 @@ impl RendezvousServer {
+ 
+     async fn check_ip_blocker(&self, ip: &str, id: &str) -> bool {
+         let mut lock = IP_BLOCKER.lock().await;
+-        let now = Instant::now();
+-        // ITKJ: upstream kept an entry for every source that ever registered and only the
+-        // console's "ip-blocker" command dropped stale ones, so registrations from ever new
+-        // addresses (UDP, so the source can be forged) grew the table without end.
+-        if !lock.contains_key(ip) && !make_room_in_ip_blocker(&mut lock, now) {
+-            log::warn!("ITKJ refused a registration from a new source: the registration table is full");
+-            return false;
+-        }
+-        if let Some(old) = lock.get_mut(ip) {
+-            let counter = &mut old.0;
+-            if counter.1.elapsed().as_secs() > IP_BLOCK_DUR {
+-                counter.0 = 0;
+-            } else if counter.0 > 30 {
+-                return false;
+-            }
+-            counter.0 += 1;
+-            counter.1 = now;
+-
+-            let counter = &mut old.1;
+-            let is_new = counter.0.get(id).is_none();
+-            if counter.1.elapsed().as_secs() > DAY_SECONDS {
+-                counter.0.clear();
+-            } else if counter.0.len() > 300 {
+-                return !is_new;
+-            }
+-            if is_new {
+-                counter.0.insert(id.to_owned());
+-            }
+-            counter.1 = now;
+-        } else {
+-            lock.insert(ip.to_owned(), ((0, now), (Default::default(), now)));
+-        }
+-        true
++        let mut pruned = IP_BLOCKER_PRUNED.lock().unwrap_or_else(|e| e.into_inner());
++        may_register_from(&mut lock, &mut pruned, ip, id, Instant::now())
+     }
+ 
+     fn parse_relay_servers(&mut self, relay_servers: &str) {
+@@ -1904,31 +1875,83 @@ fn may_move_registration(current: SocketAddr, elapsed_ms: i64, from: SocketAddr)
+         || !crate::itkj::keep_live_registration()
+ }
+ 
+-/// ITKJ: sources IP_BLOCKER holds before stale ones are dropped (at most once a minute), and
+-/// the most it holds at all. A full table refuses registrations from new sources (existing
+-/// devices keep theirs) until entries go stale: a day after a source's last registration, as
+-/// the console's "ip-blocker" command counts it.
++/// ITKJ: sources IP_BLOCKER holds before stale ones are dropped, and the most it holds at all.
++/// A source is stale a day after its last registration, as the console's "ip-blocker" command
++/// counts it. Dropping them reads the whole table, in the loop that serves every device and
++/// viewer, so it happens at most once a minute, however full the table is.
+ const IP_BLOCKER_PRUNE_AT: usize = 10_000;
+ const IP_BLOCKER_MAX: usize = 100_000;
+ const IP_BLOCKER_PRUNE_EVERY: Duration = Duration::from_secs(60);
+ static IP_BLOCKER_PRUNED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+-
+-/// Whether IP_BLOCKER has room for one more source, dropping stale entries first when it is
+-/// large. Also drops IP_CHANGES entries the console would drop.
+-fn make_room_in_ip_blocker(
+-    blocker: &mut HashMap<String, ((u32, Instant), (std::collections::HashSet<String>, Instant))>,
++/// ITKJ: registrations that found the table full, and new IDs beyond the rate for them, each
++/// logged at most once a minute.
++static TABLE_FULL_LOG: crate::itkj::LogEvery = crate::itkj::LogEvery::new(Duration::from_secs(60));
++static NEW_ID_LOG: crate::itkj::LogEvery = crate::itkj::LogEvery::new(Duration::from_secs(60));
++
++/// Whether the source `ip` may register the ID `id` now, and counts it: some 30 registrations a
++/// minute and 300 IDs a day for each source.
++///
++/// ITKJ: upstream kept an entry for every source that ever registered, so the table grew without
++/// end. Now it is bounded. A source that is in it keeps its place and its counts. One that finds
++/// it full registers without counts of its own: a new device, or one whose address changed, must
++/// be able to register then too. The rate of new IDs for all sources together
++/// (itkj_net::NEW_IDS) and the checks on the uuid, the key, and a live registration still apply.
++fn may_register_from(
++    blocker: &mut IpBlockMap,
++    pruned: &mut Option<Instant>,
++    ip: &str,
++    id: &str,
+     now: Instant,
+ ) -> bool {
++    if !blocker.contains_key(ip) && !make_room_in_ip_blocker(blocker, pruned, now) {
++        if let Some(held) = TABLE_FULL_LOG.due() {
++            log::warn!(
++                "ITKJ registration table is full ({} sources): other sources register without limits of their own ({held} more since the last line)",
++                blocker.len()
++            );
++        }
++        return true;
++    }
++    if let Some(old) = blocker.get_mut(ip) {
++        let counter = &mut old.0;
++        if now.saturating_duration_since(counter.1).as_secs() > IP_BLOCK_DUR {
++            counter.0 = 0;
++        } else if counter.0 > 30 {
++            return false;
++        }
++        counter.0 += 1;
++        counter.1 = now;
++
++        let counter = &mut old.1;
++        let is_new = counter.0.get(id).is_none();
++        if now.saturating_duration_since(counter.1).as_secs() > DAY_SECONDS {
++            counter.0.clear();
++        } else if counter.0.len() > 300 {
++            return !is_new;
++        }
++        if is_new {
++            counter.0.insert(id.to_owned());
++        }
++        counter.1 = now;
++    } else {
++        blocker.insert(ip.to_owned(), ((0, now), (Default::default(), now)));
++    }
++    true
++}
++
++/// Whether IP_BLOCKER has room for one more source, dropping stale entries first when it is
++/// large and that was not done in the last minute (`pruned`: when it was). Also drops IP_CHANGES
++/// entries the console would drop.
++fn make_room_in_ip_blocker(blocker: &mut IpBlockMap, pruned: &mut Option<Instant>, now: Instant) -> bool {
+     if blocker.len() < IP_BLOCKER_PRUNE_AT {
+         return true;
+     }
+-    let mut pruned = IP_BLOCKER_PRUNED.lock().unwrap_or_else(|e| e.into_inner());
+-    let due = pruned.map(|t| now.duration_since(t) >= IP_BLOCKER_PRUNE_EVERY).unwrap_or(true);
+-    if due || blocker.len() >= IP_BLOCKER_MAX {
++    let due = pruned.map(|t| now.saturating_duration_since(t) >= IP_BLOCKER_PRUNE_EVERY).unwrap_or(true);
++    if due {
+         *pruned = Some(now);
+         blocker.retain(|_, (a, b)| {
+-            now.duration_since(a.1).as_secs() <= IP_BLOCK_DUR
+-                || now.duration_since(b.1).as_secs() <= DAY_SECONDS
++            now.saturating_duration_since(a.1).as_secs() <= IP_BLOCK_DUR
++                || now.saturating_duration_since(b.1).as_secs() <= DAY_SECONDS
+         });
+         if let Ok(mut changes) = IP_CHANGES.try_lock() {
+             changes.retain(|_, v| v.0.elapsed().as_secs() < IP_CHANGE_DUR_X2 && v.1.len() > 1);
+@@ -2358,22 +2381,75 @@ mod tests {
+         assert!(may_move_registration("0.0.0.0:0".parse().unwrap(), 0, elsewhere));
+     }
+ 
++    /// A registration table with as many sources as it holds, each last seen at `now`.
++    fn full_registration_table(now: Instant) -> IpBlockMap {
++        (0..IP_BLOCKER_MAX)
++            .map(|i| (format!("source-{i}"), ((0, now), (Default::default(), now))))
++            .collect()
++    }
++
+     #[test]
+     fn the_registration_table_is_bounded() {
+-        let mut blocker = HashMap::new();
++        let mut blocker = IpBlockMap::new();
++        let mut pruned = None;
+         let now = Instant::now();
+-        let fresh = ((1, now), (Default::default(), now));
+-        for i in 0..IP_BLOCKER_MAX {
+-            assert!(make_room_in_ip_blocker(&mut blocker, now), "{i}");
+-            blocker.insert(format!("source-{i}"), fresh.clone());
++        for i in 0..IP_BLOCKER_MAX + 1_000 {
++            assert!(may_register_from(&mut blocker, &mut pruned, &format!("source-{i}"), "123456789", now), "{i}");
+         }
+-        // Full of live sources: a new one is refused, the table does not grow.
+-        assert!(!make_room_in_ip_blocker(&mut blocker, now));
+         assert_eq!(blocker.len(), IP_BLOCKER_MAX);
+-        // Once they are stale, they make room.
++        // Once its sources are stale, they make room, and a new one gets a place again.
+         let later = now + Duration::from_secs(DAY_SECONDS + IP_BLOCK_DUR + 1);
+-        assert!(make_room_in_ip_blocker(&mut blocker, later));
+-        assert!(blocker.is_empty());
++        assert!(may_register_from(&mut blocker, &mut pruned, "192.0.2.1", "123456789", later));
++        assert_eq!(blocker.keys().collect::<Vec<_>>(), ["192.0.2.1"]);
++    }
++
++    #[test]
++    fn devices_register_while_the_registration_table_is_full() {
++        let now = Instant::now();
++        let mut blocker = full_registration_table(now);
++        let mut pruned = None;
++        // A new device, one that moved, and a whole office behind one new address.
++        assert!(may_register_from(&mut blocker, &mut pruned, "192.0.2.1", "123456789", now));
++        assert!(may_register_from(&mut blocker, &mut pruned, "2001:db8::", "123456789", now));
++        for i in 0..200 {
++            assert!(may_register_from(&mut blocker, &mut pruned, "198.51.100.7", &format!("{}", 200_000_000 + i), now), "{i}");
++        }
++        assert_eq!(blocker.len(), IP_BLOCKER_MAX);
++        assert!(!blocker.contains_key("198.51.100.7"));
++        // The line about it was written just now, so the next one waits.
++        assert!(TABLE_FULL_LOG.due().is_none());
++        // A source that has a place keeps it, and its limits: so many a minute, then again.
++        let known = |blocker: &mut IpBlockMap, pruned: &mut Option<Instant>, at| {
++            (0..40)
++                .filter(|i| may_register_from(blocker, pruned, "source-7", &format!("{}", 300_000_000 + i), at))
++                .count()
++        };
++        assert_eq!(known(&mut blocker, &mut pruned, now), 31);
++        assert_eq!(known(&mut blocker, &mut pruned, now + Duration::from_secs(IP_BLOCK_DUR + 1)), 31);
++    }
++
++    #[test]
++    fn a_full_registration_table_is_searched_for_stale_sources_once_a_minute() {
++        let start = Instant::now();
++        let now = start + Duration::from_secs(DAY_SECONDS + IP_BLOCK_DUR + 1);
++        let mut blocker = full_registration_table(now);
++        let mut pruned = None;
++        assert!(may_register_from(&mut blocker, &mut pruned, "192.0.2.1", "123456789", now));
++        assert_eq!(pruned, Some(now));
++        // From here on one source is stale, so the next search takes it out.
++        blocker.insert("source-0".to_owned(), ((0, start), (Default::default(), start)));
++        for i in 0..1_000 {
++            let at = now + Duration::from_millis(59 * i);
++            assert!(may_register_from(&mut blocker, &mut pruned, &format!("new-{i}"), "123456789", at));
++            assert!(blocker.contains_key("source-0"), "searched again for source {i}");
++        }
++        assert_eq!(pruned, Some(now));
++        // A minute after the last search: the stale one goes, and the new one takes its place.
++        let next = now + IP_BLOCKER_PRUNE_EVERY;
++        assert!(may_register_from(&mut blocker, &mut pruned, "192.0.2.2", "123456789", next));
++        assert!(!blocker.contains_key("source-0"));
++        assert!(blocker.contains_key("192.0.2.2"));
++        assert_eq!((pruned, blocker.len()), (Some(next), IP_BLOCKER_MAX));
+     }
+ 
+     #[test]

@@ -1,13 +1,15 @@
-// Banners across the top of every page: the demo notice (demo build only), maintenance mode (everyone), and for
+// Banners across the top of every page: the demo notice (demo build only), a server that does not answer and maintenance mode
+// (everyone), and for
 // administrators a new server release, a newer agent build no rollout offers yet, and a problem with the HTTPS
 // certificate.
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Archive, CloudDownload, FlaskConical, Lock, Rocket, Wrench, X } from "lucide-react";
+import { Archive, CloudDownload, FlaskConical, Lock, Rocket, Unplug, Wrench, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Link, useLocation } from "react-router";
 import { fmtDateTime, httpUrl } from "@/lib/format";
 import { useAuthStatus, useIsAdmin, useScope } from "@/lib/scope";
 import { api } from "@/lib/api";
+import { useServerAway } from "@/lib/serverAway";
 import { PROBLEM_KEY } from "@/pages/automation/admin/Https";
 import { BACKUP_PROBLEM_KEY, type BackupProblem } from "@/pages/automation/admin/ServerBackups";
 import { useUpdateStatus } from "@/pages/automation/admin/Updates";
@@ -19,6 +21,7 @@ export default function SystemBanners() {
   return (
     <>
       {import.meta.env.MODE === "demo" && <DemoBanner />}
+      <ServerAwayBanner />
       <MaintenanceBanner />
       {isAdmin && <HttpsBanner />}
       {isAdmin && <BackupBanner />}
@@ -38,6 +41,16 @@ function DemoBanner() {
         <span className="max-sm:hidden"> Changes last until you reload; remote control, scripts, payments, and email don't work here.</span>
       </span>
       <a href="https://github.com/Slopapalooza/it-kajigger" target="_blank" rel="noreferrer" className="shrink-0 font-semibold underline-offset-2 hover:underline">Get IT-Kajigger</a>
+    </div>
+  );
+}
+
+function ServerAwayBanner() {
+  if (!useServerAway()) return null;
+  return (
+    <div role="status" className="flex shrink-0 items-center gap-2 border-b border-amber-200 bg-amber-50 px-4 py-2 text-[13px] text-amber-900 print:hidden">
+      <Unplug className="size-4 shrink-0" aria-hidden />
+      <span><strong className="font-semibold">The server does not answer.</strong> This page shows what it loaded last, and keeps what you typed. It goes on by itself once the server is back.</span>
     </div>
   );
 }

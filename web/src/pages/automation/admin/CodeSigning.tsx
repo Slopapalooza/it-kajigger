@@ -5,7 +5,7 @@ import { AlertTriangle, CheckCircle2, Cloud, Download, ExternalLink, FileKey, Fl
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent, type ReactNode } from "react";
 import { Link } from "react-router";
 import { Badge, Button, Card, cx, ErrorNote, Field, Input, Loading, Modal, PageHeader, Switch, Tooltip, useFeedback } from "@/components/ui";
-import { api, errorMessage } from "@/lib/api";
+import { api, errorMessage, noPage } from "@/lib/api";
 import { daysUntil, fmtBytes, fmtDate, plural } from "@/lib/format";
 import { useInvalidate, useScope } from "@/lib/scope";
 import { TRUST_SIGNING_SENTENCE } from "../policy/types";
@@ -803,7 +803,7 @@ function CodeSigningPage() {
         icon={Signature}
         title="Code signing"
       />
-      {error ? <ErrorNote error={error} /> : isLoading || !data ? <Loading /> : (
+      {noPage(error, data) ? <ErrorNote error={error} /> : isLoading || !data ? <Loading /> : (
         <>
           <StatusBanner signing={data} />
           <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(0,0.85fr)]">

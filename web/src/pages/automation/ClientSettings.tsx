@@ -6,7 +6,7 @@ import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { Link, useNavigate } from "react-router";
 import { FormFields } from "@/components/form";
 import { Badge, Button, Card, EmptyState, ErrorNote, Loading, PageHeader, Spinner, Switch, useFeedback } from "@/components/ui";
-import { api, errorMessage, type List } from "@/lib/api";
+import { api, errorMessage, noPage, type List } from "@/lib/api";
 import { plural } from "@/lib/format";
 import { useCan, useCanEdit, useCanWrite, useInvalidate, useIsAdmin, useMode, useScope, type Client } from "@/lib/scope";
 import { ClientBillingCard } from "@/pages/billing/ClientBillingCard";
@@ -286,7 +286,7 @@ export default function ClientSettings() {
       </>
     );
   }
-  if (error) return <ErrorNote error={error} />;
+  if (noPage(error, client)) return <ErrorNote error={error} />;
   if (isLoading || !client) return <Loading />;
 
   const refresh = () => invalidate("client", "list", "dashboard", "nav-counts");

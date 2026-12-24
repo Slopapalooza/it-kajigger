@@ -42,6 +42,12 @@ try {
 } catch { $tpm.error = [string]$_.Exception.Message }
 $w = KjTry { Get-CimInstance -Namespace 'root\cimv2\Security\MicrosoftTpm' -ClassName Win32_Tpm }
 if ($w) { $tpm.spec_version = [string]$w.SpecVersion }
+# What Get-Tpm's RestartPending is about: a request to the firmware that it has not carried out (0: none).
+$tpm.request = $null
+if ($w) {
+    $q = KjTry { Invoke-CimMethod -InputObject $w -MethodName GetPhysicalPresenceRequest }
+    if ($q -and [int64]$q.ReturnValue -eq 0) { $tpm.request = [int64]$q.Request }
+}
 $pnp = KjTry { @(Get-CimInstance Win32_PnPEntity -Filter "PNPClass='SecurityDevices'") | Where-Object { [string]$_.Name -like '*Trusted Platform Module*' } | Select-Object -First 1 }
 if ($pnp) { $tpm.device = [string]$pnp.Name }
 $r.tpm = $tpm
@@ -159,7 +165,11 @@ pub struct Tpm {
     pub enabled: Option<bool>,
     pub activated: Option<bool>,
     pub owned: Option<bool>,
+    /// The firmware holds a request about the TPM that it has not carried out. That is all Windows means by this: the
+    /// TPM may be ready all the same, and some firmware keeps such a request through every restart.
     pub restart_pending: Option<bool>,
+    /// Which request that is (`Win32_Tpm.GetPhysicalPresenceRequest`): 0 none, `None` unknown.
+    pub request: Option<i64>,
     pub spec_version: String,
     /// The TPM's device name in Device Manager ("Trusted Platform Module 2.0"), readable without administrator
     /// rights.
@@ -167,7 +177,42 @@ pub struct Tpm {
     pub error: String,
 }
 
+/// What a request to the firmware about the TPM would do to a drive that BitLocker protects with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Request {
+    /// Nothing: it turns the TPM on, or changes a setting.
+    Harmless,
+    /// Windows would ask for the recovery key after it, with what it does to the TPM.
+    Harmful(&'static str),
+}
+
+/// The requests of the TCG's Physical Presence Interface. One that is not known here counts as harmful.
+fn request_effect(code: i64) -> Request {
+    match code {
+        // Turn it on (1, 3, 6), who may own it (8 to 10), what needs somebody at the device (15 to 20, 25 to 32), log
+        // every digest (33), and settings about disks (96 to 101).
+        1 | 3 | 6 | 8..=10 | 15..=20 | 25..=33 | 96..=101 => Request::Harmless,
+        5 | 14 | 21 | 22 => Request::Harmful("clear the TPM"),
+        2 | 4 | 7 | 11 => Request::Harmful("turn the TPM off"),
+        23 => Request::Harmful("change what the TPM measures"),
+        24 => Request::Harmful("replace the TPM's identity"),
+        _ => Request::Harmful("change the TPM"),
+    }
+}
+
 impl Tpm {
+    /// The request the firmware still has to carry out, when it would lock a drive BitLocker protects: what it does.
+    fn harmful_request(&self) -> Option<&'static str> {
+        match (self.request, self.restart_pending) {
+            (Some(0), _) | (None, None | Some(false)) => None,
+            (Some(code), _) => match request_effect(code) {
+                Request::Harmless => None,
+                Request::Harmful(what) => Some(what),
+            },
+            (None, Some(true)) => Some("change the TPM"),
+        }
+    }
+
     /// "2.0" or "1.2", from the TPM itself or else from its device name.
     pub fn version(&self) -> String {
         let spec = tpm_version(&self.spec_version);
@@ -503,6 +548,9 @@ fn os_volume(drive: &str, v: Option<&OsVolume>, hardware_test: Option<i64>) -> (
     }
 }
 
+/// Cancels the request the firmware holds about the TPM (`SetPhysicalPresenceRequest`: 0 clears a pending request).
+const CANCEL_REQUEST: &str = r"Get-CimInstance -Namespace root\cimv2\Security\MicrosoftTpm -ClassName Win32_Tpm | Invoke-CimMethod -MethodName SetPhysicalPresenceRequest -Arguments @{Request=[uint32]0}";
+
 fn tpm(f: &Facts) -> Check {
     let t = &f.tpm;
     let label = "TPM";
@@ -534,13 +582,22 @@ fn tpm(f: &Facts) -> Check {
             "Turn the TPM on in the firmware settings (it may be called Intel PTT, AMD fTPM, or Security Chip). A virtual machine needs a virtual TPM.",
         );
     }
-    if t.restart_pending == Some(true) {
+    if t.ready != Some(true) && t.restart_pending == Some(true) {
         return check(
             "tpm",
             label,
             Status::Fail,
-            "The TPM is waiting for a restart to finish a change.",
+            "The TPM is not ready and waits for a restart to finish a change.",
             "Restart the device, then check again.",
+        );
+    }
+    if let Some(what) = t.harmful_request() {
+        return check(
+            "tpm",
+            label,
+            Status::Fail,
+            format!("The firmware still has a request to {what}. Once BitLocker is on, that would make Windows ask for the recovery key."),
+            format!("Restart the device once. If the request is still there, the firmware ignores it, and restarting again does not help: cancel it in PowerShell as administrator with {CANCEL_REQUEST}, then check again."),
         );
     }
     if t.ready != Some(true) {
@@ -957,6 +1014,44 @@ mod tests {
         assert_eq!(status_of(&r, "os_volume"), Status::Fail);
     }
 
+    /// Windows keeps saying "restart pending" as long as the firmware holds a request, however often the device restarts.
+    #[test]
+    fn a_tpm_request_blocks_only_when_it_would_lock_the_drive() {
+        let judge = |pending: Option<bool>, request: Option<i64>| {
+            let mut f = good();
+            f.tpm.restart_pending = pending;
+            f.tpm.request = request;
+            let r = evaluate(&f, Some(&off()), false);
+            r.checks.into_iter().find(|c| c.id == "tpm").expect("tpm")
+        };
+        for (pending, request) in [
+            (Some(false), Some(0)),
+            (Some(false), None),
+            (Some(true), Some(0)),
+            (Some(true), Some(6)),
+            (Some(true), Some(18)),
+            (Some(true), Some(33)),
+            (Some(true), Some(97)),
+        ] {
+            let c = judge(pending, request);
+            assert_eq!((c.status, c.detail.as_str()), (Status::Pass, "TPM 2.0 is ready."), "{request:?}");
+        }
+        for (request, what) in [
+            (Some(5), "clear the TPM"),
+            (Some(14), "clear the TPM"),
+            (Some(22), "clear the TPM"),
+            (Some(7), "turn the TPM off"),
+            (Some(23), "change what the TPM measures"),
+            (Some(130), "change the TPM"),
+            (None, "change the TPM"),
+        ] {
+            let c = judge(Some(true), request);
+            assert_eq!(c.status, Status::Fail, "{request:?}");
+            assert!(c.detail.contains(&format!("a request to {what}.")), "{}", c.detail);
+            assert!(c.fix.contains("SetPhysicalPresenceRequest"), "{}", c.fix);
+        }
+    }
+
     #[test]
     fn tpm_problems_block() {
         let mut f = good();
@@ -976,9 +1071,14 @@ mod tests {
         assert_eq!(c.status, Status::Fail);
         assert!(c.detail.contains("owned: no"), "{}", c.detail);
 
+        // Not ready, and a restart may help.
         let mut f = good();
+        f.tpm.ready = Some(false);
         f.tpm.restart_pending = Some(true);
-        assert_eq!(status_of(&evaluate(&f, Some(&off()), false), "tpm"), Status::Fail);
+        f.tpm.request = Some(6);
+        let r = evaluate(&f, Some(&off()), false);
+        let c = r.checks.iter().find(|c| c.id == "tpm").expect("tpm");
+        assert_eq!((c.status, c.fix.as_str()), (Status::Fail, "Restart the device, then check again."));
 
         // Not readable at all (a foreground agent without administrator rights).
         let mut f = good();

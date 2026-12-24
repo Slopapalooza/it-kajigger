@@ -48,6 +48,11 @@ const (
 	remoteModuleIDMax = 20
 )
 
+// remoteDisarmedGrace is remoteConnectGrace for a session that waits for the device's user, once the device said that
+// it closed itself: nobody can accept any more, and an answer given just before is reported within seconds. A variable
+// for the tests.
+var remoteDisarmedGrace = 10 * time.Second
+
 // The session as the API returns it. password_enc and module_id stay in the database. no_answer is true while a
 // launched session has had no connection reach the device for remoteNoAnswerSeconds (see that constant).
 // reconnecting is true while an ended session waits for its viewer to reconnect (remote_reconnect.go).
@@ -600,10 +605,19 @@ func (m *module) onRemoteState(ctx context.Context, c *agentConn, raw []byte) er
 		// ID (a cloned machine), the viewer may reach either, so that is put in the device's activity feed.
 		var own string
 		var others int
-		_ = m.a.DB.QueryRow(ctx, `select coalesce((select regexp_replace(coalesce(remote ->> 'id', ''), '\D', '', 'g') from devices where id = $1), ''),
-				(select count(*) from devices where id <> $1 and regexp_replace(coalesce(remote ->> 'id', ''), '\D', '', 'g') = $2)`,
-			c.deviceID, moduleID).Scan(&own, &others)
+		var newKey bool // the device got a new key and has not reported its remote ID with it yet
+		if err := m.a.DB.QueryRow(ctx, `select regexp_replace(coalesce(remote ->> 'id', ''), '\D', '', 'g'),
+				key_changed_at is not null and (remote_reported_at is null or remote_reported_at <= key_changed_at),
+				(select count(*) from devices where id <> $1 and regexp_replace(coalesce(remote ->> 'id', ''), '\D', '', 'g') = $2)
+			from devices where id = $1`, c.deviceID, moduleID).Scan(&own, &newKey, &others); err != nil {
+			return refuse("The device's remote ID could not be checked. Try again.")
+		}
 		switch {
+		case newKey && own != moduleID:
+			// Until then only the ID known from before the key change is taken, so a session never goes to a computer
+			// the server has not heard of as this device.
+			slog.Warn("remote access: an arm answer named an unknown remote ID after a key change", "device", c.deviceID, "session", sid)
+			return refuse("The agent was enrolled again and has not reported its remote ID yet. Try again in a few minutes.")
 		case others > 0 && own != moduleID:
 			slog.Warn("remote access: an arm answer named another device's remote ID", "device", c.deviceID, "session", sid)
 			return refuse("The device answered with the remote ID of another device. Check the device, then start a new session.")
@@ -613,13 +627,15 @@ func (m *module) onRemoteState(ctx context.Context, c *agentConn, raw []byte) er
 				Data:    map[string]any{"session_id": sid}})
 		}
 		// A session that is no longer arming (it timed out, was ended, or was replaced) stays as it is. A connected
-		// one was armed again so its viewer can reconnect (remote_reconnect.go).
+		// one was armed again so its viewer can reconnect (remote_reconnect.go), and one opened in the viewer so the
+		// device's user has the whole time to answer (remoteOpened): its time starts again.
 		_, err := m.a.DB.Exec(ctx, `update remote_sessions set
 				status = case when status = 'arming' then 'armed' else status end,
-				armed_at = case when status = 'arming' then now() else armed_at end,
+				armed_at = case when status in ('arming', 'launched') then now() else armed_at end,
 				module_id = case when status = 'arming' then $3 else module_id end,
 				rearmed_at = case when status = 'connected' then now() else rearmed_at end
-			where id = $1::text::uuid and device_id = $2 and status in ('arming', 'connected')`, sid, c.deviceID, moduleID)
+			where id = $1::text::uuid and device_id = $2
+				and (status in ('arming', 'connected') or status = 'launched' and mode = 'prompt')`, sid, c.deviceID, moduleID)
 		return err
 	case "failed":
 		if m.transferAnswer(c.deviceID, sid, msg.Status, "", msg.Error) {
@@ -631,10 +647,60 @@ func (m *module) onRemoteState(ctx context.Context, c *agentConn, raw []byte) er
 		}
 		m.failRemoteSession(ctx, sid, c.deviceID, reason, "arming", "armed")
 	case "disarmed":
-		// The device closed itself again. Whether a viewer connected in time is settled by the module's
-		// connection reports and the expiry pass, not here.
+		// The device closed itself again. Whether a viewer connected in time is settled by the module's connection
+		// reports and the expiry pass. A session that waits for the device's user ends here: the module takes no
+		// answer any more, so neither the user nor the technician is left waiting for one.
+		var armedAt time.Time
+		if m.a.DB.QueryRow(ctx, `select armed_at from remote_sessions where id = $1::text::uuid and device_id = $2
+				and mode = 'prompt' and status in ('armed', 'launched') and armed_at is not null`, sid, c.deviceID).Scan(&armedAt) != nil {
+			return nil
+		}
+		time.AfterFunc(remoteDisarmedGrace, func() {
+			bg, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			m.expireDisarmed(bg, sid, armedAt)
+		})
 	}
 	return nil
+}
+
+// expireDisarmed ends a session that nobody accepted before the device closed itself, unless the device was armed for
+// it again since (armed_at then moved).
+func (m *module) expireDisarmed(ctx context.Context, sid string, armedAt time.Time) {
+	m.expireSessions(ctx, `id = $4::text::uuid and armed_at = $5`, sid, armedAt)
+}
+
+// expireSessions ends the sessions that are armed, or opened in the viewer, and that the condition picks (its
+// parameters start at $4): nobody ever signed in or was accepted. peer_ip is set when a connection did arrive: it was
+// then declined, failed to sign in, or was still waiting (the module's reports do not say which), and one that is still
+// waiting is closed through the heartbeat answer. A support session's password belongs to its request (the app keeps
+// it), so the request's is not touched here.
+func (m *module) expireSessions(ctx context.Context, where string, args ...any) {
+	type expired struct {
+		ID       string
+		DeviceID int64
+	}
+	rows, err := m.a.DB.Query(ctx, `update remote_sessions set status = 'expired', ended_at = now(), password_enc = null,
+			error = case when peer_ip is null then $1 else $2 end,
+			disconnect_until = case when cardinality(conn_ids) > 0 then now() + make_interval(secs => $3::int) else disconnect_until end
+		where status in ('armed', 'launched') and `+where+` returning id::text, coalesce(device_id, 0)`,
+		append([]any{remoteExpiredNoViewer, remoteExpiredNotAccepted, remoteDisconnectSeconds}, args...)...)
+	if err != nil {
+		slog.Warn("remote sessions: expire", "err", err)
+		return
+	}
+	found, err := pgx.CollectRows(rows, pgx.RowToStructByPos[expired])
+	if err != nil {
+		slog.Warn("remote sessions: expire", "err", err)
+		return
+	}
+	for _, s := range found {
+		if s.DeviceID == 0 {
+			continue // a support session: its request goes on waiting (remote_support.go)
+		}
+		m.a.LogActivity(ctx, app.Activity{DeviceID: s.DeviceID, Kind: "remote.ended", Severity: "warning",
+			Message: "Remote control request expired without a connection being accepted.", Data: map[string]any{"session_id": s.ID, "expired": true}})
+	}
 }
 
 // failRemoteSession marks a session failed if it is still in one of the given states. reason is shown to
@@ -684,21 +750,8 @@ func (m *module) sweepRemoteSessions(ctx context.Context) {
 		m.a.LogActivity(ctx, app.Activity{DeviceID: s.deviceID, Kind: "remote.failed", Severity: "error",
 			Message: "Remote control could not start. " + noAnswer, Data: map[string]any{"session_id": s.id}})
 	}
-	// Armed (or opened in the viewer) but nobody ever signed in or was accepted. peer_ip is set when a
-	// connection did arrive: it was then declined, failed to sign in, or was still waiting (the module's
-	// reports do not say which), and one that is still waiting is closed through the heartbeat answer.
-	// A support session's password belongs to its request (the app keeps it), so the request's is not touched here.
-	for _, s := range run(`update remote_sessions set status = 'expired', ended_at = now(), password_enc = null,
-			error = case when peer_ip is null then $2 else $3 end,
-			disconnect_until = case when cardinality(conn_ids) > 0 then now() + make_interval(secs => $4::int) else disconnect_until end
-		where status in ('armed', 'launched') and coalesce(armed_at, created_at) < now() - make_interval(secs => ttl_seconds + $1::int)
-		returning id::text, coalesce(device_id, 0)`, int(remoteConnectGrace.Seconds()), remoteExpiredNoViewer, remoteExpiredNotAccepted, remoteDisconnectSeconds) {
-		if s.deviceID == 0 {
-			continue // a support session: its request goes on waiting (remote_support.go)
-		}
-		m.a.LogActivity(ctx, app.Activity{DeviceID: s.deviceID, Kind: "remote.ended", Severity: "warning",
-			Message: "Remote control request expired without a connection being accepted.", Data: map[string]any{"session_id": s.id, "expired": true}})
-	}
+	// Armed (or opened in the viewer) but nobody ever signed in or was accepted.
+	m.expireSessions(ctx, `coalesce(armed_at, created_at) < now() - make_interval(secs => ttl_seconds + $4::int)`, int(remoteConnectGrace.Seconds()))
 	// Connected, and the module never reported the connection closing.
 	for _, s := range run(`update remote_sessions set status = 'ended', ended_at = now(), password_enc = null, conn_ids = '{}'
 		where status = 'connected' and coalesce(connected_at, created_at) < now() - make_interval(secs => $1::int)

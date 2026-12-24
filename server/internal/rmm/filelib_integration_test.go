@@ -277,7 +277,7 @@ func TestFileLibrary(t *testing.T) {
 
 	// The policy section: client A's device gets the file and the IT folder; client B's does not get the file.
 	ep := &effectivePolicy{AgentCfg: map[string]any{}, Cfg: PolicyConfig{Files: []PolicyFile{{ID: "f1", FileID: fileID}, {ID: "f2", FileID: zipID}}}}
-	m.applyLibrary(ctx, ep, clientA)
+	mustDo(t, m.applyLibrary(ctx, ep, clientA))
 	lib := ep.AgentCfg["library"].(map[string]any)
 	files := lib["files"].([]libEntry)
 	if lib["folder"] != defaultITFolder && savedFolder == nil || len(files) != 2 || files[0].FileID != fileID || files[0].VersionID != oldestID ||
@@ -285,7 +285,7 @@ func TestFileLibrary(t *testing.T) {
 		t.Fatalf("library section for A: %+v", lib)
 	}
 	ep = &effectivePolicy{AgentCfg: map[string]any{}, Cfg: PolicyConfig{Files: []PolicyFile{{ID: "f1", FileID: fileID}}}}
-	m.applyLibrary(ctx, ep, clientB)
+	mustDo(t, m.applyLibrary(ctx, ep, clientB))
 	if files := ep.AgentCfg["library"].(map[string]any)["files"].([]libEntry); len(files) != 0 {
 		t.Fatalf("client B got a file meant for A: %+v", files)
 	}
@@ -301,8 +301,12 @@ func TestFileLibrary(t *testing.T) {
 	}
 	code, res = call("PUT", fmt.Sprintf("/clients/%d/it-folder", clientB), map[string]any{"path": `%ProgramData%\Acme IT`})
 	want(code, res, 200, "client folder")
-	if m.itFolderFor(ctx, clientA) != `C:\msp it` || m.itFolderFor(ctx, clientB) != `%ProgramData%\Acme IT` {
-		t.Fatalf("folders: %q %q", m.itFolderFor(ctx, clientA), m.itFolderFor(ctx, clientB))
+	folderA, err := m.itFolderFor(ctx, clientA)
+	mustDo(t, err)
+	folderB, err := m.itFolderFor(ctx, clientB)
+	mustDo(t, err)
+	if folderA != `C:\msp it` || folderB != `%ProgramData%\Acme IT` {
+		t.Fatalf("folders: %q %q", folderA, folderB)
 	}
 	code, res = call("GET", "/it-folder", nil)
 	if code != 200 || len(res["clients"].([]any)) < 1 {

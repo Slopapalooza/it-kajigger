@@ -34,19 +34,42 @@ import (
 // records the restore from the updater's report (recordRestore), and closes the run the backup was taken during
 // from the outcome the request carried (release.Request.Closes).
 
-// lostSince is what a restore preview counts: rows created after the backup, which the restore takes away. The
-// table and column names are constants, never from a request.
+// lostSince is what a restore preview counts: rows created after the backup, which the restore takes away. It has what
+// people enter or set up; restore_test.go lists the tables left out, so that a new one is not forgotten. The table and
+// column names are constants, never from a request.
 var lostSince = []struct{ table, column, label string }{
 	{"clients", "created_at", "clients"},
 	{"contacts", "created_at", "contacts"},
 	{"tickets", "created_at", "tickets"},
 	{"ticket_replies", "created_at", "ticket replies"},
 	{"time_entries", "created_at", "time entries"},
+	{"projects", "created_at", "projects"},
+	{"quotes", "created_at", "quotes"},
+	{"agreements", "created_at", "agreements"},
 	{"invoices", "created_at", "invoices"},
+	{"recurring_invoices", "created_at", "recurring invoices"},
 	{"payments", "created_at", "payments"},
+	{"purchases", "created_at", "purchases"},
+	{"products", "created_at", "products"},
+	{"vendors", "created_at", "vendors"},
 	{"documents", "created_at", "documents"},
+	{"files", "created_at", "files"},
 	{"credentials", "created_at", "credentials"},
+	{"software", "created_at", "software records"},
+	{"domains", "created_at", "domains"},
+	{"certificates", "created_at", "certificates"},
 	{"devices", "created_at", "devices"},
+	{"device_groups", "created_at", "device groups"},
+	{"policies", "created_at", "policies"},
+	{"configurations", "created_at", "configurations"},
+	{"scripts", "created_at", "scripts"},
+	{"scheduled_tasks", "created_at", "scheduled tasks"},
+	{"library_files", "created_at", "library files"},
+	{"backup_monitors", "created_at", "backup monitors"},
+	{"patch_rules", "created_at", "patch rules"},
+	{"jit_rules", "created_at", "admin access rules"},
+	{"users", "created_at", "technicians"},
+	{"api_keys", "created_at", "API keys"},
 	{"audit_log", "ts", "audit log entries"},
 }
 

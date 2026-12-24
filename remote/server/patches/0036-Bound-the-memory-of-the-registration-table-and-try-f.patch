@@ -1,0 +1,1252 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 21:28:06 -0500
+Subject: [PATCH 36/37] Bound the memory of the registration table, and try
+ failed writes again
+
+- The registration table keeps the IDs each source registered as keyed
+  64-bit hashes instead of text, at most 1,000,000 for all sources
+  together: some 40 MB with 100,000 sources. With that many, further IDs
+  are not counted, and nobody is refused for it. Once a minute the
+  sources heard from the longest ago start counting again, until half
+  of the IDs are left.
+- The console's list of address changes holds at most 10,000 IDs with 20
+  addresses each.
+- A registration that cannot be written to the database (the disk is
+  full, or the file is locked) goes back into the queue. hbbs tries again
+  after 1 second, then after twice as long each time, up to a minute,
+  and logs it at most once a minute. In memory the ID stays with the
+  device that registered it. The queue never holds more than the
+  registrations in memory.
+- When another program added a row for the ID, hbbs takes it over if the
+  uuid is the same, and leaves it alone otherwise.
+- Writing has a database connection of its own, so a lookup does not wait
+  for a write, and changes by other programs are noticed with any
+  MAX_DATABASE_CONNECTIONS.
+- A failed lookup is logged, at most once a minute.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ docs/environment-variables.md |   6 +-
+ src/database.rs               |  90 ++++++---
+ src/itkj_test_memory.rs       |  49 +++++
+ src/lib.rs                    |   2 +
+ src/peer.rs                   | 336 +++++++++++++++++++++++++++++----
+ src/rendezvous_server.rs      | 341 ++++++++++++++++++++++++----------
+ 6 files changed, 674 insertions(+), 150 deletions(-)
+ create mode 100644 src/itkj_test_memory.rs
+
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index 346afce..9feb2a1 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -47,7 +47,7 @@ in the inherited process environment.
+ | `TEST_HBBS` 🅴 | *(none)* | *(auto)* | UDP self‑test target checked at start‑up. Set to `no` to skip the check (useful behind some NATs/proxies), or to an explicit `host:port`. |
+ | `ALWAYS_USE_RELAY` 🅴 | *(none)* | `N` | `Y` forces every session through a relay (disables direct/hole‑punched connections). At runtime, send `always-use-relay Y` or `always-use-relay N` to the `hbbs` [loopback console](#runtime-console). |
+ | `DB_URL` 🅴 | *(none)* | `./db_v2.sqlite3` | Path/URL of the SQLite database file. See [Database](#database). |
+-| `MAX_DATABASE_CONNECTIONS` 🅴 | *(none)* | `1` | Size of the SQLite connection pool. |
++| `MAX_DATABASE_CONNECTIONS` 🅴 | *(none)* | `1` | Connections to the SQLite file for looking up registrations. Writing uses one more. |
+ | `MAX_PUNCH_REQUESTS` 🅴 | *(none)* | `100000` | Number of punch-request records kept in memory for the `punch-requests` [console](#runtime-console) command; the oldest is dropped when full. `0` disables recording. |
+ | `MAX_MESSAGE_KB` 🅴 | *(none)* | `64` | Largest message, in KiB, that `hbbs` accepts on its TCP and WebSocket listeners; a connection that sends a bigger one is dropped. Capped at `65536`. The default fits an online-status query for about 5000 standard 9–10 digit IDs, fewer with long custom IDs; a client whose query is too big shows no online status. |
+ 
+@@ -133,7 +133,9 @@ directory.
+ `hbbs` reads the registered IDs into memory when it starts and looks up only
+ those in the file. A device it has read, or that has registered, stays in memory
+ until `hbbs` restarts, and changes are written to the file a moment after the
+-device got its answer.
++device got its answer. When writing fails (the disk is full, or another program
++has locked the file), `hbbs` logs it and tries again, at least once a minute. The
++device keeps its ID meanwhile, but a restart before the change is written loses it.
+ 
+ When you edit the file while `hbbs` runs, added rows count within a minute, and a
+ removed row is noticed the next time its ID is looked up. For a device that
+diff --git a/src/database.rs b/src/database.rs
+index 4707905..2124a73 100644
+--- a/src/database.rs
++++ b/src/database.rs
+@@ -11,6 +11,8 @@ type Pool = deadpool::managed::Pool<DbPool>;
+ 
+ pub struct DbPool {
+     url: String,
++    /// ITKJ: connections opened so far (`Database::data_version`).
++    opened: std::sync::atomic::AtomicUsize,
+ }
+ 
+ #[async_trait]
+@@ -20,6 +22,7 @@ impl deadpool::managed::Manager for DbPool {
+     async fn create(&self) -> Result<SqliteConnection, SqlxError> {
+         let mut opt = SqliteConnectOptions::from_str(&self.url).unwrap();
+         opt.log_statements(log::LevelFilter::Debug);
++        self.opened.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+         SqliteConnection::connect_with(&opt).await
+     }
+     async fn recycle(
+@@ -33,6 +36,9 @@ impl deadpool::managed::Manager for DbPool {
+ #[derive(Clone)]
+ pub struct Database {
+     pool: Pool,
++    /// ITKJ: one connection for everything but `get_peer`, so a lookup in the loop does not wait
++    /// for a connection that is writing.
++    writer: Pool,
+     /// ITKJ: how often a registration was looked up and written, for the tests.
+     #[cfg(test)]
+     pub(crate) lookups: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+@@ -60,20 +66,28 @@ impl Database {
+             .parse()
+             .unwrap_or(1);
+         log::debug!("MAX_DATABASE_CONNECTIONS={}", n);
+-        let pool = Pool::new(
+-            DbPool {
+-                url: url.to_owned(),
+-            },
+-            n,
+-        );
+-        let _ = pool.get().await?; // test
++        Self::with_connections(url, n).await
++    }
++
++    pub(crate) async fn with_connections(url: &str, n: usize) -> ResultType<Database> {
++        let pool = |n| {
++            Pool::new(
++                DbPool {
++                    url: url.to_owned(),
++                    opened: Default::default(),
++                },
++                n,
++            )
++        };
+         let db = Database {
+-            pool,
++            pool: pool(n),
++            writer: pool(1),
+             #[cfg(test)]
+             lookups: Default::default(),
+             #[cfg(test)]
+             writes: Default::default(),
+         };
++        let _ = db.pool.get().await?; // test
+         db.create_tables().await?;
+         Ok(db)
+     }
+@@ -98,7 +112,7 @@ impl Database {
+             create index if not exists index_peer_status on peer (status);
+         "
+         )
+-        .execute(self.pool.get().await?.deref_mut())
++        .execute(self.writer.get().await?.deref_mut())
+         .await?;
+         Ok(())
+     }
+@@ -115,17 +129,18 @@ impl Database {
+         .await?)
+     }
+ 
++    /// ITKJ: `None` when the ID has a row already.
+     pub async fn insert_peer(
+         &self,
+         id: &str,
+         uuid: &[u8],
+         pk: &[u8],
+         info: &str,
+-    ) -> ResultType<Vec<u8>> {
++    ) -> ResultType<Option<Vec<u8>>> {
+         #[cfg(test)]
+         self.writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+         let guid = uuid::Uuid::new_v4().as_bytes().to_vec();
+-        sqlx::query!(
++        let res = sqlx::query!(
+             "insert into peer(guid, id, uuid, pk, info) values(?, ?, ?, ?, ?)",
+             guid,
+             id,
+@@ -133,9 +148,14 @@ impl Database {
+             pk,
+             info
+         )
+-        .execute(self.pool.get().await?.deref_mut())
+-        .await?;
+-        Ok(guid)
++        .execute(self.writer.get().await?.deref_mut())
++        .await;
++        match res {
++            Ok(_) => Ok(Some(guid)),
++            // SQLITE_CONSTRAINT_UNIQUE
++            Err(SqlxError::Database(err)) if err.code().as_deref() == Some("2067") => Ok(None),
++            Err(err) => Err(err.into()),
++        }
+     }
+ 
+     /// ITKJ: at most `limit` of the registered IDs, in order, after the ID `after`
+@@ -146,22 +166,46 @@ impl Database {
+             after,
+             limit
+         )
+-        .fetch_all(self.pool.get().await?.deref_mut())
++        .fetch_all(self.writer.get().await?.deref_mut())
+         .await?)
+     }
+ 
+-    /// ITKJ: a number that changes when somebody else wrote to the database file: another
+-    /// program, or another connection of this one (MAX_DATABASE_CONNECTIONS is 1 by default).
+-    pub async fn data_version(&self) -> ResultType<i64> {
+-        Ok(sqlx::query_scalar("pragma data_version")
+-            .fetch_one(self.pool.get().await?.deref_mut())
+-            .await?)
++    /// ITKJ: changes when another program wrote to the database file. SQLite's number means
++    /// something only on one and the same connection, so the connection's own number is with it.
++    pub async fn data_version(&self) -> ResultType<(usize, i64)> {
++        let mut connection = self.writer.get().await?;
++        let version = sqlx::query_scalar("pragma data_version")
++            .fetch_one(connection.deref_mut())
++            .await?;
++        let opened = self.writer.manager().opened.load(std::sync::atomic::Ordering::SeqCst);
++        Ok((opened, version))
++    }
++
++    /// Keeps a connection for lookups busy.
++    #[cfg(test)]
++    pub(crate) async fn hold_lookups(&self) -> deadpool::managed::Object<DbPool> {
++        self.pool.get().await.unwrap()
++    }
++
++    /// Keeps the connection for writing busy.
++    #[cfg(test)]
++    pub(crate) async fn hold_writer(&self) -> deadpool::managed::Object<DbPool> {
++        self.writer.get().await.unwrap()
++    }
++
++    /// Runs any statement.
++    #[cfg(test)]
++    pub(crate) async fn execute(&self, sql: &str) {
++        sqlx::query(sql)
++            .execute(self.writer.get().await.unwrap().deref_mut())
++            .await
++            .unwrap();
+     }
+ 
+     /// ITKJ: removes a registration (`PeerMap::prune_unheard`).
+     pub async fn delete_peer(&self, guid: &Vec<u8>) -> ResultType<()> {
+         sqlx::query!("delete from peer where guid = ?", guid)
+-            .execute(self.pool.get().await?.deref_mut())
++            .execute(self.writer.get().await?.deref_mut())
+             .await?;
+         Ok(())
+     }
+@@ -182,7 +226,7 @@ impl Database {
+             info,
+             guid
+         )
+-        .execute(self.pool.get().await?.deref_mut())
++        .execute(self.writer.get().await?.deref_mut())
+         .await?;
+         Ok(())
+     }
+diff --git a/src/itkj_test_memory.rs b/src/itkj_test_memory.rs
+new file mode 100644
+index 0000000..3749707
+--- /dev/null
++++ b/src/itkj_test_memory.rs
+@@ -0,0 +1,49 @@
++//! ITKJ Remote, tests only: how many bytes the current thread holds, to check the size of what
++//! hbbs keeps for others.
++
++use std::{
++    alloc::{GlobalAlloc, Layout, System},
++    cell::Cell,
++};
++
++struct Counting;
++
++#[global_allocator]
++static COUNTING: Counting = Counting;
++
++thread_local! {
++    static HELD: Cell<isize> = const { Cell::new(0) };
++}
++
++fn count(bytes: isize) {
++    HELD.try_with(|held| held.set(held.get() + bytes)).ok();
++}
++
++unsafe impl GlobalAlloc for Counting {
++    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
++        count(layout.size() as isize);
++        System.alloc(layout)
++    }
++
++    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
++        count(-(layout.size() as isize));
++        System.dealloc(ptr, layout)
++    }
++
++    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
++        count(new_size as isize - layout.size() as isize);
++        System.realloc(ptr, layout, new_size)
++    }
++}
++
++/// Bytes this thread allocated and did not free.
++pub fn held() -> isize {
++    HELD.with(Cell::get)
++}
++
++/// What `make` returns, and how many megabytes this thread holds for it.
++pub fn megabytes_of<T>(make: impl FnOnce() -> T) -> (f64, T) {
++    let before = held();
++    let made = make();
++    ((held() - before) as f64 / 1e6, made)
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index 9926733..c5f5f7f 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -9,3 +9,5 @@ pub mod itkj_ticket;
+ mod database;
+ mod peer;
+ mod version;
++#[cfg(test)]
++mod itkj_test_memory;
+diff --git a/src/peer.rs b/src/peer.rs
+index 7e51386..67e0c71 100644
+--- a/src/peer.rs
++++ b/src/peer.rs
+@@ -1,6 +1,7 @@
+ use crate::common::*;
+ use crate::database;
+ use hbb_common::{
++    bail,
+     bytes::Bytes,
+     log,
+     tokio::{
+@@ -21,11 +22,45 @@ use std::{
+     time::{Duration, Instant},
+ };
+ 
+-pub(crate) type IpBlockMap = HashMap<String, ((u32, Instant), (HashSet<String>, Instant))>;
++/// ITKJ: what each source registered: how often within a minute, and which IDs within a day.
++/// Upstream kept the IDs as text; here they are keyed 64-bit hashes, and `recorded` counts them,
++/// so all sources together have a limit (see `may_register_from` in rendezvous_server).
++#[derive(Default)]
++pub(crate) struct IpBlocker {
++    pub(crate) sources: HashMap<String, ((u32, Instant), (HashSet<u64>, Instant))>,
++    /// IDs in `sources`, all together.
++    pub(crate) recorded: usize,
++    pub(crate) hasher: RandomState,
++    /// When stale sources were last searched for.
++    pub(crate) pruned: Option<Instant>,
++}
++
++impl IpBlocker {
++    /// Drops the sources whose last registration is more than a day ago.
++    pub(crate) fn drop_stale(&mut self, now: Instant) {
++        let mut recorded = 0;
++        self.sources.retain(|_, (a, b)| {
++            let keep = now.saturating_duration_since(a.1).as_secs() <= IP_BLOCK_DUR
++                || now.saturating_duration_since(b.1).as_secs() <= DAY_SECONDS;
++            if keep {
++                recorded += b.0.len();
++            }
++            keep
++        });
++        self.recorded = recorded;
++    }
++
++    pub(crate) fn remove(&mut self, ip: &str) {
++        if let Some((_, ids)) = self.sources.remove(ip) {
++            self.recorded = self.recorded.saturating_sub(ids.0.len());
++        }
++    }
++}
++
+ type UserStatusMap = HashMap<Vec<u8>, Arc<(Option<Vec<u8>>, bool)>>;
+-type IpChangesMap = HashMap<String, (Instant, HashMap<String, i32>)>;
++pub(crate) type IpChangesMap = HashMap<String, (Instant, HashMap<String, i32>)>;
+ lazy_static::lazy_static! {
+-    pub(crate) static ref IP_BLOCKER: Mutex<IpBlockMap> = Default::default();
++    pub(crate) static ref IP_BLOCKER: Mutex<IpBlocker> = Default::default();
+     pub(crate) static ref USER_STATUS: RwLock<UserStatusMap> = Default::default();
+     pub(crate) static ref IP_CHANGES: Mutex<IpChangesMap> = Default::default();
+ }
+@@ -159,10 +194,21 @@ impl KnownIds {
+     }
+ }
+ 
++/// ITKJ: the wait before writing is tried again after it failed, doubled each time.
++const SAVE_RETRY_MIN: Duration = Duration::from_secs(1);
++const SAVE_RETRY_MAX: Duration = Duration::from_secs(60);
++
++/// ITKJ: registrations that could not be written, and lookups that failed, each logged at most
++/// once a minute.
++static SAVE_LOG: crate::itkj::LogEvery = crate::itkj::LogEvery::new(Duration::from_secs(60));
++static LOOKUP_LOG: crate::itkj::LogEvery = crate::itkj::LogEvery::new(Duration::from_secs(60));
++
+ /// ITKJ: IDs whose registration changed in memory and is not in the database yet, oldest first
+-/// and each once, so there are never more than registrations in memory.
++/// and each once. One that leaves the memory leaves this too, so there are never more than
++/// registrations in memory, however long writing fails.
+ #[derive(Default)]
+ struct Unsaved {
++    /// May still name IDs that were removed; `queued` decides.
+     queue: VecDeque<String>,
+     queued: HashSet<String>,
+ }
+@@ -175,9 +221,23 @@ impl Unsaved {
+     }
+ 
+     fn pop(&mut self) -> Option<String> {
+-        let id = self.queue.pop_front()?;
+-        self.queued.remove(&id);
+-        Some(id)
++        loop {
++            let id = self.queue.pop_front()?;
++            if self.queued.remove(&id) {
++                return Some(id);
++            }
++        }
++    }
++
++    fn remove(&mut self, id: &str) {
++        self.queued.remove(id);
++    }
++
++    /// Frees what `remove` left in the queue.
++    fn tidy(&mut self) {
++        if self.queue.len() > self.queued.len() {
++            self.queue = self.queued.iter().cloned().collect();
++        }
+     }
+ }
+ 
+@@ -187,7 +247,7 @@ pub(crate) struct PeerMap {
+     pub(crate) db: database::Database,
+     known: Arc<KnownIds>,
+     /// ITKJ: the database's `data_version` when `known` was last read from it.
+-    known_version: Arc<Mutex<Option<i64>>>,
++    known_version: Arc<Mutex<Option<(usize, i64)>>>,
+     unsaved: Arc<std::sync::Mutex<Unsaved>>,
+     unsaved_added: Arc<Notify>,
+     /// ITKJ: held while one registration is written or removed.
+@@ -215,9 +275,13 @@ impl PeerMap {
+     }
+ 
+     pub(crate) async fn open(db: &str, max_known: usize) -> ResultType<Self> {
++        Ok(Self::with_database(database::Database::new(db).await?, max_known).await)
++    }
++
++    async fn with_database(db: database::Database, max_known: usize) -> Self {
+         let pm = Self {
+             map: Default::default(),
+-            db: database::Database::new(db).await?,
++            db,
+             known: Arc::new(KnownIds::new(max_known)),
+             known_version: Default::default(),
+             unsaved: Default::default(),
+@@ -225,7 +289,7 @@ impl PeerMap {
+             saving: Default::default(),
+         };
+         pm.refresh_known().await;
+-        Ok(pm)
++        pm
+     }
+ 
+     /// ITKJ: starts the two tasks that work with the database beside the loop: one writes
+@@ -235,7 +299,11 @@ impl PeerMap {
+         tokio::spawn(async move {
+             loop {
+                 pm.unsaved_added.notified().await;
+-                pm.save_changes().await;
++                let mut wait = SAVE_RETRY_MIN;
++                while !pm.save_changes().await {
++                    tokio::time::sleep(wait).await;
++                    wait = (wait * 2).min(SAVE_RETRY_MAX);
++                }
+             }
+         });
+         let pm = self.clone();
+@@ -277,23 +345,39 @@ impl PeerMap {
+         }
+     }
+ 
+-    /// ITKJ: writes every registration that changed to the database. When it returns, what had
+-    /// changed before the call is written.
+-    pub(crate) async fn save_changes(&self) {
++    /// ITKJ: writes every registration that changed to the database. When it returns true, what
++    /// had changed before the call is written. It stops at the first one that cannot be written,
++    /// which goes to the end of the queue: usually none can be then (the file is locked, or the
++    /// disk is full). In memory the ID stays with the device that registered it.
++    pub(crate) async fn save_changes(&self) -> bool {
+         loop {
+             // Before taking an ID: with nothing left, nobody else is still writing one either.
+             let _saving = self.saving.lock().await;
+             let next = self.unsaved.lock().unwrap_or_else(|e| e.into_inner()).pop();
+             let Some(id) = next else {
+-                return;
++                return true;
+             };
+-            self.save(&id).await;
++            if let Err(err) = self.save(&id).await {
++                self.unsaved.lock().unwrap_or_else(|e| e.into_inner()).push(&id);
++                if let Some(held) = SAVE_LOG.due() {
++                    log::error!(
++                        "ITKJ could not write the registration of {} to the database, and will try again: {err} ({held} more since the last line)",
++                        crate::itkj::printable_id(&id)
++                    );
++                }
++                return false;
++            }
+         }
+     }
+ 
+-    async fn save(&self, id: &str) {
++    /// ITKJ: the last chance to write what changed, for at most `ms`. False when something is left.
++    pub(crate) async fn save_before_stop(&self, ms: u64) -> bool {
++        matches!(hbb_common::timeout(ms, self.save_changes()).await, Ok(true))
++    }
++
++    async fn save(&self, id: &str) -> ResultType<()> {
+         let Some(peer) = self.get_in_memory(id).await else {
+-            return;
++            return Ok(());
+         };
+         let (guid, uuid, pk, info) = {
+             let p = peer.read().await;
+@@ -304,18 +388,32 @@ impl PeerMap {
+                 serde_json::to_string(&p.info).unwrap_or_default(),
+             )
+         };
+-        if guid.is_empty() {
+-            self.known.add(id);
+-            match self.db.insert_peer(id, &uuid, &pk, &info).await {
+-                Err(err) => log::error!("db.insert_peer failed: {}", err),
+-                Ok(guid) => peer.write().await.guid = guid,
+-            }
+-        } else {
+-            match self.db.update_pk(&guid, id, &pk, &info).await {
+-                Err(err) => log::error!("db.update_pk failed: {}", err),
+-                Ok(()) => log::info!("pk updated instead of insert"),
+-            }
++        if !guid.is_empty() {
++            self.db.update_pk(&guid, id, &pk, &info).await?;
++            log::info!("pk updated instead of insert");
++            return Ok(());
+         }
++        self.known.add(id);
++        let guid = match self.db.insert_peer(id, &uuid, &pk, &info).await? {
++            Some(guid) => guid,
++            // Another program added a row for this ID.
++            None => match self.db.get_peer(id).await? {
++                Some(row) if row.uuid[..] == uuid[..] => {
++                    self.db.update_pk(&row.guid, id, &pk, &info).await?;
++                    row.guid
++                }
++                Some(_) => {
++                    log::warn!(
++                        "ITKJ did not write the registration of {}: the database has another device under this ID",
++                        crate::itkj::printable_id(id)
++                    );
++                    return Ok(());
++                }
++                None => bail!("the row of this ID was there and is gone"),
++            },
++        };
++        peer.write().await.guid = guid;
++        Ok(())
+     }
+ 
+     /// Takes over a device's address, key, and uuid. ITKJ: in memory at once; the database
+@@ -377,7 +475,16 @@ impl PeerMap {
+                 return Some(self.map.write().await.entry(id.to_owned()).or_insert(peer).clone());
+             }
+             Ok(None) => self.known.remove(id),
+-            Err(_) => {}
++            // The ID counts as new then, as upstream has it: refusing would turn every device
++            // away for as long as the file cannot be read.
++            Err(err) => {
++                if let Some(held) = LOOKUP_LOG.due() {
++                    log::error!(
++                        "ITKJ could not look up {} in the database: {err} ({held} more since the last line)",
++                        crate::itkj::printable_id(id)
++                    );
++                }
++            }
+         }
+         None
+     }
+@@ -430,6 +537,7 @@ impl PeerMap {
+                     continue;
+                 }
+                 map.remove(&id);
++                self.unsaved.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+                 p.guid.clone()
+             };
+             if !guid.is_empty() {
+@@ -440,6 +548,7 @@ impl PeerMap {
+             }
+             removed += 1;
+         }
++        self.unsaved.lock().unwrap_or_else(|e| e.into_inner()).tidy();
+         removed
+     }
+ 
+@@ -546,7 +655,7 @@ mod tests {
+         let path = file_with_devices(&dir, 1).await;
+         let pm = PeerMap::open(&path, KNOWN_IDS_MAX).await.unwrap();
+         let other = database::Database::new(&path).await.unwrap();
+-        let added = other.insert_peer("200000000", b"uuid", &[7u8; 32], INFO).await.unwrap();
++        let added = other.insert_peer("200000000", b"uuid", &[7u8; 32], INFO).await.unwrap().unwrap();
+         other.insert_peer("200000001", b"uuid", &[7u8; 32], INFO).await.unwrap();
+         pm.refresh_known().await;
+         assert!(pm.get("200000001").await.is_some());
+@@ -599,4 +708,169 @@ mod tests {
+         assert_eq!(lookups(&pm), before);
+         assert!(pm.db.get_peer("300000000").await.unwrap().is_none());
+     }
++
++    #[tokio::test]
++    async fn each_change_by_another_program_is_noticed() {
++        let dir = tempfile::tempdir().unwrap();
++        let path = file_with_devices(&dir, 0).await;
++        // With MAX_DATABASE_CONNECTIONS=2 too, and both in use.
++        let db = database::Database::with_connections(&path, 2).await.unwrap();
++        let mut pm = PeerMap::with_database(db, KNOWN_IDS_MAX).await;
++        let other = database::Database::new(&path).await.unwrap();
++        for i in 0..40 {
++            // Some changes of hbbs's own in between.
++            for j in 0..i % 3 {
++                register(&mut pm, &format!("{}", 300_000_000 + i * 10 + j), 1).await;
++            }
++            assert!(pm.save_changes().await);
++            let (a, b) = tokio::join!(pm.db.get_peer("300000010"), pm.db.get_peer("300000020"));
++            assert!(a.is_ok() && b.is_ok());
++            let id = format!("{}", 200_000_000 + i);
++            other.insert_peer(&id, b"uuid", &[7u8; 32], INFO).await.unwrap();
++            pm.refresh_known().await;
++            assert!(pm.get(&id).await.is_some(), "{i}");
++        }
++    }
++
++    #[tokio::test]
++    async fn hbbs_does_not_read_the_ids_again_for_its_own_changes() {
++        let dir = tempfile::tempdir().unwrap();
++        let path = file_with_devices(&dir, 1).await;
++        let mut pm = PeerMap::open(&path, KNOWN_IDS_MAX).await.unwrap();
++        let before = *pm.known_version.lock().await;
++        register(&mut pm, "300000000", 1).await;
++        assert!(pm.save_changes().await);
++        assert!(pm.get("100000000").await.is_some());
++        pm.refresh_known().await;
++        assert_eq!(*pm.known_version.lock().await, before);
++    }
++
++    const FAIL: &str = "create trigger full before insert on peer begin select raise(abort, 'disk full'); end";
++
++    #[tokio::test]
++    async fn a_registration_that_could_not_be_written_is_written_later() {
++        let dir = tempfile::tempdir().unwrap();
++        let path = file_with_devices(&dir, 0).await;
++        let mut pm = PeerMap::open(&path, KNOWN_IDS_MAX).await.unwrap();
++        pm.db.execute(FAIL).await;
++        pm.spawn_database_tasks();
++        let start = Instant::now();
++        register(&mut pm, "300000000", 1).await;
++        tokio::time::sleep(Duration::from_millis(2_500)).await;
++        // Tried at once and after 1 second, then after 2 more, 4 more, and so on.
++        let tried = writes(&pm);
++        let most = [0, 1, 3, 7, 15, 31].iter().filter(|at| start.elapsed().as_secs() >= **at).count();
++        assert!((1..=most).contains(&tried), "{tried} of {most}");
++        assert!(!pm.save_before_stop(5_000).await);
++        assert!(SAVE_LOG.due().is_none());
++        pm.db.execute("drop trigger full").await;
++        for _ in 0..100 {
++            if pm.db.get_peer("300000000").await.unwrap().is_some() {
++                return;
++            }
++            tokio::time::sleep(Duration::from_millis(100)).await;
++        }
++        panic!("never written");
++    }
++
++    #[tokio::test]
++    async fn the_queue_never_outgrows_the_registrations() {
++        let dir = tempfile::tempdir().unwrap();
++        let path = file_with_devices(&dir, 0).await;
++        let mut pm = PeerMap::open(&path, KNOWN_IDS_MAX).await.unwrap();
++        pm.db.execute(FAIL).await;
++        let sizes = |pm: &PeerMap| {
++            let unsaved = pm.unsaved.lock().unwrap();
++            (unsaved.queue.len(), unsaved.queued.len())
++        };
++        for round in 0..3 {
++            for i in 0..100 {
++                for pk in 0..3 {
++                    register(&mut pm, &format!("{}", 300_000_000 + round * 100 + i), pk).await;
++                }
++            }
++            assert!(!pm.save_changes().await);
++            assert_eq!(sizes(&pm), (100, 100));
++            // Their devices never came back: they leave the memory, and the queue with it.
++            let later = Instant::now() + UNHEARD_REGISTRATION_TTL;
++            assert_eq!(pm.prune_unheard(UNHEARD_REGISTRATION_TTL, later).await, 100);
++            assert_eq!(sizes(&pm), (0, 0));
++        }
++        assert!(pm.save_changes().await);
++    }
++
++    #[tokio::test]
++    async fn a_row_another_program_added_is_taken_over_or_left_alone() {
++        let dir = tempfile::tempdir().unwrap();
++        let path = file_with_devices(&dir, 0).await;
++        let mut pm = PeerMap::open(&path, KNOWN_IDS_MAX).await.unwrap();
++        register(&mut pm, "300000000", 9).await;
++        register(&mut pm, "300000001", 9).await;
++        let other = database::Database::new(&path).await.unwrap();
++        other.insert_peer("300000000", b"uuid", &[7u8; 32], INFO).await.unwrap();
++        other.insert_peer("300000001", b"another", &[7u8; 32], INFO).await.unwrap();
++        // Nothing is left to try again.
++        assert!(pm.save_changes().await);
++        assert_eq!(pm.db.get_peer("300000000").await.unwrap().unwrap().pk, vec![9u8; 32]);
++        assert_eq!(pm.db.get_peer("300000001").await.unwrap().unwrap().pk, vec![7u8; 32]);
++    }
++
++    #[tokio::test]
++    async fn what_changed_is_written_before_hbbs_stops() {
++        let dir = tempfile::tempdir().unwrap();
++        let path = file_with_devices(&dir, 0).await;
++        let mut pm = PeerMap::open(&path, KNOWN_IDS_MAX).await.unwrap();
++        for i in 0..20 {
++            register(&mut pm, &format!("{}", 300_000_000 + i), 1).await;
++        }
++        assert!(pm.save_before_stop(5_000).await);
++        assert!(pm.db.get_peer("300000019").await.unwrap().is_some());
++    }
++
++    #[tokio::test]
++    async fn a_lookup_does_not_wait_for_writing() {
++        let dir = tempfile::tempdir().unwrap();
++        let path = file_with_devices(&dir, 1).await;
++        let pm = PeerMap::open(&path, KNOWN_IDS_MAX).await.unwrap();
++        let _writing = pm.db.hold_writer().await;
++        let found = hbb_common::timeout(3_000, pm.get("100000000")).await;
++        assert!(found.expect("waited").is_some());
++    }
++
++    #[tokio::test]
++    async fn readers_of_one_id_share_its_registration() {
++        let dir = tempfile::tempdir().unwrap();
++        let path = file_with_devices(&dir, 1).await;
++        let pm = PeerMap::open(&path, KNOWN_IDS_MAX).await.unwrap();
++        // All of them look it up before the first one has it.
++        let busy = pm.db.hold_lookups().await;
++        let readers = hbb_common::futures::future::join_all((0..20).map(|_| pm.get("100000000")));
++        let (read, ()) = tokio::join!(readers, async move {
++            tokio::task::yield_now().await;
++            drop(busy);
++        });
++        assert_eq!(lookups(&pm), 20);
++        let first = read[0].clone().unwrap();
++        assert!(read.iter().flatten().all(|peer| Arc::ptr_eq(peer, &first)));
++    }
++
++    #[tokio::test]
++    async fn a_registration_takes_little_memory() {
++        let dir = tempfile::tempdir().unwrap();
++        let path = file_with_devices(&dir, 0).await;
++        let mut pm = PeerMap::open(&path, KNOWN_IDS_MAX).await.unwrap();
++        // The longest of everything, and waiting to be written.
++        const COUNT: usize = 5_000;
++        let held = crate::itkj_test_memory::held();
++        for i in 0..COUNT {
++            let id = format!("{i:0>MAX_PEER_ID_LEN$}");
++            let peer = pm.get_or(&id).await;
++            let uuid = Bytes::from(vec![1u8; MAX_DEVICE_UUID_LEN]);
++            let ip = "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff";
++            pm.update_pk(id, peer, format!("[{ip}]:40000").parse().unwrap(), uuid, Bytes::from(vec![1u8; 32]), ip.to_owned()).await;
++        }
++        let each = (crate::itkj_test_memory::held() - held) as usize / COUNT;
++        println!("{each} bytes for each registration");
++        assert!(each < 2_000, "{each}");
++    }
+ }
+diff --git a/src/rendezvous_server.rs b/src/rendezvous_server.rs
+index 6ead25d..b4be33a 100644
+--- a/src/rendezvous_server.rs
++++ b/src/rendezvous_server.rs
+@@ -34,6 +34,7 @@ use ipnetwork::Ipv4Network;
+ use sodiumoxide::crypto::sign;
+ use std::{
+     collections::{HashMap, VecDeque},
++    hash::BuildHasher,
+     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+     sync::Arc,
+@@ -372,7 +373,7 @@ impl RendezvousServer {
+             res = listen_signal => res,
+         );
+         // ITKJ: registrations are written beside the loop; do not leave the last ones out.
+-        if timeout(SAVE_ON_STOP_MS, registrations.save_changes()).await.is_err() {
++        if !registrations.save_before_stop(SAVE_ON_STOP_MS).await {
+             log::warn!("ITKJ stopped before every changed registration was written");
+         }
+         res
+@@ -650,22 +651,8 @@ impl RendezvousServer {
+                     peer.write().await.reg_pk = req_pk;
+                     if ip_changed {
+                         let mut lock = IP_CHANGES.lock().await;
+-                        if let Some((tm, ips)) = lock.get_mut(&id) {
+-                            if tm.elapsed().as_secs() > IP_CHANGE_DUR {
+-                                *tm = Instant::now();
+-                                ips.clear();
+-                                ips.insert(ip.clone(), 1);
+-                            } else if let Some(v) = ips.get_mut(&ip) {
+-                                *v += 1;
+-                            } else {
+-                                ips.insert(ip.clone(), 1);
+-                            }
+-                        } else {
+-                            lock.insert(
+-                                id.clone(),
+-                                (Instant::now(), HashMap::from([(ip.clone(), 1)])),
+-                            );
+-                        }
++                        let mut pruned = IP_CHANGES_PRUNED.lock().unwrap_or_else(|e| e.into_inner());
++                        record_ip_change(&mut lock, &mut pruned, &id, &ip, Instant::now());
+                     }
+                     if changed {
+                         self.pm.update_pk(id, peer, addr, rk.uuid, rk.pk, ip).await;
+@@ -1350,8 +1337,7 @@ impl RendezvousServer {
+ 
+     async fn check_ip_blocker(&self, ip: &str, id: &str) -> bool {
+         let mut lock = IP_BLOCKER.lock().await;
+-        let mut pruned = IP_BLOCKER_PRUNED.lock().unwrap_or_else(|e| e.into_inner());
+-        may_register_from(&mut lock, &mut pruned, ip, id, Instant::now())
++        may_register_from(&mut lock, ip, id, Instant::now())
+     }
+ 
+     fn parse_relay_servers(&mut self, relay_servers: &str) {
+@@ -1399,16 +1385,13 @@ impl RendezvousServer {
+             }
+             Some("ip-blocker" | "ib") => {
+                 let mut lock = IP_BLOCKER.lock().await;
+-                lock.retain(|&_, (a, b)| {
+-                    a.1.elapsed().as_secs() <= IP_BLOCK_DUR
+-                        || b.1.elapsed().as_secs() <= DAY_SECONDS
+-                });
+-                res = format!("{}\n", lock.len());
++                lock.drop_stale(Instant::now());
++                res = format!("{}\n", lock.sources.len());
+                 let ip = fds.next();
+                 let mut start = ip.map(|x| x.parse::<i32>().unwrap_or(-1)).unwrap_or(-1);
+                 if start < 0 {
+                     if let Some(ip) = ip {
+-                        if let Some((a, b)) = lock.get(ip) {
++                        if let Some((a, b)) = lock.sources.get(ip) {
+                             let _ = writeln!(
+                                 res,
+                                 "{}/{}s {}/{}s",
+@@ -1426,7 +1409,7 @@ impl RendezvousServer {
+                     }
+                 }
+                 if start >= 0 {
+-                    let mut it = lock.iter();
++                    let mut it = lock.sources.iter();
+                     for i in 0..(start + 10) {
+                         let x = it.next();
+                         if x.is_none() {
+@@ -1891,7 +1874,8 @@ fn may_move_registration(current: SocketAddr, elapsed_ms: i64, from: SocketAddr)
+ const IP_BLOCKER_PRUNE_AT: usize = 10_000;
+ const IP_BLOCKER_MAX: usize = 100_000;
+ const IP_BLOCKER_PRUNE_EVERY: Duration = Duration::from_secs(60);
+-static IP_BLOCKER_PRUNED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
++/// ITKJ: IDs IP_BLOCKER holds for all sources together. With the sources, that is some 40 MB at most.
++const IP_BLOCKER_IDS_MAX: usize = 1_000_000;
+ /// ITKJ: registrations that found the table full, and new IDs beyond the rate for them, each
+ /// logged at most once a minute.
+ static TABLE_FULL_LOG: crate::itkj::LogEvery = crate::itkj::LogEvery::new(Duration::from_secs(60));
+@@ -1900,28 +1884,31 @@ static NEW_ID_LOG: crate::itkj::LogEvery = crate::itkj::LogEvery::new(Duration::
+ /// Whether the source `ip` may register the ID `id` now, and counts it: some 30 registrations a
+ /// minute and 300 IDs a day for each source.
+ ///
+-/// ITKJ: upstream kept an entry for every source that ever registered, so the table grew without
+-/// end. Now it is bounded. A source that is in it keeps its place and its counts. One that finds
+-/// it full registers without counts of its own: a new device, or one whose address changed, must
+-/// be able to register then too. The rate of new IDs for all sources together
+-/// (itkj_net::NEW_IDS) and the checks on the uuid, the key, and a live registration still apply.
+-fn may_register_from(
+-    blocker: &mut IpBlockMap,
+-    pruned: &mut Option<Instant>,
+-    ip: &str,
+-    id: &str,
+-    now: Instant,
+-) -> bool {
+-    if !blocker.contains_key(ip) && !make_room_in_ip_blocker(blocker, pruned, now) {
++/// ITKJ: upstream kept an entry for every source that ever registered, with every ID, so the
++/// table grew without end. Now both numbers are bounded, and being full never refuses anyone. A
++/// source that is in the table keeps its place and its count for the minute. One that finds it
++/// full registers without counts of its own: a new device, or one whose address changed, must be
++/// able to register then too. With IP_BLOCKER_IDS_MAX IDs in the table, further ones are not
++/// counted until the next search makes room (see `prune_ip_blocker`). The rate of new IDs for all
++/// sources together (itkj_net::NEW_IDS) and the checks on the uuid, the key, and a live
++/// registration apply in any case.
++fn may_register_from(blocker: &mut IpBlocker, ip: &str, id: &str, now: Instant) -> bool {
++    let is_listed = blocker.sources.contains_key(ip);
++    if (!is_listed && blocker.sources.len() >= IP_BLOCKER_PRUNE_AT) || blocker.recorded >= IP_BLOCKER_IDS_MAX {
++        prune_ip_blocker(blocker, now);
++    }
++    if !is_listed && blocker.sources.len() >= IP_BLOCKER_MAX {
+         if let Some(held) = TABLE_FULL_LOG.due() {
+             log::warn!(
+                 "ITKJ registration table is full ({} sources): other sources register without limits of their own ({held} more since the last line)",
+-                blocker.len()
++                blocker.sources.len()
+             );
+         }
+         return true;
+     }
+-    if let Some(old) = blocker.get_mut(ip) {
++    let id = blocker.hasher.hash_one(id);
++    let recorded = &mut blocker.recorded;
++    if let Some(old) = blocker.sources.get_mut(ip) {
+         let counter = &mut old.0;
+         if now.saturating_duration_since(counter.1).as_secs() > IP_BLOCK_DUR {
+             counter.0 = 0;
+@@ -1932,41 +1919,80 @@ fn may_register_from(
+         counter.1 = now;
+ 
+         let counter = &mut old.1;
+-        let is_new = counter.0.get(id).is_none();
++        let is_new = !counter.0.contains(&id);
+         if now.saturating_duration_since(counter.1).as_secs() > DAY_SECONDS {
+-            counter.0.clear();
++            *recorded = recorded.saturating_sub(counter.0.len());
++            counter.0 = Default::default();
+         } else if counter.0.len() > 300 {
+             return !is_new;
+         }
+-        if is_new {
+-            counter.0.insert(id.to_owned());
++        if is_new && *recorded < IP_BLOCKER_IDS_MAX {
++            counter.0.insert(id);
++            *recorded += 1;
+         }
+         counter.1 = now;
+     } else {
+-        blocker.insert(ip.to_owned(), ((0, now), (Default::default(), now)));
++        blocker.sources.insert(ip.to_owned(), ((0, now), (Default::default(), now)));
+     }
+     true
+ }
+ 
+-/// Whether IP_BLOCKER has room for one more source, dropping stale entries first when it is
+-/// large and that was not done in the last minute (`pruned`: when it was). Also drops IP_CHANGES
+-/// entries the console would drop.
+-fn make_room_in_ip_blocker(blocker: &mut IpBlockMap, pruned: &mut Option<Instant>, now: Instant) -> bool {
+-    if blocker.len() < IP_BLOCKER_PRUNE_AT {
+-        return true;
++/// ITKJ: drops stale sources, unless that was done within the last minute. When the table holds
++/// its most IDs even so, the sources heard from the longest ago lose theirs, until half are left.
++/// They keep their place and start counting again.
++fn prune_ip_blocker(blocker: &mut IpBlocker, now: Instant) {
++    if blocker.pruned.is_some_and(|t| now.saturating_duration_since(t) < IP_BLOCKER_PRUNE_EVERY) {
++        return;
++    }
++    blocker.pruned = Some(now);
++    blocker.drop_stale(now);
++    if blocker.recorded < IP_BLOCKER_IDS_MAX {
++        return;
++    }
++    log::warn!(
++        "ITKJ registration table holds {} IDs: the sources heard from the longest ago start counting again",
++        blocker.recorded
++    );
++    let mut by_age: Vec<_> = blocker.sources.values_mut().filter(|(_, ids)| !ids.0.is_empty()).collect();
++    by_age.sort_unstable_by_key(|(minute, _)| minute.1);
++    for (_, ids) in by_age {
++        if blocker.recorded <= IP_BLOCKER_IDS_MAX / 2 {
++            break;
++        }
++        blocker.recorded = blocker.recorded.saturating_sub(ids.0.len());
++        ids.0 = Default::default();
+     }
+-    let due = pruned.map(|t| now.saturating_duration_since(t) >= IP_BLOCKER_PRUNE_EVERY).unwrap_or(true);
+-    if due {
+-        *pruned = Some(now);
+-        blocker.retain(|_, (a, b)| {
+-            now.saturating_duration_since(a.1).as_secs() <= IP_BLOCK_DUR
+-                || now.saturating_duration_since(b.1).as_secs() <= DAY_SECONDS
+-        });
+-        if let Ok(mut changes) = IP_CHANGES.try_lock() {
+-            changes.retain(|_, v| v.0.elapsed().as_secs() < IP_CHANGE_DUR_X2 && v.1.len() > 1);
++}
++
++/// ITKJ: the IDs IP_CHANGES holds, and the addresses for each. It is only what the console's
++/// "ip-changes" command shows, so with it full, further changes are left out.
++const IP_CHANGES_MAX: usize = 10_000;
++const IP_CHANGES_ADDRESSES_MAX: usize = 20;
++static IP_CHANGES_PRUNED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
++
++/// Notes that the device `id` registered from another address. ITKJ: within the limits above,
++/// dropping what the console would drop at most once a minute.
++fn record_ip_change(changes: &mut IpChangesMap, pruned: &mut Option<Instant>, id: &str, ip: &str, now: Instant) {
++    if let Some((tm, ips)) = changes.get_mut(id) {
++        if now.saturating_duration_since(*tm).as_secs() > IP_CHANGE_DUR {
++            *tm = now;
++            *ips = HashMap::from([(ip.to_owned(), 1)]);
++        } else if let Some(v) = ips.get_mut(ip) {
++            *v += 1;
++        } else if ips.len() < IP_CHANGES_ADDRESSES_MAX {
++            ips.insert(ip.to_owned(), 1);
+         }
++        return;
++    }
++    if changes.len() >= IP_CHANGES_MAX
++        && !pruned.is_some_and(|t| now.saturating_duration_since(t) < IP_BLOCKER_PRUNE_EVERY)
++    {
++        *pruned = Some(now);
++        changes.retain(|_, v| now.saturating_duration_since(v.0).as_secs() < IP_CHANGE_DUR_X2 && v.1.len() > 1);
++    }
++    if changes.len() < IP_CHANGES_MAX {
++        changes.insert(id.to_owned(), (now, HashMap::from([(ip.to_owned(), 1)])));
+     }
+-    blocker.len() < IP_BLOCKER_MAX
+ }
+ 
+ /// ITKJ: the token hbbs verified for this request, for the device to verify itself (see
+@@ -2391,50 +2417,51 @@ mod tests {
+     }
+ 
+     /// A registration table with as many sources as it holds, each last seen at `now`.
+-    fn full_registration_table(now: Instant) -> IpBlockMap {
+-        (0..IP_BLOCKER_MAX)
+-            .map(|i| (format!("source-{i}"), ((0, now), (Default::default(), now))))
+-            .collect()
++    fn full_registration_table(now: Instant) -> IpBlocker {
++        IpBlocker {
++            sources: (0..IP_BLOCKER_MAX)
++                .map(|i| (format!("source-{i}"), ((0, now), (Default::default(), now))))
++                .collect(),
++            ..Default::default()
++        }
+     }
+ 
+     #[test]
+     fn the_registration_table_is_bounded() {
+-        let mut blocker = IpBlockMap::new();
+-        let mut pruned = None;
++        let mut blocker = IpBlocker::default();
+         let now = Instant::now();
+         for i in 0..IP_BLOCKER_MAX + 1_000 {
+-            assert!(may_register_from(&mut blocker, &mut pruned, &format!("source-{i}"), "123456789", now), "{i}");
++            assert!(may_register_from(&mut blocker, &format!("source-{i}"), "123456789", now), "{i}");
+         }
+-        assert_eq!(blocker.len(), IP_BLOCKER_MAX);
++        assert_eq!(blocker.sources.len(), IP_BLOCKER_MAX);
+         // Once its sources are stale, they make room, and a new one gets a place again.
+         let later = now + Duration::from_secs(DAY_SECONDS + IP_BLOCK_DUR + 1);
+-        assert!(may_register_from(&mut blocker, &mut pruned, "192.0.2.1", "123456789", later));
+-        assert_eq!(blocker.keys().collect::<Vec<_>>(), ["192.0.2.1"]);
++        assert!(may_register_from(&mut blocker, "192.0.2.1", "123456789", later));
++        assert_eq!(blocker.sources.keys().collect::<Vec<_>>(), ["192.0.2.1"]);
+     }
+ 
+     #[test]
+     fn devices_register_while_the_registration_table_is_full() {
+         let now = Instant::now();
+         let mut blocker = full_registration_table(now);
+-        let mut pruned = None;
+         // A new device, one that moved, and a whole office behind one new address.
+-        assert!(may_register_from(&mut blocker, &mut pruned, "192.0.2.1", "123456789", now));
+-        assert!(may_register_from(&mut blocker, &mut pruned, "2001:db8::", "123456789", now));
++        assert!(may_register_from(&mut blocker, "192.0.2.1", "123456789", now));
++        assert!(may_register_from(&mut blocker, "2001:db8::", "123456789", now));
+         for i in 0..200 {
+-            assert!(may_register_from(&mut blocker, &mut pruned, "198.51.100.7", &format!("{}", 200_000_000 + i), now), "{i}");
++            assert!(may_register_from(&mut blocker, "198.51.100.7", &format!("{}", 200_000_000 + i), now), "{i}");
+         }
+-        assert_eq!(blocker.len(), IP_BLOCKER_MAX);
+-        assert!(!blocker.contains_key("198.51.100.7"));
++        assert_eq!(blocker.sources.len(), IP_BLOCKER_MAX);
++        assert!(!blocker.sources.contains_key("198.51.100.7"));
+         // The line about it was written just now, so the next one waits.
+         assert!(TABLE_FULL_LOG.due().is_none());
+         // A source that has a place keeps it, and its limits: so many a minute, then again.
+-        let known = |blocker: &mut IpBlockMap, pruned: &mut Option<Instant>, at| {
++        let known = |blocker: &mut IpBlocker, at| {
+             (0..40)
+-                .filter(|i| may_register_from(blocker, pruned, "source-7", &format!("{}", 300_000_000 + i), at))
++                .filter(|i| may_register_from(blocker, "source-7", &format!("{}", 300_000_000 + i), at))
+                 .count()
+         };
+-        assert_eq!(known(&mut blocker, &mut pruned, now), 31);
+-        assert_eq!(known(&mut blocker, &mut pruned, now + Duration::from_secs(IP_BLOCK_DUR + 1)), 31);
++        assert_eq!(known(&mut blocker, now), 31);
++        assert_eq!(known(&mut blocker, now + Duration::from_secs(IP_BLOCK_DUR + 1)), 31);
+     }
+ 
+     #[test]
+@@ -2442,23 +2469,100 @@ mod tests {
+         let start = Instant::now();
+         let now = start + Duration::from_secs(DAY_SECONDS + IP_BLOCK_DUR + 1);
+         let mut blocker = full_registration_table(now);
+-        let mut pruned = None;
+-        assert!(may_register_from(&mut blocker, &mut pruned, "192.0.2.1", "123456789", now));
+-        assert_eq!(pruned, Some(now));
++        assert!(may_register_from(&mut blocker, "192.0.2.1", "123456789", now));
++        assert_eq!(blocker.pruned, Some(now));
+         // From here on one source is stale, so the next search takes it out.
+-        blocker.insert("source-0".to_owned(), ((0, start), (Default::default(), start)));
++        blocker.sources.insert("source-0".to_owned(), ((0, start), (Default::default(), start)));
+         for i in 0..1_000 {
+             let at = now + Duration::from_millis(59 * i);
+-            assert!(may_register_from(&mut blocker, &mut pruned, &format!("new-{i}"), "123456789", at));
+-            assert!(blocker.contains_key("source-0"), "searched again for source {i}");
++            assert!(may_register_from(&mut blocker, &format!("new-{i}"), "123456789", at));
++            assert!(blocker.sources.contains_key("source-0"), "searched again for source {i}");
+         }
+-        assert_eq!(pruned, Some(now));
++        assert_eq!(blocker.pruned, Some(now));
+         // A minute after the last search: the stale one goes, and the new one takes its place.
+         let next = now + IP_BLOCKER_PRUNE_EVERY;
+-        assert!(may_register_from(&mut blocker, &mut pruned, "192.0.2.2", "123456789", next));
+-        assert!(!blocker.contains_key("source-0"));
+-        assert!(blocker.contains_key("192.0.2.2"));
+-        assert_eq!((pruned, blocker.len()), (Some(next), IP_BLOCKER_MAX));
++        assert!(may_register_from(&mut blocker, "192.0.2.2", "123456789", next));
++        assert!(!blocker.sources.contains_key("source-0"));
++        assert!(blocker.sources.contains_key("192.0.2.2"));
++        assert_eq!((blocker.pruned, blocker.sources.len()), (Some(next), IP_BLOCKER_MAX));
++    }
++
++    #[test]
++    fn the_registration_table_stays_small() {
++        let start = Instant::now();
++        let id = |i: usize, j: usize| format!("{:0>253}", i * 1_000 + j);
++        let source = |i: usize| format!("ffff:ffff:fff{:x}:{:04x}::", i >> 16, i & 0xffff);
++        // As many sources as it holds, each with 12 of the longest IDs, all within a minute.
++        let (megabytes, mut blocker) = crate::itkj_test_memory::megabytes_of(|| {
++            let mut blocker = IpBlocker::default();
++            for i in 0..IP_BLOCKER_MAX {
++                // The second half a little later than the first.
++                let now = start + Duration::from_millis(if i < IP_BLOCKER_MAX / 2 { 0 } else { 1_000 });
++                for j in 0..12 {
++                    assert!(may_register_from(&mut blocker, &source(i), &id(i, j), now), "{i} {j}");
++                }
++            }
++            blocker
++        });
++        println!("{} sources with {} IDs: {megabytes:.0} MB", blocker.sources.len(), blocker.recorded);
++        assert_eq!((blocker.sources.len(), blocker.recorded), (IP_BLOCKER_MAX, IP_BLOCKER_IDS_MAX));
++        assert!(megabytes < 64.0, "{megabytes}");
++        // Full in both ways: a source in the table registers further IDs, and so does a new one.
++        let now = start + Duration::from_millis(1_000);
++        assert!(may_register_from(&mut blocker, &source(IP_BLOCKER_MAX - 1), "123456789", now));
++        assert!(may_register_from(&mut blocker, "192.0.2.1", "123456789", now));
++        assert_eq!(blocker.recorded, IP_BLOCKER_IDS_MAX);
++        // The next search takes the IDs of the sources heard from the longest ago, not the sources.
++        let next = start + IP_BLOCKER_PRUNE_EVERY;
++        assert!(may_register_from(&mut blocker, &source(IP_BLOCKER_MAX - 1), "987654321", next));
++        assert!(blocker.recorded <= IP_BLOCKER_IDS_MAX / 2 + 1, "{}", blocker.recorded);
++        assert_eq!(blocker.sources.len(), IP_BLOCKER_MAX);
++        let all_have_ids = |mut of: std::ops::Range<usize>| of.all(|i| !blocker.sources[&source(i)].1 .0.is_empty());
++        assert!(all_have_ids(IP_BLOCKER_MAX / 2..IP_BLOCKER_MAX * 9 / 10));
++        assert!(!all_have_ids(0..IP_BLOCKER_MAX / 2));
++        // The count is that of the IDs really there.
++        assert_eq!(blocker.recorded, blocker.sources.values().map(|(_, ids)| ids.0.len()).sum::<usize>());
++    }
++
++    #[test]
++    fn a_source_registers_only_so_many_ids_a_day() {
++        let mut now = Instant::now();
++        let mut blocker = IpBlocker::default();
++        let mut register = |blocker: &mut IpBlocker, id: usize| {
++            now += Duration::from_secs(IP_BLOCK_DUR + 1);
++            may_register_from(blocker, "192.0.2.1", &format!("{}", 100_000_000 + id), now)
++        };
++        let taken = (0..400).filter(|i| register(&mut blocker, *i)).count();
++        assert_eq!((taken, blocker.recorded), (302, 301));
++        // One of them registers again, a further one does not.
++        assert!(register(&mut blocker, 5));
++        assert!(!register(&mut blocker, 399));
++        blocker.remove("192.0.2.1");
++        assert_eq!(blocker.recorded, 0);
++    }
++
++    #[test]
++    fn the_list_of_address_changes_stays_small() {
++        let now = Instant::now();
++        let (megabytes, (changes, mut pruned)) = crate::itkj_test_memory::megabytes_of(|| {
++            let (mut changes, mut pruned) = (IpChangesMap::new(), None);
++            for i in 0..IP_CHANGES_MAX + 1_000 {
++                let id = format!("{i:0>253}");
++                for j in 0..IP_CHANGES_ADDRESSES_MAX + 5 {
++                    record_ip_change(&mut changes, &mut pruned, &id, &format!("2001:db8:ffff:ffff:ffff:ffff:ffff:{j:04x}"), now);
++                }
++            }
++            (changes, pruned)
++        });
++        println!("{} IDs with address changes: {megabytes:.0} MB", changes.len());
++        assert_eq!(changes.len(), IP_CHANGES_MAX);
++        assert!(changes.values().all(|(_, ips)| ips.len() == IP_CHANGES_ADDRESSES_MAX));
++        assert!(megabytes < 32.0, "{megabytes}");
++        // Old ones make room.
++        let mut changes = changes;
++        let later = now + Duration::from_secs(IP_CHANGE_DUR_X2);
++        record_ip_change(&mut changes, &mut pruned, "123456789", "192.0.2.1", later);
++        assert_eq!(changes.keys().collect::<Vec<_>>(), ["123456789"]);
+     }
+ 
+     #[test]
+@@ -2612,6 +2716,55 @@ mod tests {
+         assert_eq!(counts.writes.load(Ordering::SeqCst), 0);
+     }
+ 
++    #[hbb_common::tokio::test]
++    async fn an_id_stays_with_its_device_while_writing_fails() {
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("peers.sqlite3").to_str().unwrap().to_owned();
++        let pm = PeerMap::open(&path, 1_000).await.unwrap();
++        let mut rs = server_with(pm.clone());
++        let mut socket = create_udp_listener(Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), 0, 0).await.unwrap();
++        let (device, other) = (
++            std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
++            std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
++        );
++        async fn register(rs: &mut RendezvousServer, socket: &mut FramedSocket, from: &std::net::UdpSocket, uuid: &'static [u8]) {
++            let mut msg = RendezvousMessage::new();
++            msg.set_register_pk(RegisterPk {
++                id: "400000000".to_owned(),
++                uuid: Bytes::from_static(uuid),
++                pk: Bytes::from(vec![7u8; 32]),
++                ..Default::default()
++            });
++            IP_BLOCKER.lock().await.remove("127.0.0.1");
++            rs.handle_udp(&BytesMut::from(&msg.write_to_bytes().unwrap()[..]), from.local_addr().unwrap(), socket, "")
++                .await
++                .unwrap();
++        }
++        fn answer(at: &std::net::UdpSocket) -> register_pk_response::Result {
++            at.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
++            let mut buf = [0u8; 1024];
++            let n = at.recv(&mut buf).unwrap();
++            let msg = RendezvousMessage::parse_from_bytes(&buf[..n]).unwrap();
++            msg.register_pk_response().result.enum_value().unwrap()
++        }
++        pm.db.execute("create trigger full before insert on peer begin select raise(abort, 'disk full'); end").await;
++        // The limit on new IDs is shared with the other tests: wait for a free one.
++        loop {
++            register(&mut rs, &mut socket, &device, b"device").await;
++            if answer(&device) == register_pk_response::Result::OK {
++                break;
++            }
++            hbb_common::tokio::time::sleep(Duration::from_millis(100)).await;
++        }
++        assert!(!pm.save_changes().await);
++        register(&mut rs, &mut socket, &other, b"other").await;
++        assert_eq!(answer(&other), UUID_MISMATCH);
++        // Written once it can be, with the device's own uuid.
++        pm.db.execute("drop trigger full").await;
++        assert!(pm.save_changes().await);
++        assert_eq!(pm.db.get_peer("400000000").await.unwrap().unwrap().uuid, b"device");
++    }
++
+     #[hbb_common::tokio::test]
+     async fn udp_listener_uses_bind_address() {
+         let bind_addr = IpAddr::V4(Ipv4Addr::LOCALHOST);

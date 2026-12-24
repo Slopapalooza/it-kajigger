@@ -1,7 +1,7 @@
 // Device grid: health-first list of every managed device with URL-synced filters, saved groups, and bulk actions.
 import { useQuery } from "@tanstack/react-query";
 import {
-  Bookmark, BookmarkPlus, ChevronDown, Download, FolderOpen, FolderPlus, ListFilter, Lock, LockOpen, Monitor, MoreHorizontal, Play, Power, RefreshCcw, RotateCw, ScanSearch, ScreenShare,
+  Bookmark, BookmarkPlus, ChevronDown, Download, FolderOpen, FolderPlus, ListFilter, ListRestart, Lock, LockOpen, Monitor, MoreHorizontal, Play, Power, RefreshCcw, RotateCw, ScanSearch, ScreenShare,
   ShieldCheck, SlidersHorizontal, UserCheck, UserX, Wrench,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
@@ -10,7 +10,7 @@ import { useAddDevice } from "./AddDevice";
 import { HealthIcon, OnlineDot } from "@/components/bits";
 import { RunScriptDialog } from "@/components/jobs";
 import { DataTable, type Column } from "@/components/table";
-import { Button, Checkbox, EmptyState, ErrorNote, Field, HelpTip, IconButton, Input, Menu, Modal, PageHeader, Select, Textarea, useFeedback, type MenuItem } from "@/components/ui";
+import { Button, Checkbox, EmptyState, ErrorNote, Field, HelpTip, IconButton, Input, Menu, Modal, PageHeader, Select, Textarea, Tooltip, useFeedback, type MenuItem } from "@/components/ui";
 import { ScopeNote } from "@/layout/AppShell";
 import { api, errorMessage, type List } from "@/lib/api";
 import { plural } from "@/lib/format";
@@ -24,6 +24,7 @@ import {
 import { BOOLEAN_FILTERS, DEVICE_FILTER_KEYS, filterLabel, groupFilters, type DeviceGroup } from "./deviceFilters";
 import { useRememberDevicesList, useUrlList } from "./lists";
 import { Ago, Banner, ClientLink, dash, DeviceBadges, DeviceTypeIcon, FilterChip, MiniMeter, Pop } from "./parts";
+import { UPDATES_KNOWN_DAYS, updatesKnown } from "./patchScans";
 import { RemoteControlDialog } from "./RemoteControlDialog";
 import { deviceName, memPercent, worstDisk, type BulkResult, type Device, type Policy } from "./types";
 
@@ -184,6 +185,11 @@ export default function Devices() {
   const moveFolder = useMoveFolder(folders);
   const updateAgent = useBulkUpdateAgent(targets, (r) => report("Update agent", r));
   const viewingPending = f.approval === "pending";
+  const claimed = useQuery({
+    queryKey: ["list", "/rmm/devices", "claims-count", scope.query],
+    queryFn: () => api.get<List<Device>>("/rmm/devices", { ...scope.query, claims: true, approval: "all", limit: 1 }),
+    refetchInterval: 60_000,
+  });
   const manageItems: MenuItem[] = canManage ? [
     { label: "Maintenance mode…", icon: Wrench, onSelect: () => setDialog("maintenance") },
     { label: "End maintenance", icon: Wrench, onSelect: () => void bulk("End maintenance", "end_maintenance") },
@@ -191,6 +197,7 @@ export default function Devices() {
     updateAgent.item,
   ] : [];
   const runItems: MenuItem[] = canRun ? [
+    { label: "Refresh policy", icon: ListRestart, onSelect: () => void bulk("Refresh policy", "policy_refresh") },
     {
       label: "Turn on Defender protections…", icon: Power,
       onSelect: () => void bulk("Turn on Defender protections", "av_enable", { all: true }, {
@@ -268,7 +275,10 @@ export default function Devices() {
       key: "patches", header: "Updates", sort: true, className: "hidden whitespace-nowrap min-[1440px]:table-cell",
       cell: (d) => {
         const p = d.patch_summary;
-        if (!p?.pending && !p?.failed) return <span className="text-ink-300 tabular-nums">0</span>;
+        if (!p?.pending && !p?.failed) {
+          return updatesKnown(p) ? <span className="text-ink-300 tabular-nums">0</span>
+            : <Tooltip content={`No full search for Windows updates in the last ${UPDATES_KNOWN_DAYS} days`}><span className="text-ink-500">Not known</span></Tooltip>;
+        }
         return (
           <Link to={scope.forClient(d.client_id, `/devices/${d.id}?tab=patches`)} className="inline-flex items-center gap-1.5 tabular-nums hover:underline">
             {!!p.pending && <span className="font-medium text-ink-800">{p.pending} pending</span>}
@@ -382,6 +392,7 @@ export default function Devices() {
   );
 
   const pendingCount = pending.data?.total ?? 0;
+  const claimedCount = claimed.data?.total ?? 0;
   return (
     <>
       <PageHeader
@@ -402,6 +413,11 @@ export default function Devices() {
       {pendingCount > 0 && !viewingPending && (
         <Banner tone="purple" icon={UserCheck} action={<Button size="sm" onClick={() => list.replaceFilters({ approval: "pending" })}>Review</Button>}>
           <strong className="font-semibold">{plural(pendingCount, "device")}</strong> {pendingCount === 1 ? "is" : "are"} waiting for approval. The agent stays dormant until you approve it.
+        </Banner>
+      )}
+      {claimedCount > 0 && f.claims !== "true" && (
+        <Banner tone="purple" icon={UserCheck} action={<Button size="sm" onClick={() => list.replaceFilters({ claims: "true", approval: "all" })}>Review</Button>}>
+          <strong className="font-semibold">{plural(claimedCount, "device")}</strong> {claimedCount === 1 ? "has" : "have"} a computer that enrolled again and could not prove that it is the same one. It gets nothing until you accept it.
         </Banner>
       )}
       <div className="flex items-start gap-4">

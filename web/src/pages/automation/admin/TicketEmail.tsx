@@ -4,7 +4,7 @@ import { AlertTriangle, CheckCircle2, Inbox, Mail, Pencil, Plus, RefreshCw, Rota
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { Link } from "react-router";
 import { Badge, Button, Card, ErrorNote, Field, Input, Loading, Modal, PageHeader, Select, Switch, Tabs, Textarea, Tooltip, useFeedback, type MenuItem } from "@/components/ui";
-import { api, errorMessage, type List } from "@/lib/api";
+import { api, errorMessage, noPage, type List } from "@/lib/api";
 import { fmtDateTime, timeAgo } from "@/lib/format";
 import { useInvalidate, type Client } from "@/lib/scope";
 import { Note } from "@/pages/billing/common";
@@ -48,7 +48,7 @@ function NotificationsTab({ hasGraphSend }: { hasGraphSend: boolean }) {
   useEffect(() => { if (data && !form) setForm(data.settings); }, [data]); // eslint-disable-line react-hooks/exhaustive-deps
   const dirty = !!data && !!form && !isJsonEqual(form, data.settings);
   useUnsavedGuard(dirty);
-  if (error) return <ErrorNote error={error} />;
+  if (noPage(error, data)) return <ErrorNote error={error} />;
   if (isLoading || !data || !form) return <Loading />;
   const set = (p: Partial<Settings>) => setForm({ ...form, ...p });
   const save = async (e: FormEvent) => {
@@ -371,7 +371,7 @@ function MailboxesTab({ mailboxes, refresh }: { mailboxes: Mailbox[]; refresh: (
 
 function InboundTab() {
   const { data, error, isLoading } = useQuery({ queryKey: ["list", "/mailboxes/log"], queryFn: () => api.get<List<InboundRow>>("/mailboxes/log"), refetchInterval: 30_000 });
-  if (error) return <ErrorNote error={error} />;
+  if (noPage(error, data)) return <ErrorNote error={error} />;
   if (isLoading) return <Loading />;
   const rows = data?.items ?? [];
   return (
@@ -409,7 +409,7 @@ function OutboxTab() {
   const invalidate = useInvalidate();
   const { toast } = useFeedback();
   const { data, error, isLoading } = useQuery({ queryKey: ["list", "/mailboxes/outbox"], queryFn: () => api.get<List<OutboxRow>>("/mailboxes/outbox"), refetchInterval: 15_000 });
-  if (error) return <ErrorNote error={error} />;
+  if (noPage(error, data)) return <ErrorNote error={error} />;
   if (isLoading) return <Loading />;
   const rows = data?.items ?? [];
   const retry = async (r: OutboxRow) => {

@@ -34,6 +34,11 @@ They were written on 2026-12-18 on branch `review-fixes` without a build: the re
 computer, so only a syntax check of the Rust files and an MSVC build of the changed runner code (0116, 0117) were
 done there. CI (`.github/workflows/remote.yml`) built them in all three flavors, and they were released as
 1.5.3-itkj.13 on 2026-12-19; their unit tests (CI builds but does not test) and the lab checks have not been run yet.
+Patches 0121-0123 (the clipboard belongs to the session in front) were written on 2026-12-22 for 1.5.3-itkj.14. The
+rules in `src/itkj_clipboard.rs` pass their unit tests in a small stand-in for the client; the client itself has not
+been built with them, and the lab checks in `docs/remote-access.md` have not been run yet.
+Patch 0124 (a session ended by a technician or the server does not show as an error) was written on 2026-12-23 for
+1.5.3-itkj.15. The viewer was built with patches 0001-0124 on the build machine.
 The patches apply cleanly to the pinned commit, also on a CRLF checkout. The result is the fork's branch `itkj`
 except for one code comment in `flutter/lib/models/chat_model.dart`, where the published patch uses an example name.
 
@@ -212,7 +217,7 @@ What changes for the build scripts:
 | 0092 | Unreadable clock expires tokens | A clock before 1970 makes every token expired instead of none | host |
 | 0093 | No password or code fields for a device | Login answers asking for a password or a two-factor code end the attempt with a plain message. Before, a device could open the viewer's own password and code fields at any time and receive what the technician typed | viewer |
 | 0094 | First server proven by itself | The first server is kept only when that server, not any server, proves the confirmed key | viewer |
-| 0095 | Clipboard answers only for a current offer | A device's clipboard request counts only while the clipboard still holds a file list, and gets at most one answer. Before, after copying files and then text or an attachment, the device could still read it | viewer |
+| 0095 | Clipboard answers only for a current offer | A device's clipboard request counts only while the clipboard still holds a file list, and gets at most one answer. Before, after copying files and then text or an attachment, the device could still read it. A paste that is running goes on: 0122 | viewer |
 | 0096 | Punch diagnostics | The punch loop logs unanswered attempts and unreadable frames, and ends at once if the rendezvous connection closes or fails | viewer |
 | 0097 | Mark of the Web | Downloads from a device carry the zone 3 Mark of the Web; device names (`CON`, `COM1`), control characters, and direction-changing characters are refused in download names. Files pasted through the file clipboard are not covered | viewer |
 | 0098 | Unreadable rendezvous frames logged | Waiting for a rendezvous answer, a frame that fails to decrypt, a broken connection, or an unparseable message is logged instead of looking like no answer | both |
@@ -237,6 +242,10 @@ What changes for the build scripts:
 | 0118 | Support listens for nothing | The support flavor sets upstream's hard `disable-tcp-listen`, so the local-address answer and the TCP punch go through the relay and the app opens no listener for Windows Firewall to ask about (review C-22; needs a lab check) | support |
 | 0119 | First-server question for guests | The question says what Yes does, asks for it only from someone who opened the link just now (a technician from their IT-Kajigger, a guest from their IT company's link), and shows the key last, for technicians to compare (review C-17) | viewer |
 | 0120 | What the support signature protects | Comments only: the signed setup file, not the unpacked folder, ties the app to the company's server (review C-21) | support |
+| 0121 | Clipboard for the window in front | With several sessions open, text, images, files, and every other format go only to the session whose window is in front, and only that session changes the technician's clipboard (`src/itkj_clipboard.rs`). A copy made in another program goes to each session that comes to the front, also one only passed through. The session windows report through a key of `main_get_common_sync` | viewer |
+| 0122 | A copy stays with the session that closed | When a session that got a copy is closed, no other session gets it until something is copied again (which sessions: 0123). A device reads files only from a list it was given, so a long paste survives other copies. Refused requests are answered at once. Text or a picture beside files goes out too. The owner marker is always the viewer's own | viewer |
+| 0123 | Only a session that was used keeps a copy | A closed session keeps a copy only if it was really sent there and the technician pressed a key, clicked, or sent the clipboard as keystrokes in that session since; minimizing a window does not count. After another copy, a paste that is running gets only files that have not changed since (`wf_cliprdr.c`, the module too), and there is no time limit on it. Closing a tab to the right of the selected one leaves the selection where it is | both |
+| 0124 | A session that ended is not an error | When a session is ended from the web interface or reaches its limit, the viewer's message has the title "Session ended" instead of "Connection error" | viewer |
 
 Each patch file starts with the full explanation as its commit message.
 

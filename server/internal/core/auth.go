@@ -221,11 +221,13 @@ func newUserPreferences() string {
 
 // GET /auth/status: tells the UI whether first-run setup is needed and who is signed in.
 func (m *module) authStatus(w http.ResponseWriter, r *http.Request) error {
-	var users int
-	if err := m.a.DB.QueryRow(r.Context(), `select count(*) from users`).Scan(&users); err != nil {
+	setup, err := m.a.SetupState(r.Context())
+	if err != nil {
 		return err
 	}
-	out := map[string]any{"needs_setup": users == 0, "user": nil}
+	// setup_code_required tells the install script that this version asks for the setup code (older ones do not).
+	out := map[string]any{"needs_setup": setup == app.SetupOpen, "setup_code_required": setup == app.SetupOpen,
+		"setup_closed": setup == app.SetupClosed, "user": nil}
 	if u := auth.From(r.Context()); u != nil {
 		me, err := m.a.QueryMap(r.Context(), `select id, email, name, totp_enabled, preferences,
 			password_hash is not null as has_password, sso_subject is not null as sso_linked from users where id = $1`, u.ID)
@@ -267,8 +269,12 @@ func (m *module) authStatus(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
-// POST /auth/setup: creates the first administrator. Only works while there are no users.
+// POST /auth/setup: creates the first administrator. Only works while the first-run page is open (no users, and the
+// server was not set up before), with the setup code in the X-Setup-Code header.
 func (m *module) setup(w http.ResponseWriter, r *http.Request) error {
+	if err := m.a.CheckSetup(r); err != nil {
+		return err
+	}
 	var in struct{ Name, Email, Password, Company, Mode string }
 	if err := httpx.Decode(r, &in); err != nil {
 		return err
@@ -302,11 +308,12 @@ func (m *module) setup(w http.ResponseWriter, r *http.Request) error {
 		select $1, $2, $3, (select id from roles where builtin = 'admin'), $4::text::jsonb where not exists (select 1 from users) returning id`,
 		in.Email, in.Name, hash, newUserPreferences()).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return httpx.Conflict("setup has already been completed")
+		return app.ErrSetUp
 	}
 	if err != nil {
 		return err
 	}
+	m.a.CloseSetup(httpx.ClientIP(r))
 	if c := strings.TrimSpace(in.Company); c != "" {
 		if err := m.a.SetSetting(r.Context(), "company", map[string]any{"name": c}); err != nil {
 			return err

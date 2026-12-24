@@ -12,13 +12,16 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
 	"time"
 
+	"kajigger/internal/app"
 	"kajigger/internal/httpx"
 )
 
@@ -31,7 +34,8 @@ const (
 
 func chocoBizPasswordKey(name string) string { return "choco_business.source." + strings.ToLower(name) }
 
-// chocoSettingKinds are the jobs that run Chocolatey and so carry its settings.
+// chocoSettingKinds are the jobs that run Chocolatey and so carry its settings. Without them the job fails, apart from
+// patch_scan: its Windows part goes on (windowsOnly).
 var chocoSettingKinds = map[string]bool{"software_install": true, "software_uninstall": true, "software_upgrade": true,
 	"software_replace": true, "patch_scan": true}
 
@@ -111,6 +115,8 @@ func (m *module) chocoLicenseInfo(ctx context.Context) (*chocoLicense, error) {
 }
 
 // GET /rmm/choco/business: the license (what it says, never the file) and the sources (never their passwords).
+// license_unreadable: a license is stored that does not open, so it has to be added again. problem: why Chocolatey is at
+// a standstill (chocoProblem), or null.
 func (m *module) getChocoBusiness(w http.ResponseWriter, r *http.Request) error {
 	ctx := r.Context()
 	b, _, err := m.loadChocoBusiness(ctx)
@@ -118,13 +124,18 @@ func (m *module) getChocoBusiness(w http.ResponseWriter, r *http.Request) error 
 		return err
 	}
 	lic, err := m.chocoLicenseInfo(ctx)
-	if err != nil {
+	unreadable := errors.Is(err, app.ErrSecretUnreadable)
+	if err != nil && !unreadable {
 		return err
 	}
 	if b.Sources == nil {
 		b.Sources = []chocoSource{}
 	}
-	httpx.OK(w, map[string]any{"license": lic, "sources": b.Sources, "community": b.community()})
+	var problem *string
+	if p := m.chocoProblem(ctx); p != "" {
+		problem = &p
+	}
+	httpx.OK(w, map[string]any{"license": lic, "license_unreadable": unreadable, "problem": problem, "sources": b.Sources, "community": b.community()})
 	return nil
 }
 
@@ -253,13 +264,18 @@ func (m *module) deleteChocoLicense(w http.ResponseWriter, r *http.Request) erro
 }
 
 // chocoSettingsPayload is what a Chocolatey job carries to the agent: the license file and the sources with their
-// passwords, opened. Nil when Chocolatey for Business was never set up, so agents keep Chocolatey as it is.
+// passwords, opened. Nil when Chocolatey for Business was never set up, so agents keep Chocolatey as it is. A license
+// or password that does not open is an unsendable: without these settings the agent would use whatever sources the
+// device has, the community repository included.
 func (m *module) chocoSettingsPayload(ctx context.Context) (map[string]any, error) {
 	b, set, err := m.loadChocoBusiness(ctx)
 	if err != nil || !set {
 		return nil, err
 	}
 	lic, err := m.a.GetSecret(ctx, chocoBizLicenseKey)
+	if errors.Is(err, app.ErrSecretUnreadable) {
+		return nil, unsendable("the Chocolatey license could not be read; an administrator can upload it again under Administration > Chocolatey packages")
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -268,6 +284,10 @@ func (m *module) chocoSettingsPayload(ctx context.Context) (map[string]any, erro
 		src := map[string]any{"name": s.Name, "url": s.URL, "priority": s.Priority, "username": s.Username, "password": ""}
 		if s.HasPassword {
 			p, err := m.a.GetSecret(ctx, chocoBizPasswordKey(s.Name))
+			if errors.Is(err, app.ErrSecretUnreadable) {
+				return nil, unsendable("the password of the package source " + s.Name +
+					" could not be read; an administrator can enter it again under Administration > Chocolatey packages")
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -278,13 +298,44 @@ func (m *module) chocoSettingsPayload(ctx context.Context) (map[string]any, erro
 	return map[string]any{"license": lic, "sources": sources, "community": b.community()}, nil
 }
 
+// chocoProblem is why Chocolatey jobs cannot be sent: a license or source password that does not open, with where to
+// enter it again. "" when they can.
+func (m *module) chocoProblem(ctx context.Context) string {
+	_, err := m.chocoSettingsPayload(ctx)
+	return chocoProblemText(err)
+}
+
+func chocoProblemText(err error) string {
+	var refused unsendable
+	switch {
+	case err == nil:
+		return ""
+	case errors.As(err, &refused):
+		return string(refused)
+	}
+	slog.Warn("look up the Chocolatey settings", "err", err)
+	return "the Chocolatey license and package sources could not be looked up"
+}
+
 // withChocoSettings adds the Chocolatey settings to a job's payload as it is sent.
 func withChocoSettings(payload json.RawMessage, settings map[string]any) json.RawMessage {
+	return withPayloadKey(payload, "chocolatey", settings)
+}
+
+// windowsOnly limits a patch_scan, and the scan after a patch_install, to Windows updates: Windows updates do not wait
+// for a Chocolatey license or password, and the agent does not ask the package sources the device happens to have.
+// Agents up to 0.1.43 ignore it and ask those sources, as they do with every hourly inventory; ingestPatches leaves
+// their answer out.
+func windowsOnly(payload json.RawMessage) json.RawMessage {
+	return withPayloadKey(payload, "windows_only", true)
+}
+
+func withPayloadKey(payload json.RawMessage, key string, value any) json.RawMessage {
 	var p map[string]any
 	if json.Unmarshal(payload, &p) != nil || p == nil {
 		p = map[string]any{}
 	}
-	p["chocolatey"] = settings
+	p[key] = value
 	out, err := json.Marshal(p)
 	if err != nil {
 		return payload

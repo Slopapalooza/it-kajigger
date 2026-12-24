@@ -1,5 +1,6 @@
 // Row shapes returned by the RMM API (docs/api/rmm.md). Only the fields the pages use are typed.
 import type { AvPreferences, PolicyLock } from "@/lib/antivirus";
+import type { ReportState } from "@/lib/antivirusFacts";
 
 export type Volume = { name: string; label?: string | null; fs?: string | null; total: number; free: number };
 
@@ -17,9 +18,17 @@ export type Metrics = {
   net_rx_bps?: number; net_tx_bps?: number; logged_in_users?: string[] | null; last_user?: string | null; reboot_pending?: boolean;
 };
 
-export type DeviceType = "laptop" | "desktop" | "server" | "vm";
+export type DeviceType = "laptop" | "desktop" | "tablet" | "server" | "vm";
 
-export type PatchSummary = { last_scan_at?: string | null; last_install_at?: string | null; pending?: number; approved?: number; failed?: number; rejected?: number };
+/** How a device's last search for one kind of update went: `absent` (third-party only) means it has no Chocolatey. */
+export type PatchScan = { state: "complete" | "incomplete" | "absent"; error?: string | null };
+export type PatchSummary = {
+  /** The last searches that asked every source, for Windows and for third-party updates. */
+  last_scan_at?: string | null; software_scan_at?: string | null;
+  /** The latest search. Agents up to 0.1.43 do not say how it went. */
+  scans?: { os?: PatchScan | null; software?: PatchScan | null } | null;
+  last_install_at?: string | null; pending?: number; approved?: number; failed?: number; rejected?: number;
+};
 
 export type Device = {
   id: number; client_id: number; client_name: string; hostname: string; display_name: string | null; description: string | null;
@@ -39,6 +48,8 @@ export type Device = {
   remote?: RemoteState | null;
   /** True when a remote control session can be started right now. */
   remote_ready?: boolean;
+  /** Computers that enrolled as this device without proving it and wait for a decision (`claims` on the device detail). */
+  claims_waiting?: number;
   /** Volumes not monitored on this device (see `volume_exclusions` on the device detail); null when none. */
   unmonitored_volumes?: string[] | null;
 };
@@ -74,27 +85,52 @@ export type DeviceDetail = Device & {
   av: {
     product?: string | null; status?: AvStatus | null; other_products?: OtherAv[] | null; asr_rules?: { id: string; action: "block" | "audit" | "warn" | "off" }[] | null;
     asr_exclusions?: { id: string; paths: string[] }[] | null; preferences?: AvPreferences | null; policy_locks?: PolicyLock[] | null;
+    /** Why there is no status although Microsoft Defender is installed: it did not answer. */
+    status_error?: string | null;
   } | null;
+  /** When the device last reported its antivirus, and whether that is too long ago to say how it is protected now. */
+  av_reported_at?: string | null; av_report_overdue?: boolean; av_report_state?: ReportState;
+  /** When the device was last online, if what is known about its antivirus is from then. */
+  av_last_online_at?: string | null;
+  /** Another antivirus product the report cannot name, and when it was last seen. */
+  av_known_product?: string | null; av_known_product_at?: string | null;
   inventory: { system?: SystemInventory | null } | null;
   isolation_changed_at: string | null; isolation_changed_by_name: string | null; software_count: number; patches_pending: number;
   patches_approved: number; patches_failed: number; jobs_active: number; open_tickets: number; connected: boolean; safe_mode?: boolean;
   connected_since?: string | null; effective_policy?: { id: number | null; name: string; policies: number; agent_version: number } | null;
   /** "Client › Folder › Subfolder". */ folder_path?: string; netbox_url?: string | null;
   agent_update?: import("./agentUpdates").DeviceAgentUpdate | null; policy_overrides?: Record<string, any> | null;
-  volume_exclusions?: VolumeExclusion[] | null;
+  volume_exclusions?: VolumeExclusion[] | null; claims?: DeviceClaim[] | null;
+  /** Whether a configuration rotates the device's local administrator password (servers before stage 3 leave it out). */
+  admin_password?: import("@/lib/configurations").AdminPasswordSummary | null;
+};
+
+/** One thing a waiting computer said about itself, beside what the server knows about the device. */
+export type ClaimFact = {
+  field: "hostname" | "serial" | "model" | "os" | "domain" | "address"; known: string; claimed: string; match: "same" | "different" | "unknown";
+};
+/** A computer whose agent enrolled as this device without proving that it holds the device's key. */
+export type DeviceClaim = {
+  id: number; hostname: string; address: string; agent_version: string; created_at: string; last_seen_at: string; connected: boolean;
+  /** It proved a key the device had until then. */ held_key_until: string | null;
+  /** Its host name is another one, so it can become a device of its own. */ can_separate: boolean;
+  /** It says that it is in lockdown; null while it is not connected. */ isolated: boolean | null;
+  facts: ClaimFact[] | null;
 };
 
 export type Alert = {
   id: number; device_id: number | null; device_name: string | null; device_online: boolean | null; client_id: number | null; client_name: string | null;
   kind: string; severity: string; title: string; message: string | null; status: "open" | "acknowledged" | "resolved"; ticket_id: number | null;
   ticket_number: number | null; triggered_at: string; acknowledged_at: string | null; acknowledged_by_name: string | null; resolved_at: string | null;
-  /** volume: the volume a low disk space alert is about. */
-  data?: { backup_monitor_id?: number; volume?: string; updates?: FailedUpdate[] } | null;
+  /** volume: the volume a low disk space alert is about. other_device: the new device that may be the computer of a device whose lockdown was lost. */
+  data?: { backup_monitor_id?: number; volume?: string; updates?: FailedUpdate[]; other_device_id?: number; other_device_name?: string } | null;
 };
 
 export type DevicePatch = {
   id: number; device_id: number; device_name: string; device_online: boolean; client_id: number; client_name: string; update_id: string;
   kind: "os" | "software"; kb: string | null; title: string; severity: string; category: string | null; current_version: string | null;
+  /** The severity the update counts as (UNRATED_COUNTS_AS); `severity` is Microsoft's. */
+  rated_severity: string;
   /** Windows Update offers the update only on request (a preview, say). Agents older than the flag never set it. */
   optional?: boolean;
   new_version: string | null; size_bytes: number | null; released_at: string | null; status: string; decided_by: string | null;
@@ -111,6 +147,8 @@ export type DevicePatch = {
 
 export type UpdateRow = {
   kind: "os" | "software"; update_id: string; kb: string | null; title: string; severity: string; category: string | null; optional?: boolean; new_version: string | null;
+  /** The severity the update counts as (UNRATED_COUNTS_AS); `severity` is Microsoft's. */
+  rated_severity: string;
   released_at: string | null; devices: number; pending: number; approved: number; rejected: number; installed: number; failed: number;
   /** Third-party updates: the program's own icon, as the devices that need the update report it. */
   icon_hash?: string | null;
@@ -131,6 +169,9 @@ export type AvRow = {
   preferences: AvPreferences | null; policy_locks: PolicyLock[] | null; active_threats: number; total_threats: number;
   /** Whether the device's policy manages Microsoft Defender. */
   defender_managed: boolean;
+  /** As in DeviceDetail. */
+  status_error?: string | null; av_reported_at?: string | null; av_report_overdue?: boolean; av_report_state?: ReportState;
+  av_last_online_at?: string | null; av_known_product?: string | null; av_known_product_at?: string | null;
 };
 
 export type Activity = {

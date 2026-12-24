@@ -4,7 +4,7 @@ import { CheckCircle2, KeyRound, PlugZap, XCircle } from "lucide-react";
 import { useEffect, useState, type FormEvent } from "react";
 import { TagsInput } from "@/components/form";
 import { Badge, Button, Card, ErrorNote, Field, HelpTip, Input, Loading, PageHeader, Select, Switch, useFeedback } from "@/components/ui";
-import { api, errorMessage, type List } from "@/lib/api";
+import { api, errorMessage, noPage, type List } from "@/lib/api";
 import { useInvalidate } from "@/lib/scope";
 import { Note } from "@/pages/billing/common";
 import { AdminOnly, CopyField, isJsonEqual, Segmented, StringList, useUnsavedGuard } from "../shared";
@@ -44,7 +44,7 @@ function SSOPage() {
   }, [data]); // eslint-disable-line react-hooks/exhaustive-deps
   const dirty = !!data && !!form && !isJsonEqual(form, fromView(data));
   useUnsavedGuard(dirty);
-  if (error) return <ErrorNote error={error} />;
+  if (noPage(error, data)) return <ErrorNote error={error} />;
   if (isLoading || !data || !form) return <Loading />;
   const set = (patch: Partial<Form>) => { setForm((f) => (f ? { ...f, ...patch } : f)); setSaveError(null); };
   const assignable = (roles.data?.items ?? []).filter((r) => r.builtin !== "admin");

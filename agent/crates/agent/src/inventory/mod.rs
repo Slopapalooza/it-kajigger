@@ -10,12 +10,16 @@ use anyhow::Result;
 use kajigger_common::protocol::Section;
 use serde_json::Value;
 
+use crate::defender::silence::Answer;
+
 /// Options that change how a collector works.
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
     /// Ask the update service for new updates. When false the patch scan
     /// reads only what Windows Update already knows on this machine.
     pub online_patch_scan: bool,
+    /// Ask Chocolatey for third-party updates in the patch scan.
+    pub third_party: bool,
     /// Include BitLocker recovery passwords in the `encryption` section.
     pub escrow_recovery_keys: bool,
 }
@@ -24,6 +28,7 @@ impl Default for Options {
     fn default() -> Self {
         Options {
             online_patch_scan: true,
+            third_party: true,
             escrow_recovery_keys: false,
         }
     }
@@ -37,9 +42,13 @@ pub async fn collect(section: Section, options: Options) -> Result<Value> {
         Section::Remote => anyhow::bail!("the remote section is reported by the running agent"),
         Section::Jit => anyhow::bail!("the jit section is reported by the running agent"),
         Section::Library => anyhow::bail!("the library section is reported by the running agent"),
+        Section::Configurations => anyhow::bail!("the configurations section is reported by the running agent"),
         Section::Software => software::collect().await,
-        Section::Patches => crate::updates::scan(options.online_patch_scan).await,
-        Section::Antivirus => crate::defender::collect_antivirus().await,
+        Section::Patches => crate::updates::scan(options.online_patch_scan, options.third_party).await,
+        // The running agent does not come this way: it may hold the report back (see `Core::antivirus_report`).
+        Section::Antivirus => Ok(match crate::defender::ask_antivirus().await? {
+            Answer::Report(report) | Answer::Off(report) | Answer::Silent { report, .. } => report,
+        }),
         Section::Threats => crate::defender::collect_threats().await,
         Section::Encryption => encryption::collect(options.escrow_recovery_keys).await,
     }

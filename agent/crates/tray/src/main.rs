@@ -10,6 +10,7 @@
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod drives;
 mod image;
 mod printers;
 mod spoolio;

@@ -7,8 +7,8 @@ import {
 } from "lucide-react";
 import { FileSignature, FileText, FolderKanban, Gauge, Ghost, KeySquare, Mail, Mails, PackageCheck, ScreenShare, Signature } from "lucide-react";
 import { BarChart3, BookOpenCheck, CircleFadingArrowUp, CloudDownload, DatabaseBackup, History, MessageSquareText } from "lucide-react";
-import { Archive, Ban, Hourglass, ShieldUser, UserPlus } from "lucide-react";
-import { FileStack, Folder, FolderLock } from "lucide-react";
+import { Archive, Ban, ClipboardCheck, Hourglass, ShieldUser, UserPlus } from "lucide-react";
+import { FileStack, Folder, FolderLock, LibraryBig, Settings2 } from "lucide-react";
 
 export type Counts = Record<string, number>;
 
@@ -112,6 +112,7 @@ export const NAV: NavSection[] = [
       { label: "BitLocker", path: "/bitlocker", icon: Lock, perm: "devices.view", keywords: "bitlocker keys recovery keys key id recovery screen drive encryption disk encryption tpm" },
       { label: "BitLocker ready", path: "/bitlocker?tab=ready", icon: Lock, perm: "devices.view", searchOnly: true,
         keywords: "turn on enable bitlocker encrypt drives prerequisites not encrypted unprotected" },
+      { label: "Compliance", path: "/compliance", icon: ClipboardCheck, keywords: "compliant security requirements audit insurance encryption firewall antivirus updates end of support exceptions excused" },
       { label: "Software inventory", path: "/software-inventory", icon: PackageSearch, keywords: "installed applications apps programs duplicates replace with chocolatey failures uninstall more than once failed installs" },
       { label: "Remote sessions", path: "/remote-sessions", icon: ScreenShare, badge: "support_waiting", keywords: "remote control itkj remote chat file transfer support code waiting for support" },
       { label: "Guest links", path: "/guest-links", icon: UserPlus, perm: "remote.guest", keywords: "guest remote access vendor support invite link outside company" },
@@ -142,8 +143,10 @@ export const NAV: NavSection[] = [
       { label: "Scripts", path: "/scripts", icon: SquareTerminal },
       { label: "File library", path: "/file-library", icon: FileStack,
         keywords: "files installers tools configuration upload versions sha-256 virustotal send to devices library file variable msi exe zip" },
+      { label: "Configurations", path: "/configurations", icon: Settings2,
+        keywords: "wi-fi wifi wireless ssid network password browser chrome edge brave firefox homepage extensions taskbar start menu search widgets task view copilot windows settings push deploy group policy gpo registry" },
       { label: "Policies", path: "/policies", icon: SlidersHorizontal,
-        keywords: "monitoring conditions thresholds patching antivirus defender asr lockdown isolation remote access ghost shell admin access jit turn on tray agent desktop previews third-party updates software files library" },
+        keywords: "monitoring conditions thresholds patching antivirus defender asr lockdown isolation remote access ghost shell admin access jit turn on tray agent desktop previews third-party updates software files library configurations" },
       { label: "Scheduled tasks", path: "/tasks", icon: CalendarClock },
       { label: "Custom fields", path: "/custom-fields", icon: ListPlus, keywords: "device client ticket contact fields required" },
       { label: "Jobs", path: "/jobs", icon: ListChecks },
@@ -277,6 +280,8 @@ export const NAV: NavSection[] = [
         keywords: "agent installers install tokens revoke old installer deployment enrollment commands" },
       { label: "Chocolatey packages", path: "/admin/packages", icon: PackageCheck, admin: true,
         keywords: "software catalog choco install chocolatey for business c4b license package sources repository feed community internal" },
+      { label: "Policy templates", path: "/admin/policy-templates", icon: LibraryBig, admin: true,
+        keywords: "group policy gpo admx adml administrative templates policydefinitions import settings configurations" },
       { label: "Backup monitoring", path: "/admin/backups", icon: DatabaseBackup, admin: true, keywords: "backups snmp traps trap receiver email address monitor defaults alert severity tickets shared backup new time zone" },
       // The kill switches live on the workspaces page (one place to change them); this is the Administration way in.
       { label: "Ghost Shell", path: "/ghost-workspaces", icon: Ghost, admin: true, keywords: "kill switch host tools terminal ghost shell settings" },
@@ -293,6 +298,7 @@ export const NAV: NavSection[] = [
       { label: "Ticket auto-close", path: "/admin/settings?tab=tickets", icon: Ticket, admin: true, searchOnly: true, keywords: "auto close resolved tickets settings" },
       { label: "Ticket categories", path: "/admin/settings?tab=tickets", icon: Ticket, admin: true, searchOnly: true, keywords: "tickets categories category types lookup list settings" },
       { label: "Working day", path: "/admin/settings?tab=tickets", icon: Timer, admin: true, searchOnly: true, keywords: "working day work day hours utilization time tracking report tickets settings" },
+      { label: "Signing out after inactivity", path: "/admin/settings?tab=sign-in", icon: Timer, admin: true, searchOnly: true, keywords: "session timeout logout log out sign out idle inactivity hours stay signed in" },
       { heading: "Billing", singleHeading: "Purchasing" },
       { label: "Receivables settings", path: "/admin/billing/receivables", icon: CreditCard, admin: true, msp: true,
         keywords: "ar accounts receivable billing settings invoices quotes invoice number numbering prefix footer currency net days payment terms hourly rate time increment rounding labor tax rates markup materials stripe online payments card fee surcharge processing fee ach bank payments invoice email quote email wording template" },

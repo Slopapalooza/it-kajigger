@@ -46,8 +46,8 @@ function IssueRow({ icon: Icon, label, count, to, tone = "red" }: { icon: Lucide
 const HEALTH_HELP = (
   <>
     <b>Unhealthy:</b> an active threat, lockdown, a major or critical alert, or a server offline. <b>Needs attention:</b> a
-    minor or moderate alert, a pending restart, a failed patch, or real-time antivirus off. <b>Unknown:</b> a workstation
-    that is offline.
+    minor or moderate alert, a pending restart, a failed patch, real-time antivirus off, or no antivirus report for
+    hours. <b>Unknown:</b> a workstation that is offline.
   </>
 );
 

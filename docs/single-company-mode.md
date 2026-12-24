@@ -63,7 +63,7 @@ recorded.
 | GET | `/auth/status` | Includes `mode` (`msp` or `single`); signed-in users in single company mode also get `company_client_id`. |
 | GET | `/settings/mode` | Any technician. `{mode, company_client_id, company_name, active_clients, billing_records}`. In MSP mode `company_name` is the client that would become the company (the only active one), or null. |
 | PUT | `/settings/mode` | Admin. `{mode: "single" \| "msp"}`. Returns the same object as GET. Refused with 409 `too_many_clients` as described above. |
-| POST | `/auth/setup` | Accepts `mode` (`single` or `msp`, default `msp`). |
+| POST | `/auth/setup` | Accepts `mode` (`single` or `msp`, default `msp`). Needs the setup code in the `X-Setup-Code` header (docs/self-update.md, section 11). |
 
 Routes that exist only in MSP mode answer `404 {"code": "msp_only", "error": "this is turned off in single company mode"}`.
 The list is in `server/cmd/kajigger/mode_test.go` (`mspOnlyRoutes`), which also checks that the routes kept in both

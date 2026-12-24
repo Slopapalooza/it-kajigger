@@ -202,10 +202,11 @@ func TestCustomFields(t *testing.T) {
 	}
 
 	// Scripts read the values as environment variables, secrets included.
-	env, err := fields.ScriptEnv(ctx, a, deviceID, true)
+	values, err := fields.ScriptEnv(ctx, a, deviceID, true)
 	if err != nil {
 		t.Fatal(err)
 	}
+	env := values.Env
 	up := strings.ToUpper
 	if env["KJ_FIELD_"+up(key("asset_tag"))] != "AT-1001" || env["KJ_FIELD_"+up(key("admin_pw"))] != "S3cret!" ||
 		env["KJ_CLIENT_FIELD_"+up(key("site_code"))] != "HQ-East" {
@@ -222,7 +223,8 @@ func TestCustomFields(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.afterScript(ctx, deviceID, jobID, "manual", nil, "success", new(int))
-	env, _ = fields.ScriptEnv(ctx, a, deviceID, true)
+	values, _ = fields.ScriptEnv(ctx, a, deviceID, true)
+	env = values.Env
 	if env["KJ_FIELD_"+up(key("warranty_end"))] != "2027-03-31" || env["KJ_FIELD_"+up(key("admin_pw"))] != "N3wPass" ||
 		env["KJ_CLIENT_FIELD_"+up(key("site_code"))] != "HQ-West" {
 		t.Errorf("values after the script: %v", env)
@@ -283,7 +285,7 @@ func TestCustomFields(t *testing.T) {
 
 	// A script condition: a failing check raises the alert with the script's last line; a passing one resolves it.
 	one, zero := 1, 0
-	m.onScriptCondition(ctx, deviceID, "cond:sc1", "failed", &one, "Last backup is 3 days old\n")
+	m.onScriptCondition(ctx, deviceID, "cond:sc1", "failed", &one, "Last backup is 3 days old\n", "")
 	if !alertOpen("cond:sc1") {
 		t.Fatal("script condition alert not raised")
 	}
@@ -291,11 +293,11 @@ func TestCustomFields(t *testing.T) {
 	if msg != "Last backup is 3 days old (exit code 1)" {
 		t.Errorf("script alert message: %q", msg)
 	}
-	m.onScriptCondition(ctx, deviceID, "cond:sc1", "timeout", nil, "")
+	m.onScriptCondition(ctx, deviceID, "cond:sc1", "timeout", nil, "", "")
 	if !alertOpen("cond:sc1") {
 		t.Error("a timed-out check resolved the alert")
 	}
-	m.onScriptCondition(ctx, deviceID, "cond:sc1", "success", &zero, "Backup OK\n")
+	m.onScriptCondition(ctx, deviceID, "cond:sc1", "success", &zero, "Backup OK\n", "")
 	if alertOpen("cond:sc1") {
 		t.Error("a passing check did not resolve the alert")
 	}

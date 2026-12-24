@@ -74,11 +74,25 @@ land in the right folder for their type.
 
 ![Policy editor showing the conditions section](docs/images/policy-editor.webp)
 
+**Configurations.** Bundle Windows settings under one name, like a Group Policy Object, and add the bundle to a policy
+or to a single device: Wi-Fi (including enterprise networks), VPN, firewall rules, browsers (Chrome, Edge, Brave, and
+Firefox), OneDrive and Office, the taskbar and File Explorer, drives and printers, domain join and naming, a rotating
+local admin password, local groups, certificates, hardening, and more. Devices apply it, put it back within the hour
+when something changes it, and undo it when it is removed; each device shows per configuration and per part whether it
+worked and why not. Start from a ready-made security baseline, try a change on some devices before it reaches all of
+them, or only have devices report what differs. Passwords are never shown again after you save them and never sit in a
+device's policy.
+
+**Compliance.** One page answers which devices meet your security requirements (encryption, firewall, antivirus,
+updates, a supported version of Windows, and their configurations), what each of the others is missing, and which are
+excused and why. The report prints per client for audits and cyber insurance forms.
+
 **Microsoft Defender, ASR, and BitLocker.** Policies set Defender's protections and attack surface reduction rules
 (each rule on its own, with per-device overrides), and turning protections back on, scans, and threat actions are a
 click away. When a threat is found, a device can be isolated from the network except for IT-Kajigger and an allow
 list. BitLocker status is collected from every device, and one list shows every Windows drive that is ready for
-BitLocker but not protected yet. Turning BitLocker on escrows the recovery key first.
+BitLocker but not protected yet. Turn it on per device, or let a configuration do it everywhere; the recovery key is
+stored first.
 
 ![Antivirus: Defender status, protections turned off, definition age, and active threats](docs/images/antivirus.webp)
 
@@ -306,14 +320,15 @@ sudo bash install.sh
 
 It asks for the host name and how HTTPS is handled, installs Docker from Docker's repository if it is missing, checks
 the release's signature, writes `/opt/itkj` with a `.env` that holds a new database password and master key, and
-starts the server. At the end it shows the master key once: store it somewhere other than the server, because no
-backup can be read without it. `sudo bash install.sh --help` lists the options for an install without questions, such
-as `--yes --host rmm.example.com --https builtin`. Running it again keeps every setting and changes nothing that works.
+starts the server. At the end it shows the setup code, which the server's first-run page asks for, and the master key
+once: store the key somewhere other than the server, because no backup can be read without it.
+`sudo bash install.sh --help` lists the options for an install without questions, such as
+`--yes --host rmm.example.com --https builtin`. Running it again keeps every setting and changes nothing that works.
 
 It also offers what would otherwise wait for Administration, each one optional:
 
-- **The first administrator**, created right away, so the first-run page is never open to whoever reaches it first.
-  The steps below that change the server's settings need it.
+- **The first administrator**, created right away, so nobody has to enter the setup code on the first-run page. The
+  steps below that change the server's settings need it.
 - **A Let's Encrypt certificate** now, and the switch to https, when the server holds its own certificate and its
   name already points at it. If that does not work out, the server stays on http and Administration > HTTPS finishes it.
 - **ITKJ Remote's servers** on the same host: built from source there (about 12 minutes), started, and connected.
@@ -357,8 +372,14 @@ Agent updates**. The GitHub release attaches the same files.
 
 The updater service installs later releases from **Administration > Server updates**, after a backup.
 
-Open the public URL right away (until someone creates the first administrator, anyone who reaches the page can), create
-the first administrator, choose MSP or single company mode, then (to set up a new server
+Open the public URL. The first-run page asks for the server's setup code, which the install script shows when it ends
+and the server writes to its log. To see it, run this in the deployment folder:
+
+```sh
+docker compose exec kajigger /app/kajigger setup-code
+```
+
+Create the first administrator, choose MSP or single company mode, then (to set up a new server
 from a backup of a lost one instead, choose **Restore a backup** on that page: [docs/self-update.md](docs/self-update.md),
 "A new server from a backup"):
 
@@ -376,8 +397,8 @@ A reverse proxy must allow WebSocket upgrades on `/agent/v1/ws`, pass `/remote/v
 access is used, and keep `itkj-remote-viewer:` in `frame-src` if it sets its own Content-Security-Policy. A proxy on
 the same host that uses port 443 needs `KAJIGGER_HTTPS_PORT=127.0.0.1:8443` in `.env`, or the server cannot start.
 
-The server takes the client's address (sign-in limits, the audit log) and whether the request came over https from
-the proxy's forwarding headers, and only from the addresses in `KAJIGGER_TRUSTED_PROXIES`:
+The server takes the client's address (limits for sign-in and online payment, the audit log) and whether the request
+came over https from the proxy's forwarding headers, and only from the addresses in `KAJIGGER_TRUSTED_PROXIES`:
 
 - The proxy must set or append `X-Forwarded-For` and set `X-Forwarded-Proto`. A proxy that sets only `X-Real-IP`
   passes a client's own `X-Forwarded-For` along, which lets the client choose its address: for one like that, set
@@ -400,7 +421,8 @@ cd server && go run ./cmd/kajigger
 # Web UI with hot reload (proxies /api and /agent to :8080, or to KAJIGGER_API in web/.env.local)
 cd web && npm ci && npm run dev
 
-# A simulated fleet that speaks the real agent protocol
+# A simulated fleet that speaks the real agent protocol. It keeps its device keys in the user's cache folder; run again
+# with -forget-keys to see computers that wait to be confirmed.
 cd server && go run ./cmd/fakeagent -deploy <deployment ID from Add device> -prefix DEMO -count 8
 
 # Demo clients and matching NetBox data (sites, racks, devices, VMs, IPAM)
@@ -428,6 +450,7 @@ software, or power state; use it on a machine you care about. More in [agent/REA
 | [docs/jit-admin.md](docs/jit-admin.md) | Just-in-time admin access: design, agent and server contract, and limits |
 | [docs/jit-capability-matrix.md](docs/jit-capability-matrix.md) | Which Windows configurations support which admin access route |
 | [docs/https.md](docs/https.md) | HTTPS handled by the server itself, with Let's Encrypt |
+| [docs/configurations.md](docs/configurations.md) | Configurations: named bundles of Windows settings applied by policy or to single devices |
 | [docs/ghost-shell.md](docs/ghost-shell.md) | Ghost Shell design and safety rules |
 | [docs/single-company-mode.md](docs/single-company-mode.md) | What single company mode hides and keeps, and switching between modes |
 | [docs/self-update.md](docs/self-update.md) | Releases, one-click server updates, server backups, and updating by hand |

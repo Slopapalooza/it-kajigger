@@ -22,6 +22,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
 
+	"kajigger/internal/app"
 	"kajigger/internal/auth"
 	"kajigger/internal/backuparchive"
 	"kajigger/internal/httpx"
@@ -33,9 +34,10 @@ import (
 // page uploads an archive in pieces into the update folder, or picks one the updater found in the deployment folder's
 // backups/incoming, and the server hands it to the updater as a restore run.
 //
-// Everything here is open without signing in, so only while the server has no users and holds no data, and it can
-// do no more than creating the first administrator could: an upload is bounded by the free space and replaced by the
-// next one, and the updater never starts the image an archive names (it runs the restored database on its own).
+// Nobody can sign in yet, so everything here but the progress of a restore asks for the setup code (app/setup.go), and
+// works only while the server has no users and holds no data. It can do no more than creating the first administrator
+// could: an upload is bounded by the free space and replaced by the next one, and the updater never starts the image an
+// archive names (it runs the restored database on its own).
 
 const (
 	// uploadChunk is the size of the pieces the page sends: small enough for proxies that limit a request's size.
@@ -79,9 +81,11 @@ type uploadMeta struct {
 
 func mountFirstRun(pub chi.Router, m *module) {
 	h := httpx.H
-	pub.Get("/setup/restore", h(m.firstRunInfo))
+	// The page follows a restore by its run ID, which only it knows, also once the restored server has users.
 	pub.Get("/setup/restore/runs/{id}", h(m.firstRunProgress))
-	w := pub.With(auth.RequireCSRFHeader)
+	open := pub.With(m.requireSetupCode)
+	open.Get("/setup/restore", h(m.firstRunInfo))
+	w := open.With(auth.RequireCSRFHeader)
 	w.Post("/setup/restore/uploads", h(m.startUpload))
 	w.Put("/setup/restore/uploads/{id}", h(m.putUploadPiece))
 	w.Delete("/setup/restore/uploads/{id}", h(m.deleteUpload))
@@ -90,21 +94,37 @@ func mountFirstRun(pub chi.Router, m *module) {
 
 func (m *module) uploadDir() string { return filepath.Join(m.a.Cfg.UpdateDir, release.UploadDir) }
 
-// setUp reports whether the server has users. A restore that is running counts too: the page that started it
-// follows it, and nothing else may start.
+// requireSetupCode lets a request through while the first-run page is open and when it carries the setup code.
+func (m *module) requireSetupCode(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		err := m.a.CheckSetup(r)
+		if errors.Is(err, app.ErrSetUp) {
+			err = errSetUp
+		}
+		if err != nil {
+			httpx.Fail(w, r, err)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// setUp returns errSetUp when the server has users, and app.ErrSetupClosed when it has none but was set up before.
 func (m *module) setUp(ctx context.Context) error {
-	var users int64
-	if err := m.a.DB.QueryRow(ctx, `select count(*) from users`).Scan(&users); err != nil {
+	state, err := m.a.SetupState(ctx)
+	switch {
+	case err != nil:
 		return err
-	}
-	if users > 0 {
+	case state == app.SetupComplete:
 		return errSetUp
+	case state == app.SetupClosed:
+		return app.ErrSetupClosed
 	}
 	return nil
 }
 
 // firstRunBlocked says why the first-run page cannot restore right now ("" when it can), with the updater's
-// heartbeat. It returns errSetUp once the server has users.
+// heartbeat. It returns setUp's error once the page is closed.
 func (m *module) firstRunBlocked(ctx context.Context) (string, *release.Updater, error) {
 	if err := m.setUp(ctx); err != nil {
 		return "", nil, err
@@ -126,6 +146,9 @@ func (m *module) firstRunBlocked(ctx context.Context) (string, *release.Updater,
 	}
 	if !hb.FirstRun {
 		return "The updater on this server is older than restores on the first-run page. Restore by hand (docs/self-update.md, section 6).", hb, nil
+	}
+	if !hb.SetupMarker {
+		return "The updater on this server is older than the server, so it cannot restore a backup here. Set KAJIGGER_UPDATER_IMAGE in .env to the updater of the server's release, run docker compose up -d, and try again.", hb, nil
 	}
 	if hb.Busy != "" && !jobEndedSince(m.readBackupStatus(), hb.UpdatedAt) {
 		return "A backup job is running. Try again when it has finished.", hb, nil
@@ -279,7 +302,8 @@ func (m *module) expireUploads(ctx context.Context) {
 	if !s.any() {
 		return
 	}
-	s.expire(errors.Is(m.setUp(ctx), errSetUp), uploadTTL)
+	err := m.setUp(ctx)
+	s.expire(errors.Is(err, errSetUp) || errors.Is(err, app.ErrSetupClosed), uploadTTL)
 }
 
 func (m *module) uploads() uploadStore { return uploadStore{dir: m.uploadDir()} }

@@ -91,7 +91,7 @@ payments_pending, unbilled_tickets, unbilled_materials, parts_to_order, purchase
 | PATCH | `/billing/invoices/{id}` | Same fields. Sending `items` replaces all lines; 409 once the invoice has payments. 409 when void. |
 | DELETE | `/billing/invoices/{id}` | Drafts without payments only (409 otherwise; void instead). |
 | POST | `/billing/invoices/{id}/send` | `{email?: bool}` (default true). Draft becomes `sent` (or `paid` when it owes nothing). -> `{emailed?, to?, email_error?}`. Emails the link to the client's billing email (else billing/primary contacts) when outgoing email is configured. |
-| POST | `/billing/invoices/{id}/void` | 409 when it has payments (refund first) or a payment is processing. The time and materials it billed go back to the unbilled list. |
+| POST | `/billing/invoices/{id}/void` | 409 when it has payments (refund first) or a payment is processing. The time and materials it billed go back to the unbilled list, and with automatic billing on they go on the next automatic invoice. To prevent that, set the time to not billable before the next billing date. |
 | POST | `/billing/invoices/{id}/reopen` | Void back to draft, taking its time and materials back. 409 when some of that work has since been billed on another invoice. |
 | POST | `/billing/invoices/{id}/duplicate` | -> `{id}` of a new draft. |
 | POST | `/billing/invoices/{id}/charge` | Charge the client's saved payment method for the balance now. -> `{payment: {status, total_cents, fee_cents, method}}`; 409 when there is no saved method or the invoice is not open; 402 with Stripe's message when the charge fails. |
@@ -120,9 +120,11 @@ reference, note, paid_at, method_detail ({brand, last4, funding} or {bank_name, 
 
 ACH payments stay `pending` for a few business days and then become `succeeded` or `failed` (Stripe webhook). The billing
 worker also asks Stripe about payments that have been pending for more than an hour, at most once an hour each, in
-case a webhook never arrived. A charge of the saved payment method that a technician starts (`charge`, a sweep, an
-agreement, or a recurring invoice run) records them in `created_by_name` and in the audit log; the worker's charges have
-no technician.
+case a webhook never arrived. Before a payment is made, online or with the saved method, Stripe is asked for the client's
+payments since the invoice was made: one for this invoice that is not recorded here (its answer was lost) is recorded
+instead of charging again. When Stripe does not answer, nothing is charged. A charge of the saved payment method that a
+technician starts (`charge`, a sweep, an agreement, or a recurring invoice run) records them in `created_by_name` and in
+the audit log; the worker's charges have no technician.
 
 ## Ticket materials (part orders)
 
@@ -198,8 +200,8 @@ takes back what the remaining lines billed (409 if some of it was billed elsewhe
 
 - `items`: one row per ticket with unbilled time, or per client for time without a ticket (`ticket_id` and `number`
   null): `ticket_id, number, subject, client_id, client_name, status, resolved, minutes, hours, rate` (the average
-  when work types differ), `amount, last_worked_at, entry_ids[], work_types: [{work_type_id, name, minutes, hours,
-  rate, amount}]`.
+  when work types differ), `amount, last_worked_at, entry_ids[], bill_by_hand` (automatic billing leaves some of it out;
+  see Agreements), `work_types: [{work_type_id, name, minutes, hours, rate, amount}]`.
 - `materials`: unbilled billable materials (the material row above) plus `ready` (its status makes it ready to bill
   under `materials_bill_on`).
 - `clients`: a roll-up per client: `client_id, client_name, tickets, minutes, hours, rate, time_amount, materials,
@@ -261,9 +263,15 @@ The client opens `public_url` = `/pay/{key}`. Used by the page:
 - `POST /public/invoices/{key}/quote` `{confirmation_token}` -> `{method: card|ach, detail, base_cents, fee_cents, total_cents, fee_note}`.
 - `POST /public/invoices/{key}/pay` `{confirmation_token, expected_total_cents, save}` -> `{status: succeeded|processing|requires_action|failed,
   client_secret?, message?, total_cents, fee_cents}`. 409 code `amount_changed` (with a fresh `quote`) when the total differs from
-  what the payer saw; 409 `payment_pending`; 402 `payment_failed` with Stripe's message.
+  what the payer saw; 409 `payment_pending` when a payment is processing, or when another request for this invoice did not finish
+  within 10 seconds; 503 `payments_busy` when too many payments run at once; 402 `payment_failed` with Stripe's message. A
+  payment that has started goes on, and is recorded, when the payer closes or reloads the page.
 - `POST /public/invoices/{key}/sync`: refresh in-flight payments for this invoice from Stripe (call it after the payer returns
   from card or bank verification, then reload the invoice). Attempts abandoned mid-verification are canceled after 15 minutes.
+- `quote`, `pay`, and `sync` together answer 30 requests per invoice and 150 per address in 10 minutes, then 429
+  `too_many_requests` with `Retry-After`. Links that belong to no invoice return 404 and are counted apart (30 per address in
+  10 minutes, then 429), and refused requests are not counted, so neither keeps others behind the same address from paying.
+  The address is the client's as the server sees it, so a reverse proxy must pass it on (`KAJIGGER_TRUSTED_PROXIES`).
 - `POST /stripe/webhook`: Stripe's endpoint (signature verified). Register `payment_intent.succeeded`, `payment_intent.processing`,
   `payment_intent.payment_failed`, `payment_intent.canceled`, `charge.refunded`, and `charge.dispute.created`. Each event
   is recorded as processed only once it was handled: when handling fails or the server stops midway, Stripe's retry is
@@ -283,15 +291,60 @@ With `covers_time`, time of the covered work types (`covered_work_type_ids`; emp
 is covered: it carries `time_entries.agreement_id` and is left out of time and materials billing. With
 `included_minutes`, each period's allowance is used in the order the work was done, and time beyond it stays
 billable (overage). Coverage is recalculated for the current and previous period when an agreement is saved, before
-a sweep, when the unbilled list is read, and by the worker; older time keeps its coverage. Recalculations for one
+a sweep, when the unbilled list is read, and by the worker. Each agreement decides about its own two periods, and time in its
+older periods keeps its coverage, also while another agreement with longer periods is recalculated. When agreements overlap,
+the one that starts first covers first, and time that finds no included hours there goes to the next one. Recalculations for one
 client take turns, and time that has been invoiced is never marked covered.
+
+An active agreement covers time from `starts_on`, and an ended one through `ends_on`; an ended one without a date covers
+nothing. When `status` is set to `ended`:
+
+- An active agreement ends on the `ends_on` of the same request, which can be in the past or later. Until a later day it
+  covers time but is not billed (`still_covering`).
+- Without `ends_on` in the request, it ends on the last day that an invoice covers (`invoiced_through`), so that days the
+  client has paid for stay covered, or today in the company's time zone if that is later. An earlier end date that it has stays.
+- With an `ends_on` before `invoiced_through`, time after it is billed by the hour, although the flat fee covers those days. No
+  credit is made. The editor says so.
+- A draft, or an agreement that has not started, never ran: it gets no end date, also when the request gives one.
+
+Saving an ended agreement again keeps its date, unless the request gives another one. Setting `status` back to `active`
+clears an end date that has come or that leaves no period to invoice, unless the request gives one.
+
+Unbilled time that loses its coverage because a person changed an agreement is released: it goes back to the unbilled list
+with `bill_by_hand`. Automatic billing leaves it out, and a technician reviews and bills it. Another agreement takes it only when
+it covers time without a limit; included hours are never used up by it. A `billing.labor_released` warning activity names the
+agreement, the reason, and the time. Invoices are not changed. This is what is released:
+
+- The end moves to an earlier day, also a past day of an agreement that stays active: all time after it.
+- The billing period, start, covered work types, or included hours change: time of the current and previous period that the
+  agreement no longer includes. Older time keeps its coverage, also time before a start that moves to a later day.
+- The agreement becomes a draft or no longer covers time: its time of the current and previous period. Older time keeps its
+  coverage.
+- The agreement is deleted: all its time.
+
+When an agreement covers more after a change (it is active again, covers time again, ends later, or has more hours or work
+types), it covers the released time again, within its included hours.
+
+Updating the server gives agreements that were ended without a date the earliest day the data supports: the day of their
+last change, or the day before their next invoice was due, if that is earlier (an active agreement would have been billed).
+One whose first invoice was due and never made, or that ended before it started, never ran and gets no date. Time after that
+day is released as above. Each of these agreements gets a `billing.agreement_end_date` activity with the date and the reason, to
+be checked by hand. Ended agreements that have a date keep it, also a later one.
+
+Earlier versions took the coverage off time in older periods when the client had another agreement with longer periods. That time
+was then not covered, or it used up the included hours of the other agreement. After the update, each client that has or had more
+than one agreement is checked once for unbilled time in past periods that an agreement includes. The agreement gets it back when it
+is certain: neither the agreement nor the time was changed since that period was last recalculated, and an agreement with included
+hours has no invoiced time in that period. Otherwise it waits with `bill_by_hand`; time that another agreement covers stays there
+when it takes no included hours from other time. One `billing.coverage_checked` activity per client tells how much was covered again,
+how much moved back from another agreement, and how much waits. Time that was invoiced is not changed.
 
 | Method | Path | Notes |
 |---|---|---|
-| GET | `/billing/agreements?client_id=&status=` | Rows: `id, client_id, client_name, name, status (draft|active|ended), starts_on, ends_on, frequency, next_bill_on, last_billed_on, auto_send, autopay, covers_time, covered_work_type_ids, included_minutes, notes, device_count, contact_count, period_amount` (with today's counts), `invoice_count` |
+| GET | `/billing/agreements?client_id=&status=&still_covering=1` | Adds `active_count`, `still_covering_count`, and `monthly_amount` to the list. Rows: `id, client_id, client_name, name, status (draft|active|ended), starts_on, ends_on, frequency, next_bill_on, last_billed_on, auto_send, autopay, covers_time, covered_work_type_ids, included_minutes, notes, device_count, contact_count, period_amount` (with today's counts), `invoice_count, invoiced_through` (the last day that an invoice covers, or null; earlier when `next_bill_on` was moved back to invoice days again), `still_covering` (ended early with a later end date: not billed, but covers time until then) |
 | GET | `/billing/agreements/{id}` | Adds `items`, `invoices` (latest 24), and `usage: {period_start, period_end, included_minutes, covered_minutes, billable_minutes}` when it covers time |
 | POST / PATCH | `/billing/agreements`, `/billing/agreements/{id}` | `client_id* (POST), name*, status, starts_on, ends_on (or clear_ends_on), frequency, next_bill_on, auto_send, autopay, covers_time, covered_work_type_ids, included_minutes (or unlimited: true), notes, items: [{kind, description, quantity, unit_price, device_role, product_id, tax_rate_id}]` (replaces the lines). A new agreement's first period starts on `starts_on` |
-| DELETE | `/billing/agreements/{id}` | 409 once it has invoices; end it instead |
+| DELETE | `/billing/agreements/{id}` | 409 once it has invoices; end it instead. Unbilled time that it covered is released |
 | GET | `/billing/agreements/{id}/preview` | `{period_start, period, items}`: the next invoice's lines with today's counts |
 | POST | `/billing/agreements/{id}/bill` | Invoices the next period now -> `{invoice_id, emailed?, charged?, ...}` |
 
@@ -324,6 +377,12 @@ and vendors they need to QuickBooks Online, Xero, or QuickBooks Desktop, one way
 made. Administrators only. The procedure for connecting an existing company is in
 [docs/accounting-setup.md](../accounting-setup.md).
 
+Links, mappings, and sync records belong to one company, kept with its own ID (`company`; QuickBooks Online: the realm, Xero:
+the organization, QuickBooks Desktop: the path of the company file). When another company connects, nothing is sent to it: it
+waits as `new_company` until `POST /accounting/company` decides, and the connection in use goes on. A connection made before
+the company was kept records it at its next use. Links whose company was disconnected before that have no known company, so the
+next company to connect waits too, with `can_keep`.
+
 Records dated on or after `sync_from` are sent: invoices once they leave draft (a change to an invoice's lines,
 dates, or totals sends it again as an update in QuickBooks Online and Xero; a voided invoice is voided there);
 payments (less refunds) applied to their invoices; the card fee collected with a payment, once the payment is sent;
@@ -338,9 +397,10 @@ only read the catalog).
 
 | Method | Path | Notes |
 |---|---|---|
-| GET | `/accounting` | `settings, connection, catalog {fetched_at, counts, refresh_requested}, connected, has_client_secret, has_qbd_password, redirect_url, qbwc_url, counts` (by status; `waiting` = failed for a missing mapping or link), `pending, sync_from, checklist {items: [{key, label, detail, done, required, tab}], ready}` (`tab`: the tab of this page that fixes the step, or another page's path), `mapping` (the mapping rows below), `billing {card_enabled, ach_enabled, card_fee_enabled, stripe_configured}, review {client, vendor}` (`{undecided, likely, linked, create, skipped}`) |
-| PUT | `/accounting` | settings plus `client_secret`. Unknown mapping keys are refused. Changing the system or app forgets the connection; changing the system clears the mappings |
-| POST | `/accounting/connect` | `{url}` to send the administrator to (OAuth 2.0); the system returns to `GET /accounting/callback`, which reads the catalog |
+| GET | `/accounting` | `settings, connection, company {id, name}` (the company the links belong to, or null), `new_company {id, name, found_at, found_by, can_keep}` (another company that waits for a decision, or null), `catalog {fetched_at, counts, refresh_requested}, connected, has_client_secret, has_qbd_password, redirect_url, qbwc_url, counts` (by status; `waiting` = failed for a missing mapping or link), `pending, sync_from, checklist {items: [{key, label, detail, done, required, tab}], ready}` (`tab`: the tab of this page that fixes the step, or another page's path), `mapping` (the mapping rows below), `billing {card_enabled, ach_enabled, card_fee_enabled, stripe_configured}, review {client, vendor}` (`{undecided, likely, linked, create, skipped}`) |
+| PUT | `/accounting` | settings plus `client_secret` and `company_id` (optional: the `company.id` the page was loaded with; 409 when another company was connected since). Unknown mapping keys are refused. Changing the system or app forgets the connection; changing the system clears the mappings |
+| POST | `/accounting/connect` | `{url}` to send the administrator to (OAuth 2.0); the system returns to `GET /accounting/callback`, which reads the catalog, or keeps another company waiting |
+| POST | `/accounting/company` | `{id, action}` decides about `new_company` (`id`: the one that was shown; 409 when it changed). `new_links`: connect it and remove the links, mappings, catalog, and sync records of the earlier company, except clients and vendors that are never sent; `sync_from` must be confirmed again before anything is sent. `same_company` (only with `can_keep`): connect it and keep everything. `cancel`: do not connect it. Returns the status |
 | POST | `/accounting/disconnect`, `/accounting/sync`, `/accounting/retry` | forget the authorization; send what is pending now (QuickBooks Online and Xero); retry failures |
 | GET | `/accounting/catalog?kind=account\|item\|tax_code\|customer\|vendor&q=&limit=` | the cached catalog: `{items: [{kind, id, name, code, type, detail, email, account_id, expense_account_id, parent, group}]}`. Customers and vendors are searched (50 by default); accounts carry `group` (`income, expense, cogs, asset, bank, card, ar, ap, liability, equity, other`) |
 | POST | `/accounting/catalog/refresh` (also `/accounting/lists`) | read the chart of accounts, items, tax codes, customers, and vendors again; QuickBooks Desktop reads them on the next Web Connector run |
@@ -395,8 +455,11 @@ fees, credit each clearing account its gross); Xero gets, per clearing bank acco
 QuickBooks Online uses minor version 75. A total that differs from the invoice's (usually a tax mapping) is kept as
 a warning on the record. QuickBooks Desktop: a Web Connector run reads the catalog (items, sales tax items,
 accounts, customers, vendors) every 12 hours or when asked, then adds customers and vendors (looking one up when its
-name is taken), invoices, payments, surcharges, bills, bill payments, payout journal entries, and voids; changes to
-invoices and bills already in QuickBooks Desktop are not sent. The Web Connector requires HTTPS except on localhost. An add
+name is taken), invoices, payments, surcharges, bills, bill payments, payout journal entries, and voids. The first run
+records the company file. A run with another file open gets no request; its error and an `accounting.other_company` warning
+activity give the full paths of both files, because the same file by another path (a mapped drive, a share, or another PC)
+has the same name. Opening the recorded file again ends the question. Changes to invoices and bills already in QuickBooks
+Desktop are not sent. The Web Connector requires HTTPS except on localhost. An add
 request is marked in flight (`accounting_sync.sending_at`) until QuickBooks answers. When the answer is lost (the
 server restarts, the session expires, or QuickBooks reports an error after it may have applied the request), the next
 run looks the invoice, bill, or payout journal entry up by its reference number and adopts it, sending it again only

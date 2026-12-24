@@ -8,8 +8,10 @@ import { Link } from "react-router";
 import { AsrRuleList, useAsrCatalog, type AsrMode, type AsrRules } from "@/components/asr";
 import { Badge, Button, Card, cx, DL, EmptyState, ErrorNote, HelpTip, Loading, useFeedback } from "@/components/ui";
 import {
-  avFeatureLabel, defenderCanTurnOn, defenderInactive, lockSource, showDefender, NETWORK_INSPECTION_GUIDANCE, protectionStates, TAMPER_GUIDANCE, type AvFeature, type ProtectionState,
+  avFeatureLabel, DEFENDER_SILENT, defenderCanTurnOn, defenderInactive, knownProductNote, lockSource, overdueReport, showDefender, NETWORK_INSPECTION_GUIDANCE,
+  protectionStates, TAMPER_GUIDANCE, type AvFeature, type ProtectionState,
 } from "@/lib/antivirus";
+import { defenderSilent, keptAnswer, lockdownHint, protectionProblems } from "@/lib/antivirusFacts";
 import { api, errorMessage } from "@/lib/api";
 import { fmtDateTime } from "@/lib/format";
 import { useCan, useScope } from "@/lib/scope";
@@ -23,9 +25,11 @@ import { devicePolicyKey, policySection, sectionPolicy, useDevicePolicy, type De
 function LockdownCard() {
   const { device, engageLockdown, releaseLockdown } = useDevice();
   const canIsolate = useCan("devices.isolate");
+  const policy = useDevicePolicy(device.id);
   const desired = device.isolation_desired;
   const actual = device.isolation_actual;
   const state = desired && actual ? "Locked down" : desired ? "Lockdown pending" : actual ? "Releasing" : "Not locked down";
+  const hint = lockdownHint(desired, policy.data?.config?.lockdown?.allow_dns);
   return (
     <Card title="Lockdown">
       <div className="flex items-start gap-3">
@@ -40,6 +44,7 @@ function LockdownCard() {
             {!desired && actual && "Waiting for the agent to lift network isolation."}
             {!desired && !actual && "Lockdown cuts the device off from everything except IT-Kajigger and its policy's allow list."}
           </p>
+          {hint && <p className="mt-1 text-[13px] text-ink-600">{hint}</p>}
         </div>
       </div>
       {(desired || actual || device.isolation_changed_at) && (
@@ -272,9 +277,17 @@ export default function AntivirusTab() {
   const activeCount = (threats.data ?? []).filter(isActive).length;
   const quarantined = (threats.data ?? []).filter((t) => t.status === "quarantined").length;
   const inactive = defenderInactive(st, others);
+  const known = device.av_known_product;
+  const overdue = overdueReport(device);
+  const outdated = device.av_report_state === "agent_outdated";
+  const silent = !st && defenderSilent(device.av?.status_error, others);
   const managed = policy.data?.config?.antivirus?.manage === true;
   // Until the policy loads, a device where Defender is not active could still turn out to be managed.
   const deciding = !showDefender(st, false) && policy.isLoading;
+  // The same facts as the device's row on the Antivirus page.
+  const facts = { ...device, status: st ?? null, status_error: device.av?.status_error, other_products: others, defender_managed: managed };
+  const wrong = protectionProblems(facts, overdue);
+  const kept = deciding ? null : keptAnswer(facts, wrong, fmtDateTime(device.av_last_online_at));
   const defender = showDefender(st, managed);
   const offFeatures = protectionStates(st, device.av?.preferences, device.av?.policy_locks).filter((s) => s.on === false).map((s) => s.id);
 
@@ -298,8 +311,8 @@ export default function AntivirusTab() {
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-3">
         <Card
           className="xl:col-span-2"
-          title={defender ? device.av?.product ?? device.av_product ?? "Antivirus" : "Antivirus"}
-          actions={canRun && st && defender && (
+          title={defender && !known ? device.av?.product ?? device.av_product ?? "Antivirus" : "Antivirus"}
+          actions={canRun && st && defender && !known && (
             <>
               {!inactive && offFeatures.length > 0 && (
                 <Button size="sm" variant="primary" icon={Power} onClick={() => void turnOn(offFeatures)}>Turn on all ({offFeatures.length})</Button>
@@ -310,7 +323,40 @@ export default function AntivirusTab() {
             </>
           )}
         >
-          {deciding ? <Loading /> : !defender && (st || others.length) ? (
+          {overdue && (
+            <p className={cx("mb-3 flex items-start gap-2 rounded-lg border px-3 py-2 text-[13px]",
+              device.av_report_state === "overdue" ? "border-amber-200 bg-amber-50 text-amber-900" : "border-ink-200 bg-ink-50 text-ink-700")}>
+              <ShieldQuestion className="mt-0.5 size-4 shrink-0" />
+              <span>
+                {outdated ? <>{overdue}. This version does not report while Microsoft Defender is off or does not answer.</> : <>{overdue}, so it is not known whether this device is protected.</>}
+                {(st || silent || others.length > 0) && (!device.av_reported_at ? " What follows is from an earlier report."
+                  : outdated ? ` What follows is what it reported on ${fmtDateTime(device.av_reported_at)}.` : " What follows is what it reported then.")}
+                {!outdated && (!device.online ? " The device reports again when it is back online."
+                  : device.av_report_state === "waiting" ? " The device has just connected: its next report is on the way."
+                    : " The device is online: look at the agent's log to see why it does not report.")}
+              </span>
+            </p>
+          )}
+          {kept && (
+            <p className={cx("mb-3 flex items-start gap-2 rounded-lg border px-3 py-2 text-[13px]",
+              wrong.length > 0 ? "border-red-200 bg-red-50 text-red-900" : "border-ink-200 bg-ink-50 text-ink-700")}>
+              {wrong.length > 0 ? <ShieldAlert className="mt-0.5 size-4 shrink-0" /> : <ShieldCheck className="mt-0.5 size-4 shrink-0" />}
+              <span>
+                {kept}. What follows is what it reported then.
+                {device.online ? " The device has just connected: its next report is on the way." : " The device reports again when it is back online."}
+              </span>
+            </p>
+          )}
+          {known ? (
+            <EmptyState icon={ShieldCheck} title={known}>
+              {device.av_known_product_at ? `Last seen ${fmtDateTime(device.av_known_product_at)}.` : "Known from an earlier report."} {knownProductNote(device)}
+            </EmptyState>
+          ) : deciding ? <Loading /> : silent ? (
+            <EmptyState icon={ShieldAlert} title={DEFENDER_SILENT}>
+              Microsoft Defender is installed but gives no status, and no other antivirus is active. Check on the device that the Microsoft Defender
+              Antivirus service is running. The agent received: {device.av?.status_error}
+            </EmptyState>
+          ) : !defender && (st || others.length) ? (
             <OtherProducts
               policy={policy.data}
               onTurnOnDefender={canRun && defenderCanTurnOn(st) ? () => void turnOn(offFeatures.length ? offFeatures : ["realtime_protection"]) : null}
@@ -318,7 +364,7 @@ export default function AntivirusTab() {
           ) : !st ? (
             <EmptyState icon={ShieldQuestion} title="No antivirus status reported">The agent has not reported Microsoft Defender status for this device yet.</EmptyState>
           ) : (
-            <>
+            <div className={cx(overdue && "opacity-60")}>
               {inactive && (
                 <p className="mb-3 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[13px] text-amber-900">
                   <AlertTriangle className="mt-0.5 size-4 shrink-0" />
@@ -342,15 +388,15 @@ export default function AntivirusTab() {
                   [<span className="inline-flex items-center gap-1">Running mode<HelpTip>Normal: Defender is the active antivirus. Passive: another antivirus protects the device and Defender only scans when asked. EDR block mode: passive, but Defender still removes what endpoint detection and response flags.</HelpTip></span>, st.running_mode],
                 ]} />
               </div>
-            </>
+            </div>
           )}
         </Card>
         <div className="min-w-0 space-y-4">
           <LockdownCard />
-          {defender && others.length > 0 && <Card title="Other antivirus products"><ProductList products={others} /></Card>}
+          {defender && !known && others.length > 0 && <Card title="Other antivirus products"><ProductList products={others} /></Card>}
         </div>
       </div>
-      {defender && <AsrCard />}
+      {defender && !known && <AsrCard />}
       {(defender || (threats.data?.length ?? 0) > 0) && <ThreatsTable
         list={list}
         onJob={openJob}

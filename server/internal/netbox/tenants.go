@@ -482,6 +482,7 @@ func (m *module) summary(w http.ResponseWriter, r *http.Request) error {
 	}
 	s := &scope{c: c, clientID: id, tenant: link.TenantID}
 	types := summaryTypes()
+	noComponents := c.needComponentTenants(ctx) != nil // their counts would be those of every tenant
 	counts := make([]any, len(types))
 	errs := make([]error, len(types))
 	var wg sync.WaitGroup
@@ -490,7 +491,21 @@ func (m *module) summary(w http.ResponseWriter, r *http.Request) error {
 		go func() {
 			defer wg.Done()
 			q := url.Values{"tenant_id": {s.tenantStr()}}
-			if t.Special == specialTenantAssignment {
+			switch {
+			case t.Scope == ScopeTenantFilter && noComponents:
+				return
+			case t.Scope == ScopeTenant:
+				// One record comes with the count, to see that NetBox has a tenant for this type.
+				q.Set("fields", "id,tenant")
+				q.Set("limit", "1")
+				items, n, err := c.List(ctx, t.Endpoint, q)
+				if err != nil {
+					errs[i] = err
+				} else if s.checkTenant(ctx, t, items) == nil {
+					counts[i] = n
+				}
+				return
+			case t.Special == specialTenantAssignment:
 				q = url.Values{t.Generic.TypeField: {tenantContentType}, t.Generic.IDField: {s.tenantStr()}}
 			}
 			n, err := c.Count(ctx, t.Endpoint, q)

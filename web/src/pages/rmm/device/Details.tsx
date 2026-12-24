@@ -6,6 +6,7 @@ import { Ago, dash, fmtBps } from "../parts";
 import { useDevice } from "./context";
 import { CustomFieldsCard } from "@/components/CustomFieldsCard";
 import { useCan } from "@/lib/scope";
+import { AdminPasswordCard } from "./AdminPasswordCard";
 
 function Table({ head, rows }: { head: string[]; rows: ReactNode[][] }) {
   return (
@@ -69,6 +70,7 @@ export default function DetailsTab() {
         ]} />
       </Card>
       <div className="min-w-0 space-y-4">
+        <AdminPasswordCard />
         <Card title="Security">
           <DL items={[
             ["Secure Boot", yesNo(sys.secure_boot, "Enabled", "Disabled")],

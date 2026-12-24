@@ -35,13 +35,15 @@ async fn sleep(core: &Core, duration: Duration) -> bool {
 
 // ------------------------------------------------------- Defender policy
 
-/// Whether the Defender preferences should be applied now: after a policy
-/// change, and once a day to correct drift.
+/// Whether the Defender preferences should be applied now: after a policy change, and once a day to correct drift. When
+/// Defender did not take them (`failures` times in a row), 10 minutes later, then after 20, 40, and so on up to a day:
+/// where Defender is off for good, that ends as the daily correction.
 pub fn antivirus_apply_due(
     manage: bool,
     policy_version: u64,
     applied_version: Option<u64>,
     applied_at: Option<&str>,
+    failures: u32,
     now: time::OffsetDateTime,
 ) -> bool {
     if !manage {
@@ -51,7 +53,14 @@ pub fn antivirus_apply_due(
         return true;
     }
     match applied_at.and_then(parse_rfc3339) {
-        Some(at) => kajigger_common::timefmt::period_passed(at, now, time::Duration::hours(24)),
+        Some(at) => {
+            let day = time::Duration::hours(24);
+            let wait = match failures {
+                0 => day,
+                n => time::Duration::minutes(10_i64 << (n - 1).min(8)).min(day),
+            };
+            kajigger_common::timefmt::period_passed(at, now, wait)
+        }
         None => true,
     }
 }
@@ -60,23 +69,47 @@ pub async fn antivirus_policy(core: Arc<Core>) {
     loop {
         if core.is_approved() && !core.safe.is_enabled() {
             let policy = core.policy();
-            let (version, at) = {
+            let (version, at, failures) = {
                 let state = core.state.lock().unwrap_or_else(|e| e.into_inner());
-                (state.av_applied_version, state.av_applied_at.clone())
+                (state.av_applied_version, state.av_applied_at.clone(), state.av_apply_failures)
             };
             if antivirus_apply_due(
                 policy.config.antivirus.manage,
                 policy.version,
                 version,
                 at.as_deref(),
+                failures,
                 time::OffsetDateTime::now_utc(),
             ) {
                 core.apply_antivirus_policy().await;
+                // A policy that came meanwhile woke nobody: this loop was not waiting. It does not have to wait 10 minutes.
+                if core.policy().version != policy.version && !core.stop.is_canceled() {
+                    continue;
+                }
             }
         }
         if !wait(&core, Duration::from_secs(600)).await {
             return;
         }
+    }
+}
+
+/// Asks for the antivirus once more after a report that was held back (section 4.4), and for nothing else.
+pub async fn antivirus_again(core: Arc<Core>) {
+    let mut asking = None;
+    while sleep(&core, Duration::from_secs(30)).await {
+        antivirus_round(&core, &mut asking);
+    }
+}
+
+/// One look at the clock. It does not wait for the question it starts: a gap between two looks means that the computer
+/// slept. Without a connection nothing is asked, and the question stays due.
+fn antivirus_round(core: &Arc<Core>, asking: &mut Option<tokio::task::JoinHandle<()>>) {
+    if core.antivirus_due() && asking.as_ref().is_none_or(|t| t.is_finished()) {
+        let core = core.clone();
+        *asking = Some(tokio::spawn(async move {
+            core.send_inventory(&[Section::Antivirus]).await
+        }));
     }
 }
 
@@ -397,16 +430,8 @@ pub async fn lockdown_refresh(core: Arc<Core>) {
             lapse_reported = None;
             continue;
         }
-        let Ok(permit) = core.safe.authorize("lockdown refresh") else {
+        if !core.refresh_lockdown().await {
             continue;
-        };
-        let manager = core.lockdown.clone();
-        let request = core.lockdown_request(&manager.state().reason);
-        match tokio::task::spawn_blocking(move || manager.refresh(&permit, &request)).await {
-            Ok(Ok(true)) => log::info!(target: "lockdown", "allow rules updated after resolving host names again"),
-            Ok(Ok(false)) => {}
-            Ok(Err(e)) => log::error!(target: "lockdown", "could not refresh the allow rules: {e}"),
-            Err(e) => log::error!(target: "lockdown", "the refresh task failed: {e}"),
         }
         // Isolation was allowed because the policy that keeps a firewall profile open applied only to networks not
         // in use; on such a network now, containment has lapsed, and the server must hear it.
@@ -509,6 +534,178 @@ pub async fn tray_launcher(_core: Arc<Core>) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::defender::silence::fake::{off, on, silent, FakeSource};
+    use kajigger_common::protocol::AgentMessage;
+
+    fn connect(core: &Core) {
+        core.set_connected(true);
+        core.set_approval(kajigger_common::protocol::Approval::Approved);
+    }
+
+    /// Everything the core sent since the last look.
+    async fn sent(core: &Core) -> Vec<AgentMessage> {
+        let mut queue = core.volatile_rx.lock().await;
+        std::iter::from_fn(|| queue.try_recv().ok()).collect()
+    }
+
+    /// A connected agent whose task for the second question runs.
+    fn agent(source: &FakeSource, prepare: impl FnOnce(&kajigger_common::paths::Paths)) -> Arc<Core> {
+        let core = crate::core::testing::core_with_antivirus(source.clone(), prepare);
+        connect(&core);
+        tokio::spawn(antivirus_again(core.clone()));
+        core
+    }
+
+    fn stop(core: &Core) {
+        core.stop.cancel();
+        crate::core::testing::cleanup(core);
+    }
+
+    /// Lets `minutes` pass, for the made-up computer and for the agent.
+    async fn minutes(source: &FakeSource, minutes: i64) {
+        for _ in 0..minutes * 2 {
+            source.pass(30);
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+    }
+
+    /// The one antivirus report among what was sent, and nothing else.
+    fn only_antivirus(sent: &[AgentMessage]) -> serde_json::Value {
+        match sent {
+            [AgentMessage::Inventory(i)] if i.section == Section::Antivirus => i.data.clone(),
+            other => panic!("sent {other:?}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_held_back_antivirus_report_is_asked_for_once_more_and_sent_as_it_is() {
+        for (second, on) in [(on(), true), (silent(), false)] {
+            let source = FakeSource::new(&[silent(), second]);
+            let core = agent(&source, |_| {});
+            core.send_inventory(&[Section::Antivirus]).await;
+            assert!(sent(&core).await.is_empty(), "held back");
+            minutes(&source, 19).await;
+            assert!(sent(&core).await.is_empty() && source.asked().len() == 1, "too early");
+            minutes(&source, 7).await;
+            let report = only_antivirus(&sent(&core).await);
+            assert_eq!(report["status"]["realtime_enabled"] == true, on, "{report}");
+            assert_eq!(report["status_error"].is_string(), !on, "{report}");
+            minutes(&source, 24 * 60).await;
+            assert!(sent(&core).await.is_empty(), "one repeat, not a loop");
+            assert_eq!(source.asked().len(), 2);
+            stop(&core);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_defender_that_says_it_is_not_running_is_asked_again_5_minutes_later() {
+        for (second, running) in [(on(), true), (off(), false)] {
+            let source = FakeSource::new(&[on(), off(), second]);
+            let core = agent(&source, |_| {});
+            core.send_inventory(&[Section::Antivirus]).await;
+            only_antivirus(&sent(&core).await);
+            core.send_inventory(&[Section::Antivirus]).await;
+            minutes(&source, 4).await;
+            assert!(sent(&core).await.is_empty() && source.asked().len() == 2, "held back");
+            minutes(&source, 2).await;
+            let report = only_antivirus(&sent(&core).await);
+            assert_eq!(report["status"]["running_mode"] != "Not running", running, "{report}");
+            // One repeat, and from then on every inventory says so at once.
+            minutes(&source, 24 * 60).await;
+            assert!(sent(&core).await.is_empty() && source.asked().len() == 3);
+            core.send_inventory(&[Section::Antivirus]).await;
+            only_antivirus(&sent(&core).await);
+            stop(&core);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_second_antivirus_question_waits_for_the_connection() {
+        let source = FakeSource::new(&[silent()]);
+        let core = agent(&source, |_| {});
+        core.send_inventory(&[Section::Antivirus]).await;
+        core.set_connected(false);
+        minutes(&source, 90).await;
+        assert_eq!(source.asked().len(), 1);
+        connect(&core);
+        minutes(&source, 1).await;
+        assert!(only_antivirus(&sent(&core).await)["status"].is_null());
+
+        // Lost while the answer was on its way: the inventory of the next connection says so at once.
+        core.set_connected(false);
+        connect(&core);
+        core.send_inventory(&[Section::Antivirus]).await;
+        assert!(only_antivirus(&sent(&core).await)["status"].is_null());
+        stop(&core);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_second_antivirus_question_survives_a_restart() {
+        // The agent alone starts again after 10 minutes, or the computer after a night.
+        for (off, wait) in [(0, 10), (14 * 3600, 19)] {
+            let source = FakeSource::new(&[silent()]);
+            let before = agent(&source, |_| {});
+            before.send_inventory(&[Section::Antivirus]).await;
+            minutes(&source, 10).await;
+            if off > 0 {
+                source.restart(off);
+            }
+            let state = before.paths.state_file();
+            let core = agent(&source, |paths| {
+                std::fs::copy(&state, paths.state_file()).expect("the stored state");
+            });
+            stop(&before);
+            minutes(&source, wait - 1).await;
+            assert!(sent(&core).await.is_empty(), "too early");
+            minutes(&source, 8).await;
+            assert!(only_antivirus(&sent(&core).await)["status"].is_null());
+            stop(&core);
+        }
+    }
+
+    /// A day of a laptop that is opened for `awake` minutes every hour: at each waking it connects and sends an
+    /// inventory. Returns the antivirus reports with the number of the waking.
+    async fn a_day_in_pieces(source: &FakeSource, awake: i64) -> Vec<(i64, serde_json::Value)> {
+        let core = agent(source, |_| {});
+        let mut reports = Vec::new();
+        for waking in 1..=24 {
+            connect(&core);
+            core.send_inventory(&[Section::Antivirus]).await;
+            minutes(source, awake).await;
+            for message in sent(&core).await {
+                reports.push((waking, only_antivirus(&[message])));
+            }
+            core.set_connected(false);
+            source.sleep((60 - awake) * 60);
+        }
+        stop(&core);
+        reports
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_laptop_opened_for_minutes_at_a_time_reports_a_stopped_defender() {
+        // Opened for a quarter of an hour, for 20 minutes, and for 8.
+        for (awake, latest) in [(15, 2), (20, 2), (8, 4)] {
+            let reports = a_day_in_pieces(&FakeSource::new(&[silent()]), awake).await;
+            let first = reports.first().map(|r| r.0);
+            assert!(first.is_some_and(|w| w <= latest), "{awake} minutes: first reported at waking {first:?}");
+            assert!(reports.iter().all(|(_, report)| report["status"].is_null()));
+            assert_eq!(reports.last().map(|r| r.0), Some(24), "each inventory says so after that");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_defender_that_needs_minutes_after_each_waking_is_not_reported_as_silent() {
+        for awake in [8, 15, 20] {
+            let source = FakeSource::new(&[on()]).busy_after_waking(4 * 60);
+            let reports = a_day_in_pieces(&source, awake).await;
+            assert!(!reports.is_empty(), "{awake} minutes: its answer goes out");
+            for (waking, report) in reports {
+                assert_eq!(report["status"]["realtime_enabled"], true, "{awake} minutes, waking {waking}");
+            }
+        }
+    }
 
     /// A lapse of isolation is reported once, not at every five-minute refresh, and again after it held in between.
     #[test]
@@ -622,23 +819,30 @@ mod tests {
         let now = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("time");
         let stamp = |hours_ago: i64| kajigger_common::timefmt::format_rfc3339(now - time::Duration::hours(hours_ago));
         assert!(
-            !antivirus_apply_due(false, 5, None, None, now),
+            !antivirus_apply_due(false, 5, None, None, 0, now),
             "never when manage is off"
         );
-        assert!(antivirus_apply_due(true, 5, None, None, now), "first time");
+        assert!(antivirus_apply_due(true, 5, None, None, 0, now), "first time");
         assert!(
-            antivirus_apply_due(true, 5, Some(4), Some(&stamp(1)), now),
+            antivirus_apply_due(true, 5, Some(4), Some(&stamp(1)), 0, now),
             "policy changed"
         );
         assert!(
-            !antivirus_apply_due(true, 5, Some(5), Some(&stamp(1)), now),
+            !antivirus_apply_due(true, 5, Some(5), Some(&stamp(1)), 0, now),
             "applied recently"
         );
         assert!(
-            antivirus_apply_due(true, 5, Some(5), Some(&stamp(25)), now),
+            antivirus_apply_due(true, 5, Some(5), Some(&stamp(25)), 0, now),
             "daily drift correction"
         );
-        assert!(antivirus_apply_due(true, 5, Some(5), Some("garbage"), now));
+        assert!(antivirus_apply_due(true, 5, Some(5), Some("garbage"), 0, now));
+
+        // Defender did not take them: soon again, then less and less often.
+        let minutes = |m: i64| (now - time::Duration::minutes(m)).format(&time::format_description::well_known::Rfc3339).expect("a time");
+        for (failures, wait) in [(1, 10), (2, 20), (3, 40), (7, 640), (8, 1280), (9, 1440), (4_000_000_000, 1440)] {
+            assert!(!antivirus_apply_due(true, 5, Some(5), Some(&minutes(wait - 1)), failures, now), "{failures}");
+            assert!(antivirus_apply_due(true, 5, Some(5), Some(&minutes(wait)), failures, now), "{failures}");
+        }
     }
 
     #[test]

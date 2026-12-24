@@ -9,7 +9,7 @@ pub fn install(_server: &str, _deploy: Option<&str>, _token: Option<&str>, _allo
 }
 
 #[cfg(not(windows))]
-pub fn uninstall() -> Result<()> {
+pub fn uninstall(_forget: bool) -> Result<()> {
     anyhow::bail!(crate::platform::UNSUPPORTED)
 }
 
@@ -717,8 +717,13 @@ mod imp {
         claim_data_folders(&paths)?;
         crate::logging::init(Some(&paths.log_file()), false);
 
+        // The installation this one replaces: its keys prove that this is the device the server knows (section 1.1).
+        let previous = AgentConfig::load(&paths).ok().flatten();
+        let kept = crate::reinstall::kept(&paths, &server);
+        let proves = previous.is_some() || kept.is_some();
+        let proof = crate::reinstall::proof(previous.as_ref(), &server, kept);
         // The server this device used before (B-21): a pin for it is kept when enrolling fails for a moment.
-        let previous_server = AgentConfig::load(&paths).ok().flatten().map(|c| c.server);
+        let previous_server = previous.map(|c| c.server);
         // Enroll now so that a bad deployment ID or token is reported to the person installing.
         let mut config = AgentConfig::new(server.clone(), None);
         match &with {
@@ -729,12 +734,21 @@ mod imp {
         let http = crate::net::http_client()?;
         println!("Enrolling with {}", server.as_str());
         let mut it_folder = None;
-        match runtime.block_on(crate::enroll::enroll(&http, &server, &with, false)) {
+        // Also when enrolling fails below: the service then proves with them.
+        config.earlier_keys = proof.keep.clone();
+        match runtime.block_on(crate::enroll::enroll(&http, &server, &with, false, &proof.offer)) {
             Ok(response) => {
                 it_folder = response.it_folder.clone();
-                config.device_id = Some(response.device_id);
-                config.device_key = Some(Secret::new(response.device_key));
-                println!("Enrolled as device {}.", response.device_id);
+                config.adopt_key(&response);
+                if response.claim {
+                    println!(
+                        "Waiting for approval as device {}: {}.",
+                        response.device_id,
+                        crate::enroll::CLAIM_NOTE
+                    );
+                } else {
+                    println!("Enrolled as device {}.", response.device_id);
+                }
                 // Installing is the one place the publisher list pin is replaced (section 10).
                 match crate::signing::pin_at_install(&paths, response.signing.as_ref()) {
                     Ok(Some(key)) => println!("Pinned the server's publisher list key {key}."),
@@ -768,6 +782,7 @@ mod imp {
             }
         }
         config.save(&paths)?;
+        crate::reinstall::discard(&paths, proves);
         // Before the service starts and checks them.
         hand_to_administrators(&paths);
 
@@ -800,8 +815,10 @@ mod imp {
         }
     }
 
-    /// `itkj-agent uninstall`: reverses everything `install` did.
-    pub fn uninstall() -> Result<()> {
+    /// `itkj-agent uninstall`: reverses everything `install` did. Unless `forget`, the server ends the device's key, and
+    /// the key stays in a file only administrators can read: for 30 days an agent installed again proves with it that
+    /// it is the same device. The record of what configurations changed stays beside it: an uninstall does not undo them.
+    pub fn uninstall(forget: bool) -> Result<()> {
         require_elevation()?;
         let paths = Paths::resolve(None);
         let target_dir = install_dir();
@@ -904,9 +921,49 @@ mod imp {
             Err(e) => problems.push(e),
         }
 
+        let config = if forget {
+            None
+        } else {
+            AgentConfig::load(&paths).ok().flatten()
+        };
+        let ended = config
+            .filter(|c| !c.approved_keys().is_empty())
+            .map(|c| (end_key(&c), c.server));
+        // Read before the folder goes.
+        let record = match &ended {
+            Some((Ok(key), _)) => crate::configs::kept::read(&paths, key),
+            _ => Ok(None),
+        };
         if paths.data_dir.exists() {
             if let Err(e) = std::fs::remove_dir_all(&paths.data_dir) {
                 problems.push(format!("could not remove {}: {e}", paths.data_dir.display()));
+            }
+        }
+        if let Some((ended, server)) = ended {
+            match ended.and_then(|key| keep_key(&paths, &server, &key).map(|()| key)) {
+                Ok(key) => {
+                    println!(
+                        "Installed again on this computer within 30 days, the agent is recognized as the same device. The key it proves \
+                         that with is in {}, for administrators only; the server accepts it for nothing else, and not at all after \
+                         30 days. The next installation deletes the file. Without one it stays, and you can delete it.",
+                        paths.reinstall_file().display()
+                    );
+                    match record.map_err(|e| anyhow!(e)).and_then(|r| keep_record(&paths, &server, &key, r)) {
+                        Ok(true) => println!(
+                            "What configurations changed on this computer stays as it is. The record of it is in {}, for an agent \
+                             that is installed again and recognized.",
+                            paths.kept_configurations_file().display()
+                        ),
+                        Ok(false) => {}
+                        Err(e) => println!(
+                            "What configurations changed on this computer stays as it is, but the record of it was not kept ({e:#}), \
+                             so an agent installed again cannot undo it."
+                        ),
+                    }
+                }
+                Err(e) => println!(
+                    "Nothing was kept to recognize this device by ({e:#}). A technician may have to confirm a new installation."
+                ),
             }
         }
         // The SYSTEM children's temporary folder (B-14). Not a problem when something still holds a file in it.
@@ -931,7 +988,51 @@ mod imp {
         }
     }
 
-    /// Used by the `uninstall_agent` job: the service cannot delete itself
+    /// Has the server end the device's key, and returns it.
+    fn end_key(config: &AgentConfig) -> Result<Secret> {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        let http = crate::net::http_client()?;
+        runtime
+            .block_on(crate::enroll::uninstalled(
+                &http,
+                &config.server,
+                &config.approved_keys(),
+            ))
+            .map_err(|e| anyhow!(e))
+    }
+
+    /// Leaves the file `crate::reinstall` describes in an otherwise empty data folder, closed to everyone but SYSTEM
+    /// and administrators before the file is written.
+    fn keep_key(paths: &Paths, server: &ServerUrl, ended: &Secret) -> Result<()> {
+        set_aside_untrusted_data_folders(paths)?;
+        std::fs::create_dir_all(&paths.data_dir)
+            .with_context(|| format!("could not create {}", paths.data_dir.display()))?;
+        platform::restrict_dir(&paths.data_dir, platform::DirAcl::Private)
+            .with_context(|| format!("could not set the permissions of {}", paths.data_dir.display()))?;
+        if look_at(&paths.data_dir)? != super::Found::Trusted {
+            bail!("{} was replaced while it was being made", paths.data_dir.display());
+        }
+        crate::reinstall::keep(paths, server, ended)?;
+        // Whichever administrator installs next trusts the folder.
+        hand_to_administrators(paths);
+        Ok(())
+    }
+
+    /// Leaves the record of what configurations changed beside the key ([`crate::configs::kept`]). `false` when there is
+    /// nothing to keep.
+    fn keep_record(
+        paths: &Paths,
+        server: &ServerUrl,
+        ended: &Secret,
+        record: Option<crate::configs::ledger::Ledger>,
+    ) -> Result<bool> {
+        let Some(record) = record else { return Ok(false) };
+        crate::configs::kept::keep(paths, server, ended, record)?;
+        hand_to_administrators(paths);
+        Ok(true)
+    }
+
+    /// Used by the `uninstall_agent` job, which removes a device's record: the service cannot delete itself
     /// while it runs, so a copy of the agent outside the install directory
     /// does it.
     pub fn launch_self_uninstall() -> Result<()> {
@@ -946,7 +1047,8 @@ mod imp {
         }
         std::fs::copy(&current, &helper).context("could not prepare the uninstall helper")?;
         let _ = platform::delete_on_reboot(&helper);
-        crate::proc::spawn_detached(&helper, &["uninstall"]).context("could not start the uninstall helper")?;
+        crate::proc::spawn_detached(&helper, &["uninstall", "--forget"])
+            .context("could not start the uninstall helper")?;
         Ok(())
     }
 }

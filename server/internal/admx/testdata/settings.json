@@ -1,0 +1,414 @@
+{
+  "Example.Policies.Tools::Everything": {
+    "policy": "Example.Policies.Tools::Everything",
+    "title": "Set up the editor",
+    "class": "machine",
+    "category": "Example Software \u003e Tools \u003e Editor",
+    "explain": "Sets up the editor for a workplace.",
+    "supported_on": "At least Example 1.0",
+    "needs_extension": false,
+    "key": "Software\\Policies\\Example\\Everything",
+    "value_name": "On",
+    "enabled_value": null,
+    "disabled_value": null,
+    "enabled_list": [],
+    "disabled_list": [],
+    "options": [
+      {
+        "id": "Plain",
+        "kind": "boolean",
+        "label": "Save automatically",
+        "key": "Software\\Policies\\Example\\Everything",
+        "value_name": "Plain",
+        "required": false,
+        "default": true
+      },
+      {
+        "id": "Written",
+        "kind": "boolean",
+        "label": "Show the ruler",
+        "key": "Software\\Policies\\Example\\Everything",
+        "value_name": "Written",
+        "required": false,
+        "default": false,
+        "true_value": {
+          "type": "sz",
+          "data": "on"
+        },
+        "false_value": {
+          "type": "sz",
+          "data": "off"
+        }
+      },
+      {
+        "id": "OnlyLists",
+        "kind": "boolean",
+        "label": "Use the lists",
+        "key": "Software\\Policies\\Example\\Everything",
+        "value_name": "",
+        "required": false,
+        "default": false,
+        "true_list": [
+          {
+            "key": "Software\\Policies\\Example\\Everything",
+            "value_name": "L1",
+            "value": {
+              "type": "dword",
+              "data": 1
+            }
+          }
+        ],
+        "false_list": [
+          {
+            "key": "Software\\Policies\\Example\\Everything",
+            "value_name": "L1",
+            "value": {
+              "type": "dword",
+              "data": 0
+            }
+          }
+        ]
+      },
+      {
+        "id": "Minutes",
+        "kind": "decimal",
+        "label": "Minutes between saves:",
+        "key": "Software\\Policies\\Example\\Everything",
+        "value_name": "Minutes",
+        "required": true,
+        "default": 15,
+        "min": 5,
+        "max": 60
+      },
+      {
+        "id": "AsText",
+        "kind": "decimal",
+        "label": "Copies to keep",
+        "key": "Software\\Policies\\Example\\Everything",
+        "value_name": "AsText",
+        "required": false,
+        "default": 7,
+        "min": 0,
+        "max": 9999,
+        "as_text": true
+      },
+      {
+        "id": "Bytes",
+        "kind": "long_decimal",
+        "label": "Largest document",
+        "key": "Software\\Policies\\Example\\Everything",
+        "value_name": "Bytes",
+        "required": false,
+        "default": "4294967296",
+        "min": "0",
+        "max": "18446744073709551615"
+      },
+      {
+        "id": "Server",
+        "kind": "text",
+        "label": "Server:",
+        "key": "Software\\Policies\\Example\\Everything",
+        "value_name": "Server",
+        "required": true,
+        "default": "files.example.com",
+        "max_length": 20
+      },
+      {
+        "id": "Folder",
+        "kind": "text",
+        "label": "Folder",
+        "key": "Software\\Policies\\Example\\Everything\\Paths",
+        "value_name": "Folder",
+        "required": false,
+        "default": "%USERPROFILE%\\Documents",
+        "max_length": 1023,
+        "expandable": true,
+        "suggestions": [
+          "%USERPROFILE%\\Documents",
+          "D:\\Documents"
+        ]
+      },
+      {
+        "id": "Hosts",
+        "kind": "multi_text",
+        "label": "Hosts",
+        "key": "Software\\Policies\\Example\\Everything",
+        "value_name": "Hosts",
+        "required": false,
+        "default": null,
+        "max_strings": 3
+      },
+      {
+        "id": "Mode",
+        "kind": "enum",
+        "label": "Mode",
+        "key": "Software\\Policies\\Example\\Everything",
+        "value_name": "Mode",
+        "required": true,
+        "default": null,
+        "choices": [
+          {
+            "id": "Mode_Low",
+            "label": "Low",
+            "value": {
+              "type": "dword",
+              "data": 1
+            }
+          },
+          {
+            "id": "Mode_High",
+            "label": "High",
+            "value": {
+              "type": "sz",
+              "data": "high"
+            },
+            "list": [
+              {
+                "key": "Software\\Policies\\Example\\Everything",
+                "value_name": "ModeExtra",
+                "value": {
+                  "type": "dword",
+                  "data": 9
+                }
+              }
+            ]
+          },
+          {
+            "id": "Mode_None",
+            "label": "Leave it to the editor",
+            "value": {
+              "delete": true
+            }
+          }
+        ]
+      },
+      {
+        "id": "Level",
+        "kind": "enum",
+        "label": "Level",
+        "key": "Software\\Policies\\Example\\Everything",
+        "value_name": "Level",
+        "required": false,
+        "default": "Mode_Low#2",
+        "choices": [
+          {
+            "id": "Mode_Low",
+            "label": "Low",
+            "value": {
+              "type": "dword",
+              "data": 1
+            }
+          },
+          {
+            "id": "Mode_Low#2",
+            "label": "Low",
+            "value": {
+              "type": "dword",
+              "data": 2
+            }
+          }
+        ]
+      },
+      {
+        "id": "Named",
+        "kind": "list",
+        "label": "Named entries",
+        "key": "Software\\Policies\\Example\\Everything\\Named",
+        "value_name": "",
+        "required": false,
+        "default": null,
+        "named": true,
+        "additive": true
+      },
+      {
+        "id": "Numbered",
+        "kind": "list",
+        "label": "Numbered entries",
+        "key": "Software\\Policies\\Example\\Everything\\Numbered",
+        "value_name": "",
+        "required": false,
+        "default": null,
+        "expandable": true,
+        "prefix": "Site"
+      },
+      {
+        "id": "Bare",
+        "kind": "list",
+        "label": "",
+        "key": "Software\\Policies\\Example\\Everything\\Bare",
+        "value_name": "",
+        "required": false,
+        "default": null
+      }
+    ],
+    "layout": [
+      {
+        "text": "These settings apply to new documents."
+      },
+      {
+        "option": "Plain"
+      },
+      {
+        "option": "Written"
+      },
+      {
+        "option": "OnlyLists"
+      },
+      {
+        "option": "Minutes"
+      },
+      {
+        "option": "AsText"
+      },
+      {
+        "option": "Bytes"
+      },
+      {
+        "option": "Server"
+      },
+      {
+        "option": "Folder"
+      },
+      {
+        "option": "Hosts"
+      },
+      {
+        "option": "Mode"
+      },
+      {
+        "option": "Level"
+      },
+      {
+        "option": "Named"
+      },
+      {
+        "option": "Numbered"
+      },
+      {
+        "option": "Bare"
+      }
+    ]
+  },
+  "Example.Policies.Tools::Lists": {
+    "policy": "Example.Policies.Tools::Lists",
+    "title": "Use the default colors",
+    "class": "user",
+    "category": "Example Software \u003e Tools \u003e Editor",
+    "explain": "",
+    "supported_on": "At least Example 1.0",
+    "needs_extension": false,
+    "key": "Software\\Policies\\Example\\Lists",
+    "value_name": "",
+    "enabled_value": null,
+    "disabled_value": null,
+    "enabled_list": [
+      {
+        "key": "Software\\Policies\\Example\\Lists\\Default",
+        "value_name": "A",
+        "value": {
+          "type": "dword",
+          "data": 5
+        }
+      },
+      {
+        "key": "Software\\Policies\\Example\\Lists\\Own",
+        "value_name": "B",
+        "value": {
+          "type": "qword",
+          "data": "5000000000"
+        }
+      },
+      {
+        "key": "Software\\Policies\\Example\\Lists\\Default",
+        "value_name": "C",
+        "value": {
+          "delete": true
+        }
+      }
+    ],
+    "disabled_list": [
+      {
+        "key": "Software\\Policies\\Example\\Lists",
+        "value_name": "D",
+        "value": {
+          "type": "dword",
+          "data": 0
+        }
+      }
+    ],
+    "options": [],
+    "layout": []
+  },
+  "Example.Policies.Tools::OnOff": {
+    "policy": "Example.Policies.Tools::OnOff",
+    "title": "Check spelling",
+    "class": "both",
+    "category": "Example Software \u003e Tools \u003e Editor",
+    "explain": "Checks the spelling of what people write.",
+    "supported_on": "At least Example 1.0",
+    "needs_extension": false,
+    "key": "Software\\Policies\\Example\\Tools",
+    "value_name": "OnOff",
+    "enabled_value": {
+      "type": "sz",
+      "data": "yes"
+    },
+    "disabled_value": {
+      "type": "sz",
+      "data": "no"
+    },
+    "enabled_list": [],
+    "disabled_list": [],
+    "options": [],
+    "layout": []
+  },
+  "Example.Policies.Tools::OnlyList": {
+    "policy": "Example.Policies.Tools::OnlyList",
+    "title": "Trusted sites of the editor",
+    "class": "machine",
+    "category": "Example Software \u003e Tools \u003e Editor",
+    "explain": "",
+    "supported_on": "At least Example 1.0",
+    "needs_extension": false,
+    "key": "Software\\Policies\\Example\\OnlyList",
+    "value_name": "",
+    "enabled_value": null,
+    "disabled_value": null,
+    "enabled_list": [],
+    "disabled_list": [],
+    "options": [
+      {
+        "id": "Entries",
+        "kind": "list",
+        "label": "Sites",
+        "key": "Software\\Policies\\Example\\OnlyList",
+        "value_name": "",
+        "required": false,
+        "default": null,
+        "prefix": ""
+      }
+    ],
+    "layout": [
+      {
+        "option": "Entries"
+      }
+    ]
+  },
+  "Example.Policies.Tools::Simple": {
+    "policy": "Example.Policies.Tools::Simple",
+    "title": "Start the tools with Windows",
+    "class": "machine",
+    "category": "Example Software \u003e Tools",
+    "explain": "The tools start with Windows.\n\nWithout this setting, people start them by hand.",
+    "supported_on": "At least Example 1.0",
+    "needs_extension": false,
+    "key": "Software\\Policies\\Example\\Tools",
+    "value_name": "Simple",
+    "enabled_value": null,
+    "disabled_value": null,
+    "enabled_list": [],
+    "disabled_list": [],
+    "options": [],
+    "layout": []
+  }
+}

@@ -170,11 +170,11 @@ func TestSingleCompanyModeReportCatalog(t *testing.T) {
 		return keys, clientGroups
 	}
 	keys, groups := catalog(app.ModeSingle)
-	if got := strings.Join(keys, ","); got != "time,tickets,devices" || groups != 0 {
-		t.Errorf("single company mode reports = %s with %d client groupings, want time,tickets,devices without any", got, groups)
+	if got := strings.Join(keys, ","); got != "time,tickets,devices,compliance" || groups != 0 {
+		t.Errorf("single company mode reports = %s with %d client groupings, want time,tickets,devices,compliance without any", got, groups)
 	}
 	keys, groups = catalog(app.ModeMSP)
-	if len(keys) != 7 || groups == 0 {
-		t.Errorf("MSP mode reports = %v with %d client groupings, want all 7 with client groupings", keys, groups)
+	if len(keys) != 8 || groups == 0 {
+		t.Errorf("MSP mode reports = %v with %d client groupings, want all 8 with client groupings", keys, groups)
 	}
 }

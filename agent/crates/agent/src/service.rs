@@ -25,7 +25,7 @@ pub use imp::{recover_update, restart_after_update, run_dispatcher};
 #[cfg(windows)]
 mod imp {
     use std::ffi::OsString;
-    use std::sync::Arc;
+    use std::sync::{Arc, OnceLock};
     use std::time::{Duration, Instant};
 
     use anyhow::{anyhow, Context, Result};
@@ -35,7 +35,7 @@ mod imp {
         ServiceAccess, ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus, ServiceType,
         SessionChangeReason,
     };
-    use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
+    use windows_service::service_control_handler::{self, ServiceControlHandlerResult, ServiceStatusHandle};
     use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
     use windows_service::{define_windows_service, service_dispatcher};
 
@@ -114,15 +114,35 @@ mod imp {
         launched
     }
 
+    /// How long the agent may take to stop, as Windows is told: running jobs, an open remote session, and the frames
+    /// still to send get their time (`runtime::run`), then the async runtime gets 10 seconds.
+    const STOP_HINT: Duration = Duration::from_secs(60);
+
+    /// The status of a service that is stopping. `checkpoint` grows from one report to the next, which tells Windows that
+    /// the stop goes on.
+    fn stopping(checkpoint: u32) -> ServiceStatus {
+        ServiceStatus {
+            checkpoint,
+            ..status(ServiceState::StopPending, ServiceControlAccept::empty(), 0, STOP_HINT)
+        }
+    }
+
     fn run_service(paths: Paths) -> Result<()> {
         let stop = CancelFlag::new();
         let session_changed = Arc::new(Notify::new());
 
         let handler_stop = stop.clone();
         let handler_sessions = session_changed.clone();
+        let handle: Arc<OnceLock<ServiceStatusHandle>> = Arc::default();
+        let handler_handle = handle.clone();
         let handler = move |control| -> ServiceControlHandlerResult {
             match control {
                 ServiceControl::Stop | ServiceControl::Shutdown | ServiceControl::Preshutdown => {
+                    // Said at once: stopping takes the agent some seconds, and a service that still runs after it was
+                    // told to stop counts as one that did not (`Stop-Service` fails).
+                    if let Some(handle) = handler_handle.get() {
+                        let _ = handle.set_service_status(stopping(1));
+                    }
                     handler_stop.cancel();
                     ServiceControlHandlerResult::NoError
                 }
@@ -143,6 +163,7 @@ mod imp {
         };
         let status_handle = service_control_handler::register(SERVICE_NAME, handler)
             .context("could not register the control handler")?;
+        let _ = handle.set(status_handle);
         let accept = ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN | ServiceControlAccept::SESSION_CHANGE;
         status_handle.set_service_status(status(
             ServiceState::StartPending,
@@ -168,12 +189,7 @@ mod imp {
         };
         let result = runtime.block_on(runtime::run(options, stop));
 
-        let _ = status_handle.set_service_status(status(
-            ServiceState::StopPending,
-            ServiceControlAccept::empty(),
-            0,
-            Duration::from_secs(30),
-        ));
+        let _ = status_handle.set_service_status(stopping(2));
         let exit_code = match &result {
             Ok(action) => {
                 after_stop(*action);

@@ -86,6 +86,8 @@ impl Registry {
 pub struct Followup {
     /// Inventory sections to send after the final frame.
     pub refresh: Vec<Section>,
+    /// The patch scan among them looks for Windows updates only.
+    pub windows_only: bool,
     pub exit: Option<ExitAction>,
 }
 
@@ -247,6 +249,7 @@ async fn execute(ctx: &JobCtx, permit: &JobPermit) -> JobResult {
             "list_processes" => system::list_processes(ctx).await,
             "uninstall_agent" => system::uninstall_agent(ctx, need_permit(permit)?).await,
             "bitlocker_enable" => crate::bitlocker::enable::run(ctx, need_permit(permit)?).await,
+            "bitlocker_resume" => crate::bitlocker::resume::run(ctx, need_permit(permit)?).await,
             "library_fetch" => crate::library::fetch_job(ctx, need_permit(permit)?).await,
             _ => JobResult::failed(UNSUPPORTED_JOB_KIND),
         })
@@ -343,7 +346,8 @@ pub async fn run_job(core: Arc<Core>, job: Job, sink: Arc<dyn JobSink>) {
     core.jobs.finish(job_id);
 
     if !result.followup.refresh.is_empty() {
-        core.send_inventory(&result.followup.refresh).await;
+        core.send_inventory_with(&result.followup.refresh, !result.followup.windows_only)
+            .await;
     }
     if let Some(action) = result.followup.exit {
         // Let the final frame reach the server before the agent goes away.

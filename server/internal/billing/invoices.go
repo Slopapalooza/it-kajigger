@@ -537,7 +537,7 @@ func (m *module) invoiceAction(action string) httpx.Handler {
 		case "void":
 			// Under the payment lock, so a payment the client is making right now either finishes first (and is
 			// seen here) or waits and then finds the invoice void.
-			err := m.withPaymentLock(ctx, id, func() error {
+			err := m.withPaymentLock(ctx, id, func(ctx context.Context) error {
 				// The time and materials it billed go back to the unbilled list.
 				return pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
 					// Read inside the transaction with the invoice locked, so a payment recorded meanwhile is seen.
@@ -672,7 +672,7 @@ func (m *module) recordPayment(w http.ResponseWriter, r *http.Request) error {
 	ctx := r.Context()
 	var clientID, payID int64
 	// Under the payment lock, so a card payment the client is making right now finishes first and is counted here.
-	err = m.withPaymentLock(ctx, id, func() error {
+	err = m.withPaymentLock(ctx, id, func(ctx context.Context) error {
 		return pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
 			var status string
 			var tooMuch, pending bool
@@ -721,7 +721,7 @@ func (m *module) deletePayment(w http.ResponseWriter, r *http.Request) error {
 	if err := m.a.DB.QueryRow(ctx, `select invoice_id from payments where id = $1`, id).Scan(&invoiceID); err != nil {
 		return err
 	}
-	err = m.withPaymentLock(ctx, invoiceID, func() error {
+	err = m.withPaymentLock(ctx, invoiceID, func(ctx context.Context) error {
 		return pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
 			err := tx.QueryRow(ctx, `delete from payments where id = $1 and stripe_payment_intent_id is null returning client_id`, id).Scan(&clientID)
 			if errors.Is(err, pgx.ErrNoRows) {

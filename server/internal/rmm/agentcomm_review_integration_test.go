@@ -5,7 +5,6 @@ package rmm
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -187,9 +186,9 @@ func mustDo2(_ any, err error) {
 	}
 }
 
-// TestEnrollConnectedDevice: an enrollment that repeats a connected device's machine ID and host name does not take
-// its key unless it proves the current key; once the agent is gone it does, as a reinstall (B-02). New devices count
-// against the enrollment bounds (B-05).
+// TestEnrollConnectedDevice: an enrollment that repeats a known device's machine ID and host name does not take its key
+// unless it proves the current key, whether the agent is connected or gone (enroll_claims_integration_test.go has the
+// details). New devices count against the enrollment bounds (B-05).
 func TestEnrollConnectedDevice(t *testing.T) {
 	ctx, m, stamp := reviewDB(t)
 	a := m.a
@@ -206,6 +205,7 @@ func TestEnrollConnectedDevice(t *testing.T) {
 	type answer struct {
 		DeviceID  int64  `json:"device_id"`
 		DeviceKey string `json:"device_key"`
+		Claim     bool   `json:"claim"`
 	}
 	enroll := func(fields map[string]any) (answer, error) {
 		t.Helper()
@@ -226,24 +226,28 @@ func TestEnrollConnectedDevice(t *testing.T) {
 	conn := &agentConn{deviceID: first.DeviceID, clientID: clientID, approved: true, send: make(chan []byte, 8), done: make(chan struct{})}
 	m.hub.add(conn)
 	defer m.hub.remove(conn)
-	_, err = enroll(map[string]any{})
-	var he *httpx.Error
-	if !errors.As(err, &he) || he.Status != http.StatusConflict || he.Code != "device_connected" {
-		t.Fatalf("taking over a connected device: %v", err)
+	used := func() {
+		t.Helper()
+		mustExec(t, ctx, a.DB, `update devices set key_used_at = now() where id = $1`, first.DeviceID)
+	}
+	used()
+	other, err := enroll(map[string]any{})
+	if err != nil || other.DeviceID != first.DeviceID || !other.Claim || m.hub.get(first.DeviceID) != conn {
+		t.Fatalf("an enrollment without proof for a connected device: %v %+v", err, other)
 	}
 	var n int
-	mustDo(t, a.DB.QueryRow(ctx, `select count(*) from activities where device_id = $1 and kind = 'device.enroll_refused'`, first.DeviceID).Scan(&n))
+	mustDo(t, a.DB.QueryRow(ctx, `select count(*) from activities where device_id = $1 and kind = 'device.claim_waiting'`, first.DeviceID).Scan(&n))
 	if n != 1 {
-		t.Fatalf("refused takeovers recorded: %d", n)
+		t.Fatalf("enrollments that wait recorded: %d", n)
 	}
 	second, err := enroll(map[string]any{"previous_key": first.DeviceKey})
-	if err != nil || second.DeviceID != first.DeviceID {
+	if err != nil || second.DeviceID != first.DeviceID || second.Claim || m.hub.get(first.DeviceID) != nil {
 		t.Fatalf("a reinstall that proves the key: %v %+v", err, second)
 	}
-	m.hub.remove(conn)
+	used()
 	third, err := enroll(map[string]any{})
-	if err != nil || third.DeviceID != first.DeviceID {
-		t.Fatalf("a reinstall once the agent stopped: %v %+v", err, third)
+	if err != nil || third.DeviceID != first.DeviceID || !third.Claim {
+		t.Fatalf("an enrollment without proof once the agent stopped: %v %+v", err, third)
 	}
 
 	// The enrollment bounds: the 201st new device from one address within the hour waits.

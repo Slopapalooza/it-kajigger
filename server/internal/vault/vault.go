@@ -7,7 +7,12 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"errors"
+	"fmt"
 )
+
+// ErrOpen says that a stored value does not open: it was sealed with another master key, or is damaged. Unlike a failed
+// query, trying again does not help.
+var ErrOpen = errors.New("vault")
 
 // Vault seals and opens small secrets.
 type Vault struct{ aead cipher.AEAD }
@@ -44,11 +49,11 @@ func (v *Vault) Open(sealed []byte) (string, error) {
 	}
 	n := v.aead.NonceSize()
 	if len(sealed) < n {
-		return "", errors.New("vault: ciphertext too short")
+		return "", fmt.Errorf("%w: ciphertext too short", ErrOpen)
 	}
 	pt, err := v.aead.Open(nil, sealed[:n], sealed[n:], nil)
 	if err != nil {
-		return "", errors.New("vault: decryption failed (wrong master key?)")
+		return "", fmt.Errorf("%w: decryption failed (wrong master key?)", ErrOpen)
 	}
 	return string(pt), nil
 }

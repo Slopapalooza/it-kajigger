@@ -82,17 +82,19 @@ type itFolderSetting struct {
 }
 
 // itFolderFor is the IT folder of a client's devices: the client's own, the instance's, or the default.
-func (m *module) itFolderFor(ctx context.Context, clientID int64) string {
+func (m *module) itFolderFor(ctx context.Context, clientID int64) (string, error) {
 	var own, global *string
-	_ = m.a.DB.QueryRow(ctx, `select (select it_folder from clients where id = $1), (select value ->> 'path' from settings where key = 'it_folder')`,
-		clientID).Scan(&own, &global)
+	if err := m.a.DB.QueryRow(ctx, `select (select it_folder from clients where id = $1), (select value ->> 'path' from settings where key = 'it_folder')`,
+		clientID).Scan(&own, &global); err != nil {
+		return "", err
+	}
 	switch {
 	case own != nil && *own != "":
-		return *own
+		return *own, nil
 	case global != nil && *global != "":
-		return *global
+		return *global, nil
 	}
-	return defaultITFolder
+	return defaultITFolder, nil
 }
 
 // itFolders lists every IT folder devices may have: the default, the instance's, and clients' own.
@@ -243,7 +245,11 @@ func (m *module) putClientITFolder(w http.ResponseWriter, r *http.Request) error
 		m.a.Audit(r, "update", "client", id, id, summary)
 	}
 	m.refreshPolicies()
-	httpx.OK(w, map[string]any{"client_id": id, "path": path, "effective": m.itFolderFor(ctx, id)})
+	effective, err := m.itFolderFor(ctx, id)
+	if err != nil {
+		return err
+	}
+	httpx.OK(w, map[string]any{"client_id": id, "path": path, "effective": effective})
 	return nil
 }
 
@@ -258,23 +264,30 @@ func notFoundErr(err error, what string) error {
 
 // applyLibrary adds the agent's library section (section 15.2): the client's IT folder and the current version of
 // each file the device's policies keep, among those available to its client.
-func (m *module) applyLibrary(ctx context.Context, ep *effectivePolicy, clientID int64) {
+func (m *module) applyLibrary(ctx context.Context, ep *effectivePolicy, clientID int64) error {
 	var ids []int64
 	for _, f := range ep.Cfg.Files {
 		if !f.Disabled && f.FileID > 0 && !slices.Contains(ids, f.FileID) {
 			ids = append(ids, f.FileID)
 		}
 	}
+	entries, err := m.libraryEntries(ctx, clientID, ids)
+	if err != nil {
+		return err
+	}
+	folder, err := m.itFolderFor(ctx, clientID)
+	if err != nil {
+		return err
+	}
 	files := []libEntry{}
-	if entries, err := m.libraryEntries(ctx, clientID, ids); err == nil {
-		for _, id := range ids {
-			if e, ok := entries[id]; ok {
-				files = append(files, e)
-			}
+	for _, id := range ids {
+		if e, ok := entries[id]; ok {
+			files = append(files, e)
 		}
 	}
-	ep.AgentCfg["library"] = map[string]any{"folder": m.itFolderFor(ctx, clientID), "files": files}
+	ep.AgentCfg["library"] = map[string]any{"folder": folder, "files": files}
 	ep.AgentVer = agentConfigVersion(ep.AgentCfg)
+	return nil
 }
 
 // ---------------------------------------------------------------- jobs
@@ -522,6 +535,12 @@ func (m *module) ingestLibrary(ctx context.Context, c *agentConn, data json.RawM
 	report, _ := json.Marshal(map[string]any{"folder": folder, "foreign": foreign})
 	var deviceName string
 	_ = m.a.DB.QueryRow(ctx, `select coalesce(display_name, hostname) from devices where id = $1`, c.deviceID).Scan(&deviceName)
+	// Images the device's configurations name (16.11) are library files too: the agent lists them here, and they are
+	// in the device's scope while a part sent to it names them.
+	var cfgFiles map[int64]bool
+	if ep, err := m.cachedPolicy(ctx, c.deviceID); err == nil {
+		cfgFiles = ep.configFileIDs()
+	}
 	return pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `update devices set library_report = $2::text::jsonb, library_reported_at = now() where id = $1`,
 			c.deviceID, string(report)); err != nil {
@@ -539,15 +558,18 @@ func (m *module) ingestLibrary(ctx context.Context, c *agentConn, data json.RawM
 					sources = append(sources, s)
 				}
 			}
+			if cfgFiles[f.FileID] {
+				sources = append(sources, "configuration")
+			}
 			tag, err := tx.Exec(ctx, `insert into device_library_files(device_id, file_id, version_id, path, state, error, sources, checked_at, last_used_at)
 				select $1, $2, nullif($3, 0), nullif($4, ''), $5, nullif($6, ''), $7, $8::text::timestamptz, $9::text::timestamptz
-				where exists(select 1 from library_files lf where lf.id = $2 and (lf.all_clients or exists(select 1 from library_file_clients lc
+				where exists(select 1 from library_files lf where lf.id = $2 and ($10 or lf.all_clients or exists(select 1 from library_file_clients lc
 					join devices d on d.client_id = lc.client_id where lc.file_id = lf.id and d.id = $1)))
 				on conflict (device_id, file_id) do update set version_id = excluded.version_id, path = excluded.path, state = excluded.state,
 					error = excluded.error, sources = excluded.sources, checked_at = excluded.checked_at, last_used_at = excluded.last_used_at,
 					updated_at = now()`,
 				c.deviceID, f.FileID, f.VersionID, truncate(f.Path, 1000), f.State, truncate(f.Error, 2000), sources,
-				validTimestamp(f.CheckedAt), validTimestamp(f.LastUsedAt))
+				validTimestamp(f.CheckedAt), validTimestamp(f.LastUsedAt), cfgFiles[f.FileID])
 			if err != nil {
 				return err
 			}
@@ -596,8 +618,12 @@ func (m *module) deviceLibrary(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	folder, err := m.itFolderFor(ctx, clientID)
+	if err != nil {
+		return err
+	}
 	out := map[string]any{"supported": supported, "folder": nil, "foreign": []string{}, "reported_at": reportedAt,
-		"configured_folder": m.itFolderFor(ctx, clientID)}
+		"configured_folder": folder}
 	var rep map[string]any
 	if json.Unmarshal(report, &rep) == nil {
 		out["folder"], out["foreign"] = rep["folder"], rep["foreign"]
@@ -660,14 +686,16 @@ func (m *module) libraryFileDevices(w http.ResponseWriter, r *http.Request) erro
 		did, _ := row["device_id"].(int64)
 		reported := row["reported"] == true
 		keeps := false
+		usedByConfig := false
 		if ep, err := m.cachedPolicy(ctx, did); err == nil {
 			for _, f := range ep.Cfg.Files {
 				if f.FileID == id && !f.Disabled {
 					keeps = true
 				}
 			}
+			usedByConfig = ep.configFileIDs()[id]
 		}
-		if !reported && !keeps {
+		if !reported && !keeps && !usedByConfig {
 			continue
 		}
 		state, _ := row["state"].(string)
@@ -686,6 +714,7 @@ func (m *module) libraryFileDevices(w http.ResponseWriter, r *http.Request) erro
 		row["online"] = m.hub.online(did)
 		row["state"] = state
 		row["kept_by_policy"] = keeps
+		row["used_by_configuration"] = usedByConfig
 		delete(row, "reported")
 		delete(row, "agent_version")
 		items = append(items, row)

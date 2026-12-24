@@ -36,6 +36,21 @@ pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 /// A tray that lists this in its hello answers [`PrintersRequest`]s.
 pub const FEATURE_PRINTERS: &str = "printers";
 
+/// A tray that lists this in its hello takes [`AgentToTray::SettingsChanged`] (protocol section 16.35).
+pub const FEATURE_SETTINGS: &str = "settings";
+
+/// A tray that lists this in its hello sets the desktop wallpaper from its user's registry when
+/// [`AgentToTray::SettingsChanged`] says `wallpaper` (protocol section 16.11).
+pub const FEATURE_WALLPAPER: &str = "wallpaper";
+
+/// A tray that lists this in its hello connects and disconnects its user's mapped drives when told to
+/// ([`AgentToTray::DrivesChanged`], protocol section 16.23).
+pub const FEATURE_DRIVES: &str = "drives";
+
+/// A tray that lists this in its hello sets its user's default printer when told to
+/// ([`AgentToTray::SetDefaultPrinter`], protocol section 16.24).
+pub const FEATURE_DEFAULT_PRINTER: &str = "default_printer";
+
 /// Printers a tray's list keeps at most.
 pub const MAX_USER_PRINTERS: usize = 200;
 
@@ -53,6 +68,10 @@ pub enum TrayToAgent {
         features: Vec<String>,
     },
     PrintersAnswer(PrintersAnswer),
+    /// The answer to [`AgentToTray::DrivesChanged`].
+    DrivesResult(DrivesResult),
+    /// The answer to [`AgentToTray::SetDefaultPrinter`].
+    DefaultPrinterResult(DefaultPrinterResult),
 }
 
 /// Service to tray helper.
@@ -60,6 +79,73 @@ pub enum TrayToAgent {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentToTray {
     PrintersRequest(PrintersRequest),
+    /// The service wrote values into the tray user's registry hive: the tray tells the session's windows
+    /// (`WM_SETTINGCHANGE`) and answers nothing (protocol section 16.35). `wallpaper`: the desktop wallpaper values
+    /// changed, so a tray with [`FEATURE_WALLPAPER`] applies them (16.11). Left out when false, so a tray without the
+    /// feature reads the frame it always did.
+    SettingsChanged {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        wallpaper: bool,
+    },
+    /// Mapped drives the service wrote or undid in the tray user's hive (16.23).
+    DrivesChanged(DrivesChanged),
+    /// Make a printer the tray user's default (16.24).
+    SetDefaultPrinter(SetDefaultPrinter),
+}
+
+/// `drives_changed`: the tray connects each letter in `connect` from its own user's `HKCU\Network\<letter>`
+/// value `RemotePath` (never a path from the link), and disconnects each in `disconnect` only while it is connected
+/// to that `path`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrivesChanged {
+    pub id: u64,
+    #[serde(default)]
+    pub connect: Vec<String>,
+    #[serde(default)]
+    pub disconnect: Vec<DriveDisconnect>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveDisconnect {
+    pub letter: String,
+    pub path: String,
+}
+
+/// `drives_result`: one entry per letter asked about.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrivesResult {
+    pub id: u64,
+    #[serde(default)]
+    pub results: Vec<DriveResult>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveResult {
+    pub letter: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// `set_default_printer`: only a printer already in the tray user's own list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetDefaultPrinter {
+    pub id: u64,
+    pub printer: String,
+}
+
+/// `default_printer_result`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DefaultPrinterResult {
+    pub id: u64,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// A drive letter as the link carries it: one of `D` to `Z`.
+pub fn plausible_letter(l: &str) -> bool {
+    matches!(l.as_bytes(), [b] if (b'D'..=b'Z').contains(&b.to_ascii_uppercase()))
 }
 
 /// A question about the tray user's own printers.

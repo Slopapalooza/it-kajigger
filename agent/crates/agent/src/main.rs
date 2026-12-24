@@ -6,10 +6,14 @@
 mod backoff;
 mod bitlocker;
 mod choco;
+mod choco_apps;
+mod choco_files;
+mod choco_first;
 mod choco_setup;
 mod cli;
 mod conditions;
 mod config;
+mod configs;
 mod core;
 mod defender;
 mod desktop_preview;
@@ -30,6 +34,7 @@ mod proc;
 mod ps;
 mod recovery;
 mod relocate;
+mod reinstall;
 mod remote;
 mod runtime;
 mod safety;
@@ -105,6 +110,7 @@ fn collect(section: CollectSection, offline: bool) -> Result<()> {
     let runtime = async_runtime()?;
     let options = inventory::Options {
         online_patch_scan: !offline,
+        third_party: true,
         // A developer command prints to the console: key IDs only, never the passwords.
         escrow_recovery_keys: false,
     };
@@ -131,7 +137,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             token,
             allow_http,
         } => install::install(&server, deploy.as_deref(), token.as_deref(), allow_http),
-        Command::Uninstall => install::uninstall(),
+        Command::Uninstall { forget } => install::uninstall(forget),
         Command::Service => service::run_dispatcher(),
         Command::Run {
             server,

@@ -123,7 +123,8 @@ func ratedSeverity(p *missingPatch) string {
 
 // severityKey is the severity setting that decides an update following severity. Microsoft leaves the MSRC severity
 // blank on many updates (cumulative updates in particular), so an unrated critical update counts as critical and an
-// unrated security update as important.
+// unrated security update as important. A stored update has the same in device_patches.rated_severity (migration 0321),
+// which every count reads; change both together.
 func severityKey(p *missingPatch) string {
 	if s := ratedSeverity(p); s != "unspecified" {
 		return s

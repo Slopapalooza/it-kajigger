@@ -9,7 +9,7 @@ import { DataTable, useList, type Column } from "@/components/table";
 import {
   Badge, Button, Card, DL, EmptyState, ErrorNote, HelpTip, Loading, Menu, MetaList, Modal, PageHeader, Spinner, Tooltip, useFeedback, type MenuItem,
 } from "@/components/ui";
-import { api, errorMessage, type List } from "@/lib/api";
+import { api, errorMessage, noPage, type List } from "@/lib/api";
 import { fmtBytes, fmtDateTime, plural, timeAgo } from "@/lib/format";
 import {
   DEFAULT_IT_FOLDER, devicePath, errorData, errorIs, LIBRARY_AGENT, scopeLabel, shortSha,
@@ -354,7 +354,7 @@ function Page({ id }: { id: number }) {
     invalidate("list");
   };
 
-  if (error) {
+  if (noPage(error, file)) {
     return (
       <>
         <BackLink to={scope.to("/file-library")} />

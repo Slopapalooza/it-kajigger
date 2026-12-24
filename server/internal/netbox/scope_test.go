@@ -8,7 +8,10 @@ import (
 func TestListQueryForcesTenant(t *testing.T) {
 	devices := byEndpoint["dcim/devices"]
 	in := url.Values{"tenant_id": {"9"}, "tenant": {"other"}, "tenant_id__n": {"1"}, "tenant_group_id": {"3"}, "q": {"sw"}, "sort": {"-name"}}
-	q := listQuery(in, devices, true)
+	q, err := listQuery(in, devices, true)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, k := range []string{"tenant_id", "tenant", "tenant_id__n", "tenant_group_id"} {
 		if q.Has(k) {
 			t.Errorf("client-scoped query kept %s", k)
@@ -17,7 +20,7 @@ func TestListQueryForcesTenant(t *testing.T) {
 	if q.Get("q") != "sw" || q.Get("ordering") != "-name" || q.Get("limit") != "50" {
 		t.Errorf("query not carried over: %v", q)
 	}
-	if g := listQuery(in, devices, false); g.Get("tenant_id") != "9" {
+	if g, err := listQuery(in, devices, false); err != nil || g.Get("tenant_id") != "9" {
 		t.Error("the global route should keep the caller's tenant filter")
 	}
 }

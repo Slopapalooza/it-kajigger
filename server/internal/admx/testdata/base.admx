@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<policyDefinitions revision="1.0" schemaVersion="1.0" xmlns="http://schemas.microsoft.com/GroupPolicy/2006/07/PolicyDefinitions">
+  <policyNamespaces>
+    <target prefix="base" namespace="Example.Policies.Base" />
+  </policyNamespaces>
+  <resources minRequiredRevision="1.0" />
+  <supportedOn>
+    <definitions>
+      <definition name="Any" displayName="$(string.SupportedAny)" />
+    </definitions>
+  </supportedOn>
+  <categories>
+    <category name="Example" displayName="$(string.Example)" />
+    <category name="Tools" displayName="$(string.Tools)">
+      <parentCategory ref="Example" />
+    </category>
+  </categories>
+</policyDefinitions>

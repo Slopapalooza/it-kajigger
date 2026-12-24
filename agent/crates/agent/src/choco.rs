@@ -8,8 +8,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
-use kajigger_common::validate::{is_valid_package_id, is_valid_package_params, is_valid_package_version};
+use kajigger_common::validate::{clean_text, is_valid_package_id, is_valid_package_params, is_valid_package_version};
 
+use crate::choco_first::WorkArea;
+use crate::platform::ChangeableBy;
 use crate::proc::{self, Command};
 use crate::safety::SystemChange;
 
@@ -44,21 +46,99 @@ fn first_trusted(
         match trusted(&candidate) {
             Ok(path) => return Ok(Some(path)),
             Err(e) => {
-                refused.get_or_insert_with(|| anyhow!("Chocolatey at {} is not used: {e}", candidate.display()));
+                refused.get_or_insert_with(|| {
+                    let repair = repair_hint(folder_of(&candidate), &e);
+                    anyhow!("Chocolatey at {} is not used: {e}. {repair}", candidate.display())
+                });
             }
         }
     }
     refused.map_or(Ok(None), Err)
 }
 
+/// What an administrator does about `e`, the reason the Chocolatey folder `root` is not used. The agent repairs nothing
+/// itself: what someone else could change has to be looked at first.
+///
+/// An item in the folder gets the folder's own rules (`/reset`). The folder itself gets the rules Chocolatey's setup gives
+/// it, all in one step. `/reset` would first give it, and every folder in it, the rules of the one above, which lets every
+/// user add files; what is added deeper inside in that moment would stay, and the agent judges only the items directly
+/// in the folder. No command names the account to take away: that does not work once the account was deleted.
+///
+/// The commands change the one file or folder they name and what inherits from it: whoever could change the item may
+/// have put a link to another folder there, and `/T` would go through it. `/L` is for an item that is a link itself; the
+/// step for the folder does not go through links either. The commands for an item work in a command prompt and in
+/// PowerShell, the one for the folder only in Windows PowerShell. All need an administrator.
+fn repair_hint(root: &Path, e: &std::io::Error) -> String {
+    let lower = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+    let Some(found) = ChangeableBy::of(e).filter(|c| lower(&c.path).starts_with(lower(root))) else {
+        return "Have an administrator look at it, then try again".to_string();
+    };
+    let item = found.path.display();
+    let owner = format!(r#"icacls "{item}" /setowner "*S-1-5-32-544" /L"#);
+    let (place, commands) = if lower(&found.path) == lower(root) {
+        // In single quotes PowerShell takes everything as it is, except the quote itself.
+        let folder = item.to_string().replace('\'', "''");
+        let close = format!(
+            "$a = New-Object Security.AccessControl.DirectorySecurity; $a.SetSecurityDescriptorSddlForm('D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)', 'Access'); (Get-Item -LiteralPath '{folder}').SetAccessControl($a)"
+        );
+        (
+            "in Windows PowerShell as administrator",
+            format!("{owner}, then {close}"),
+        )
+    } else {
+        (
+            "as administrator",
+            format!(r#"{owner}, then icacls "{item}" /reset /L"#),
+        )
+    };
+    format!(
+        "Have an administrator look at what is in it. If all of it belongs to Chocolatey, run {place}: {commands}. If in doubt, remove it and install Chocolatey again. Then try again"
+    )
+}
+
 /// The Chocolatey executable, when installed. `%ProgramData%` lets any user create folders, so a `choco.exe` there
 /// may have been planted by one; it is used only when nobody but administrators can change it (the real
-/// `choco.exe`, not the `bin` shim, is preferred: the shim would start it by a path it chooses itself).
+/// `choco.exe`, not the `bin` shim, is preferred: the shim would start it by a path it chooses itself), and only when
+/// that is true of everything directly in Chocolatey's folder too ([`check_folder`]).
 pub fn locate() -> Result<Option<PathBuf>> {
-    let candidates = roots()
+    locate_in(roots(), crate::platform::trusted_program_path, check_folder)
+}
+
+/// [`locate`] in `roots`: `program` judges the executable and returns its resolved path, `folder` judges the
+/// Chocolatey folder that path is in.
+fn locate_in(
+    roots: Vec<PathBuf>,
+    program: impl Fn(&Path) -> std::io::Result<PathBuf>,
+    folder: impl Fn(&Path) -> std::io::Result<()>,
+) -> Result<Option<PathBuf>> {
+    let candidates = roots
         .into_iter()
         .flat_map(|root| [root.join("choco.exe"), root.join("bin").join("choco.exe")]);
-    first_trusted(candidates, crate::platform::trusted_program_path)
+    first_trusted(candidates, |candidate| {
+        let path = program(candidate)?;
+        folder(folder_of(&path))?;
+        Ok(path)
+    })
+}
+
+/// The Chocolatey folder of a `choco.exe`: the folder it is in, or the one above when that is `bin`.
+pub fn folder_of(choco: &Path) -> &Path {
+    let dir = choco.parent().unwrap_or(choco);
+    match dir.parent() {
+        Some(above) if dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("bin")) => above,
+        _ => dir,
+    }
+}
+
+/// Whether Chocolatey may be installed into `root`, or used from it: nobody but administrators can change the folder,
+/// or any file or folder directly in it.
+///
+/// The second half matters because Chocolatey's installer sets the owner and the rules of its own folder and leaves
+/// those of what is already in it. `choco.exe` reads files beside it when it starts, and it loads scripts from
+/// `helpers` and `extensions`, so an item there that belongs to an ordinary user is that user's code run as SYSTEM.
+pub fn check_folder(root: &Path) -> std::io::Result<()> {
+    crate::platform::check_trusted_folder(root)?;
+    crate::platform::check_folder_entries(root)
 }
 
 /// [`locate`] for the collectors: a refused executable counts as no Chocolatey, and says why in the log.
@@ -120,12 +200,24 @@ pub fn installer_path(path: &str, extensions: &[String], local: impl Fn(&Path) -
 }
 
 /// Before Chocolatey is installed by the agent: a Chocolatey folder that already exists must not be one an
-/// unprivileged user created (and so could fill with what the installer and later every `choco` run loads).
+/// unprivileged user created or put something in (which the installer and later every `choco` run would load). The
+/// folder is not created here: Chocolatey's installer stops when it exists ([`crate::choco_first`]).
 pub fn check_install_folders() -> Result<()> {
-    for root in roots() {
-        if root.exists() {
-            crate::platform::check_trusted_folder(&root)
-                .map_err(|e| anyhow!("Chocolatey will not be installed into {}: {e}", root.display()))?;
+    check_before_install(&roots(), check_folder)
+}
+
+/// [`check_install_folders`] for `roots`, each judged by `folder` when it exists.
+fn check_before_install(roots: &[PathBuf], folder: impl Fn(&Path) -> std::io::Result<()>) -> Result<()> {
+    for root in roots {
+        // Not `exists()`: a link that leads nowhere is something in the installer's way too.
+        if std::fs::symlink_metadata(root).is_ok() {
+            folder(root).map_err(|e| {
+                anyhow!(
+                    "Chocolatey will not be installed into {}: {e}. {}",
+                    root.display(),
+                    repair_hint(root, &e)
+                )
+            })?;
         }
     }
     Ok(())
@@ -145,6 +237,14 @@ pub struct Outdated {
     pub current: String,
     pub available: String,
     pub pinned: bool,
+}
+
+impl Outdated {
+    /// Chocolatey lists a package it found in no source with the installed version as the available one; a package
+    /// that is up to date is not listed.
+    fn not_found(&self) -> bool {
+        self.current == self.available
+    }
 }
 
 /// Parses `id|version` lines, ignoring everything else Chocolatey may print.
@@ -351,17 +451,156 @@ pub async fn list_installed() -> Result<Option<Vec<Package>>> {
     Ok(Some(parse_list(&out.stdout_text())))
 }
 
-/// Packages with a newer version available, or `None` when Chocolatey is not installed.
-pub async fn list_outdated() -> Result<Option<Vec<Outdated>>> {
-    let Some(choco) = find() else { return Ok(None) };
-    let cmd = Command::new(&choco).args(["outdated", "--limit-output", "--no-color", "--ignore-unfound"]);
-    let out = proc::capture(cmd, Duration::from_secs(600), 4 * 1024 * 1024)
-        .await
-        .context("could not run choco outdated")?;
-    if out.exit_code.is_none() {
-        bail!("choco outdated timed out");
+/// Whether [`list_outdated`] could ask about every installed package. A list from a source that was not asked in full
+/// must never read as "nothing else is outdated".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Answer {
+    /// Every package source answered: a package that is not listed has no update.
+    Complete,
+    /// The packages listed have updates; whether others have is not known. With the reason, as a sentence without
+    /// its period.
+    Incomplete(String),
+    /// Chocolatey is not installed, so nothing can say what is outdated.
+    NotInstalled,
+}
+
+/// What [`list_outdated`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutdatedScan {
+    pub packages: Vec<Outdated>,
+    /// Installed packages that no source has, by id. An update of one of these may still be missing.
+    pub not_found: Vec<String>,
+    pub answer: Answer,
+}
+
+impl OutdatedScan {
+    /// Nothing is known about any package, for this reason.
+    pub fn unknown(reason: impl Into<String>) -> Self {
+        OutdatedScan {
+            packages: Vec::new(),
+            not_found: Vec::new(),
+            answer: Answer::Incomplete(reason.into()),
+        }
     }
-    Ok(Some(parse_outdated(&out.stdout_text())))
+}
+
+const OUTDATED_TIMEOUT: Duration = Duration::from_secs(600);
+/// The longest reason sent to the server, in characters: room for the commands of [`repair_hint`].
+pub const MAX_REASON: usize = 900;
+
+/// Packages with a newer version available, and whether the package sources were all asked.
+pub async fn list_outdated() -> OutdatedScan {
+    let choco = match locate() {
+        Ok(Some(choco)) => choco,
+        Ok(None) => {
+            return OutdatedScan {
+                packages: Vec::new(),
+                not_found: Vec::new(),
+                answer: Answer::NotInstalled,
+            }
+        }
+        Err(e) => return OutdatedScan::unknown(format!("{e:#}")),
+    };
+    // Without `--ignore-unfound`: Chocolatey then lists the packages it found in no source, with the installed
+    // version as the available one. A page that answers in place of a source (a filter, a guest network's sign-in)
+    // gives no error at all, and this is the only sign of it.
+    let cmd = Command::new(&choco).args(["outdated", "--limit-output", "--no-color"]);
+    let out = match proc::capture(cmd, OUTDATED_TIMEOUT, 4 * 1024 * 1024).await {
+        Ok(out) => out,
+        Err(e) => return OutdatedScan::unknown(format!("Chocolatey could not be started ({e})")),
+    };
+    let listed = parse_outdated(&out.stdout_text());
+    let nothing_found = !listed.is_empty() && listed.iter().all(Outdated::not_found);
+    // Only then does it matter how many packages there are, and `choco list` reads them from the disk.
+    let installed = if nothing_found {
+        list_installed().await.ok().flatten().map(|list| list.len())
+    } else {
+        None
+    };
+    let output = format!("{}\n{}", out.stdout_text(), out.stderr_text());
+    read_outdated(out.exit_code, &output, installed)
+}
+
+/// Reads a `choco outdated --limit-output` run. Its exit code says little: it is 0 also when no source could be
+/// reached, and only the text tells. `installed` is the number of installed packages, when known.
+fn read_outdated(exit_code: Option<i32>, output: &str, installed: Option<usize>) -> OutdatedScan {
+    let listed = parse_outdated(output);
+    let (missing, packages): (Vec<Outdated>, Vec<Outdated>) = listed.into_iter().partition(Outdated::not_found);
+    let problem = match exit_code {
+        None => Some(format!(
+            "Chocolatey did not finish looking for updates within {} minutes",
+            OUTDATED_TIMEOUT.as_secs() / 60
+        )),
+        // 2 is "outdated packages were found", where the machine has Chocolatey's detailed exit codes on.
+        Some(0 | 2) => source_problem(output),
+        Some(code) => Some(source_problem(output).unwrap_or_else(|| format!("Chocolatey ended with exit code {code}"))),
+    };
+    let problem = problem.or_else(|| {
+        // Not knowing how many are installed is no reason to trust it.
+        (!missing.is_empty() && packages.is_empty() && installed.is_none_or(|n| missing.len() >= n)).then(|| {
+            "None of the installed packages was found in the package sources, so something else may be answering for them"
+                .to_string()
+        })
+    });
+    OutdatedScan {
+        packages,
+        // The agent offers no update for a pinned package, so there is none to keep.
+        not_found: missing.into_iter().filter(|p| !p.pinned).map(|p| p.id).collect(),
+        answer: problem.map_or(Answer::Complete, |p| {
+            Answer::Incomplete(clean_text(&p, MAX_REASON, false))
+        }),
+    }
+}
+
+/// What Chocolatey prints for a package it could not look up because a source gave no answer: the first three are from
+/// version 2.6, the last two from reports about older versions.
+const SOURCE_ERRORS: [&str; 5] = [
+    "unable to connect to source ",
+    "unable to load the service index for source ",
+    "failed to fetch results from v2 feed at ",
+    "not able to contact source ",
+    "error retrieving packages from source ",
+];
+
+/// Why the package sources did not all answer, from Chocolatey's output; `None` when it reports no such error.
+fn source_problem(output: &str) -> Option<String> {
+    let lines: Vec<(&str, String)> = output.lines().map(|l| (l, l.to_ascii_lowercase())).collect();
+    let source = lines.iter().find_map(|(line, lower)| {
+        SOURCE_ERRORS
+            .iter()
+            .find_map(|e| lower.find(e).map(|at| source_name(&line[at + e.len()..])))
+    })?;
+    let source = source.map_or_else(
+        || "a package source".to_string(),
+        |name| format!("the package source {name}"),
+    );
+    const STATUS: &str = "does not indicate success: ";
+    let status = lines.iter().find_map(|(line, lower)| {
+        let code: String = line[lower.find(STATUS)? + STATUS.len()..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        code.parse::<u16>().ok()
+    });
+    Some(match status {
+        Some(429) => format!("Chocolatey was turned away by {source}: too many requests from this network (HTTP 429)"),
+        Some(code) => format!("Chocolatey got an error from {source} (HTTP {code})"),
+        None => format!("Chocolatey could not reach {source}"),
+    })
+}
+
+/// The source at the start of `text`, short enough for a sentence: the host of an address (an address may hold a user
+/// name and password, or a key in its path), or a folder as it is.
+fn source_name(text: &str) -> Option<String> {
+    let text = text.trim_start();
+    let source = match text.strip_prefix('\'') {
+        Some(quoted) => quoted.split('\'').next()?,
+        None => text.split_whitespace().next()?.trim_end_matches(['.', ':']),
+    };
+    if source.contains("://") {
+        return reqwest::Url::parse(source).ok()?.host_str().map(str::to_string);
+    }
+    (!source.is_empty() && !source.contains('@')).then(|| source.to_string())
 }
 
 const COMMON_FLAGS: [&str; 3] = ["--yes", "--no-progress", "--no-color"];
@@ -412,6 +651,33 @@ pub fn reinstall_command(_permit: &SystemChange, choco: &std::path::Path, packag
         .merged())
 }
 
+/// `choco upgrade <package> --version=<version> --skip-automation-scripts --source=<folder>`: Chocolatey records a
+/// package as installed without running its scripts, from the package file in `folder`. For a package whose Windows app
+/// the agent has installed itself ([`crate::choco_apps`]).
+pub fn record_command(
+    _permit: &SystemChange,
+    choco: &std::path::Path,
+    package: &str,
+    version: &str,
+    folder: &std::path::Path,
+) -> Result<Command> {
+    if !is_valid_package_id(package) {
+        bail!("invalid package id");
+    }
+    if !is_valid_package_version(version) {
+        bail!("invalid package version");
+    }
+    Ok(Command::new(choco)
+        .arg("upgrade")
+        .arg(package)
+        .arg(format!("--version={version}"))
+        .args(COMMON_FLAGS)
+        .args(crate::systemp::choco_cache_arg())
+        .arg("--skip-automation-scripts")
+        .arg(format!("--source={}", folder.display()))
+        .merged())
+}
+
 /// `choco uninstall <package>`.
 pub fn uninstall_command(_permit: &SystemChange, choco: &std::path::Path, package: &str) -> Result<Command> {
     if !is_valid_package_id(package) {
@@ -455,8 +721,8 @@ pub fn upgrade_command(
         .merged())
 }
 
-/// Checks the downloaded installer before it runs: it must carry a valid
-/// Authenticode signature from Chocolatey Software.
+/// Reads a file's Authenticode signature: Chocolatey's own installer must carry a valid one from Chocolatey Software
+/// before it runs, and a changed download one from its publisher ([`crate::choco_files`]).
 const VERIFY_SCRIPT: &str = r#"
 $sig = Get-AuthenticodeSignature -LiteralPath $env:KJ_FILE
 $subject = ''
@@ -464,9 +730,21 @@ if ($sig.SignerCertificate) { $subject = [string]$sig.SignerCertificate.Subject 
 @{ status = [string]$sig.Status; subject = $subject } | ConvertTo-Json -Compress
 "#;
 
+/// What a file's signature says: its status, and the signer's name.
+#[derive(Debug, serde::Deserialize)]
+pub struct Signature {
+    pub status: String,
+    pub subject: String,
+}
+
+pub async fn signature_of(file: &Path) -> Result<Signature> {
+    let name = file.to_string_lossy().into_owned();
+    crate::ps::run_json(VERIFY_SCRIPT, &[("KJ_FILE", name)], Duration::from_secs(120)).await
+}
+
 /// The value of one attribute (`O`, `CN`) of a distinguished name as .NET prints it
 /// (`CN="Chocolatey Software, Inc", O="Chocolatey Software, Inc", L=Topeka, S=Kansas, C=US`).
-fn dn_attribute(subject: &str, name: &str) -> Option<String> {
+pub fn dn_attribute(subject: &str, name: &str) -> Option<String> {
     let mut parts = Vec::new();
     let (mut current, mut quoted) = (String::new(), false);
     for c in subject.chars() {
@@ -513,16 +791,39 @@ pub struct Bootstrap {
     /// Folders in `PATH` with another product's `choco` program, which the installer does not get to see
     /// ([`installer_path`]).
     pub other_copies: Vec<String>,
+    /// The folder the installer installs into.
+    pub target: PathBuf,
+    /// The installer's own temporary folder, removed when this is dropped.
+    pub area: WorkArea,
+}
+
+/// The command that runs Chocolatey's install script. Its own temporary folder tells the agent when it starts to
+/// install ([`crate::choco_first`]), and `target` is named to it, so it installs into the folder the agent makes. It is
+/// tied to its run: without the agent beside it, it would make that folder itself.
+pub fn installer_command(script: &Path, search_path: String, temp: &Path, target: &Path) -> Command {
+    let text = |p: &Path| p.to_string_lossy().into_owned();
+    Command::new(crate::platform::powershell_path())
+        .args(crate::ps::BASE_ARGS)
+        .arg("-File")
+        .arg(text(script))
+        .env("PATH", search_path)
+        .env("TEMP", text(temp))
+        .env("TMP", text(temp))
+        .env("ChocolateyInstall", text(target))
+        .merged()
+        .tied()
 }
 
 /// Downloads the official install script over HTTPS (TLS 1.2 or newer; the
 /// TLS library supports nothing older) into the agent's private directory,
-/// verifies its signature, and returns the command that runs it, with the `PATH` of [`installer_path`].
+/// verifies its signature, and returns the command that runs it, with the `PATH` of [`installer_path`] and the folders
+/// of [`installer_command`].
 pub async fn bootstrap_command(
     _permit: &SystemChange,
     http: &reqwest::Client,
     tmp_dir: &std::path::Path,
 ) -> Result<Bootstrap> {
+    let target = install_folder().context("this device has no folder for Chocolatey")?;
     let response = http
         .get(INSTALL_SCRIPT_URL)
         .send()
@@ -545,17 +846,7 @@ pub async fn bootstrap_command(
         .await
         .context("could not store the Chocolatey installer")?;
 
-    #[derive(serde::Deserialize)]
-    struct Signature {
-        status: String,
-        subject: String,
-    }
-    let verified: Result<Signature> = crate::ps::run_json(
-        VERIFY_SCRIPT,
-        &[("KJ_FILE", path.to_string_lossy().into_owned())],
-        Duration::from_secs(120),
-    )
-    .await;
+    let verified = signature_of(&path).await;
     let trusted = match &verified {
         Ok(sig) => signature_is_trusted(&sig.status, &sig.subject),
         Err(_) => false,
@@ -575,16 +866,13 @@ pub async fn bootstrap_command(
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
     let (search_path, other_copies) = installer_path(&current, &extensions, crate::platform::on_fixed_drive);
-    let command = Command::new(crate::platform::powershell_path())
-        .args(crate::ps::BASE_ARGS)
-        .arg("-File")
-        .arg(path.to_string_lossy().into_owned())
-        .env("PATH", search_path)
-        .merged();
+    let area = WorkArea::new(&crate::systemp::current().unwrap_or_else(|| tmp_dir.to_path_buf()))?;
     Ok(Bootstrap {
-        command,
+        command: installer_command(&path, search_path, area.dir(), &target),
         script: file,
         other_copies,
+        target,
+        area,
     })
 }
 
@@ -630,6 +918,128 @@ mod tests {
             }
         );
         assert!(parsed[1].pinned);
+    }
+
+    /// What Chocolatey 2.6 printed (exit code 0) when nothing answered at the source's address.
+    const REFUSED_SOURCE: &str = concat!(
+        "Unable to load the service index for source http://127.0.0.1:9/api/v2/.\r\n",
+        "No connection could be made because the target machine actively refused it 127.0.0.1:9\r\n",
+        "For more information on this issue and guidance in resolving the problem, see https://ch0.co/t/svcidx\r\n",
+        "Unable to connect to source 'http://127.0.0.1:9/api/v2/':\r\n",
+        " Object reference not set to an instance of an object.\r\n",
+        "git|2.45.1|2.45.1|false\r\n",
+        "Unable to connect to source 'http://127.0.0.1:9/api/v2/':\r\n",
+        " Object reference not set to an instance of an object.\r\n",
+        "7zip|24.8.0|24.8.0|false\r\n",
+    );
+
+    /// The same version when the source turned some packages away and answered for the others.
+    const TURNED_AWAY: &str = concat!(
+        "Unable to connect to source 'https://user:secret@packages.example.com/api/v2/':\r\n",
+        " Failed to fetch results from V2 feed at 'https://user:secret@packages.example.com/api/v2/Packages()?$filter=(tolower(Id)%20eq%20'7zip')%20and%20IsLatestVersion&semVerLevel=2.0.0' with following message : Response status code does not indicate success: 429 (Too Many Requests).\r\n",
+        "7zip|24.8.0|24.8.0|false\r\n",
+        "git|2.45.1|2.46.0|false\r\n",
+    );
+
+    fn reason(scan: &OutdatedScan) -> &str {
+        match &scan.answer {
+            Answer::Incomplete(reason) => reason,
+            other => panic!("expected an incomplete scan, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_source_that_does_not_answer_is_not_an_empty_list() {
+        // Chocolatey ends with exit code 0 here, with nothing outdated.
+        let scan = read_outdated(Some(0), REFUSED_SOURCE, Some(2));
+        assert!(scan.packages.is_empty());
+        assert_eq!(reason(&scan), "Chocolatey could not reach the package source 127.0.0.1");
+
+        // What was found before or beside the failure still counts, and the address keeps its password to itself.
+        let scan = read_outdated(Some(0), TURNED_AWAY, None);
+        assert_eq!(scan.packages.len(), 1);
+        assert_eq!(scan.packages[0].id, "git");
+        assert_eq!(
+            reason(&scan),
+            "Chocolatey was turned away by the package source packages.example.com: too many requests from this network (HTTP 429)"
+        );
+        let blocked = TURNED_AWAY.replace("429 (Too Many Requests)", "403 (Forbidden)");
+        assert_eq!(
+            reason(&read_outdated(Some(0), &blocked, None)),
+            "Chocolatey got an error from the package source packages.example.com (HTTP 403)"
+        );
+        let folder = "Unable to connect to source '\\\\files\\packages':\r\n The path '\\\\files\\packages' for the selected source could not be resolved.\r\n";
+        assert_eq!(
+            reason(&read_outdated(Some(0), folder, None)),
+            "Chocolatey could not reach the package source \\\\files\\packages"
+        );
+    }
+
+    #[test]
+    fn a_run_that_did_not_finish_is_not_an_empty_list() {
+        assert_eq!(
+            reason(&read_outdated(None, "git|2.45.1|2.46.0|false\r\n", None)),
+            "Chocolatey did not finish looking for updates within 10 minutes"
+        );
+        assert_eq!(
+            reason(&read_outdated(Some(1), "", None)),
+            "Chocolatey ended with exit code 1"
+        );
+    }
+
+    #[test]
+    fn a_page_that_answers_for_the_source_is_not_an_empty_list() {
+        // Without an error, but not one installed package was found: a filter's or a sign-in page answered.
+        let nothing = "git|2.45.1|2.45.1|false\r\n7zip|24.8.0|24.8.0|false\r\n";
+        let scan = read_outdated(Some(0), nothing, Some(2));
+        assert!(scan.packages.is_empty());
+        assert!(reason(&scan).starts_with("None of the installed packages was found"));
+        // One package in no source is normal (one installed from a file, one taken down): the others were found.
+        assert_eq!(read_outdated(Some(0), nothing, Some(3)).answer, Answer::Complete);
+        // How many are installed could not be read: not known either.
+        assert!(matches!(
+            read_outdated(Some(0), nothing, None).answer,
+            Answer::Incomplete(_)
+        ));
+    }
+
+    #[test]
+    fn a_complete_scan() {
+        // Up to date: Chocolatey prints nothing.
+        assert_eq!(
+            read_outdated(Some(0), "", None),
+            OutdatedScan {
+                packages: vec![],
+                not_found: vec![],
+                answer: Answer::Complete
+            }
+        );
+        // Exit code 2 is "updates found" with Chocolatey's detailed exit codes on.
+        let scan = read_outdated(Some(2), "git|2.45.1|2.46.0|false\r\nold|1.0|1.0|false\r\n", None);
+        assert_eq!(scan.answer, Answer::Complete);
+        assert_eq!(
+            scan.packages.len(),
+            1,
+            "a package that was not found has no update: {scan:?}"
+        );
+        assert_eq!(scan.not_found, ["old"]);
+    }
+
+    #[test]
+    fn a_scan_names_the_packages_no_source_has() {
+        // One of two sources is a web page, without an error: only the package from the other one was found.
+        let out =
+            "git|2.45.1|2.45.1|false\r\n7zip|24.8.0|24.8.0|false\r\nourapp|1.0|1.1|false\r\nheld|3.0|3.0|true\r\n";
+        let scan = read_outdated(Some(0), out, Some(5));
+        assert_eq!(scan.answer, Answer::Complete);
+        assert_eq!(scan.packages.len(), 1);
+        // A pinned package has no update to keep: the agent offers none for it.
+        assert_eq!(scan.not_found, ["git", "7zip"]);
+        // They count among the reasons for an incomplete search as before.
+        assert_eq!(
+            read_outdated(Some(0), REFUSED_SOURCE, Some(2)).not_found,
+            ["git", "7zip"]
+        );
     }
 
     #[test]
@@ -757,6 +1167,16 @@ mod tests {
             ["uninstall", "git"]
         );
         assert!(uninstall_command(&p, choco, "git|x").is_err());
+
+        let from = std::path::Path::new(r"C:\Temp\ab12");
+        let cmd = record_command(&p, choco, "imageglass", "10.0.6.906", from).expect("cmd");
+        assert_eq!(cmd.args[..3], ["upgrade", "imageglass", "--version=10.0.6.906"]);
+        assert_eq!(
+            cmd.args[cmd.args.len() - 2..],
+            ["--skip-automation-scripts", r"--source=C:\Temp\ab12"]
+        );
+        assert!(record_command(&p, choco, "all", "1.0", from).is_err());
+        assert!(record_command(&p, choco, "imageglass", "1.0 --force", from).is_err());
 
         let cmd = upgrade_command(&p, choco, &["git".into(), "7zip".into()], false).expect("cmd");
         assert_eq!(cmd.args[..3], ["upgrade", "git", "7zip"]);
@@ -886,6 +1306,320 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A made-up Chocolatey folder with the items an installation has.
+    fn made_up_folder() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("kajigger-choco-{}", uuid::Uuid::new_v4().as_simple()));
+        for sub in ["bin", "helpers", "lib"] {
+            std::fs::create_dir_all(dir.join(sub)).expect("mkdir");
+        }
+        std::fs::write(dir.join("choco.exe"), b"MZ").expect("write");
+        std::fs::write(dir.join("bin").join("choco.exe"), b"MZ").expect("write");
+        dir
+    }
+
+    /// Judges a folder as [`check_folder`] does, by names: whatever is called `planted*` belongs to a user.
+    fn no_planted_items(root: &Path) -> std::io::Result<()> {
+        for entry in std::fs::read_dir(root)? {
+            let path = entry?.path();
+            if path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("planted"))
+            {
+                return Err(std::io::Error::other(format!(
+                    "{} can be changed by a user",
+                    path.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn chocolatey_is_used_only_when_everything_in_its_folder_passes() {
+        let dir = made_up_folder();
+        let program = |p: &Path| Ok(p.to_path_buf());
+        let found = locate_in(vec![dir.clone()], program, no_planted_items).expect("passes");
+        assert_eq!(found, Some(dir.join("choco.exe")));
+        // A file beside choco.exe counts like a folder of scripts, for the program in `bin` too.
+        std::fs::write(dir.join("planted.config"), b"x").expect("write");
+        let err = locate_in(vec![dir.clone()], program, no_planted_items).expect_err("refused");
+        assert!(err.to_string().contains("planted.config"), "{err}");
+        std::fs::remove_file(dir.join("choco.exe")).expect("remove");
+        assert!(locate_in(vec![dir.clone()], program, no_planted_items).is_err());
+        assert_eq!(folder_of(&dir.join("bin").join("choco.exe")), dir);
+        assert_eq!(folder_of(&dir.join("choco.exe")), dir);
+        // No Chocolatey at all is no error.
+        assert_eq!(
+            locate_in(vec![dir.join("lib")], program, no_planted_items).expect("ok"),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chocolatey_is_not_installed_into_a_folder_someone_prepared() {
+        let dir = made_up_folder();
+        let missing = dir.join("not-there");
+        assert!(check_before_install(std::slice::from_ref(&missing), |_| panic!("nothing to judge")).is_ok());
+        assert!(check_before_install(&[missing.clone(), dir.clone()], no_planted_items).is_ok());
+        std::fs::create_dir(dir.join("planted")).expect("mkdir");
+        let err = check_before_install(&[missing, dir.clone()], no_planted_items).expect_err("refused");
+        let text = err.to_string();
+        assert!(
+            text.contains("will not be installed into") && text.contains("planted"),
+            "{text}"
+        );
+        assert!(text.contains("then try again"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_refusal_says_how_to_repair_the_installation() {
+        let dir = made_up_folder();
+        let lib = dir.join("lib");
+        let owner = "its owner S-1-5-21-1-2-3-1001";
+        let refuse = |path: PathBuf, who: &'static str| {
+            move |_: &Path| Err::<(), _>(std::io::Error::from(ChangeableBy::new(&path, who.to_string())))
+        };
+        // An item in the folder gets the folder's rules.
+        let program = |p: &Path| Ok(p.to_path_buf());
+        let used = locate_in(vec![dir.clone()], program, refuse(lib.clone(), owner)).expect_err("refused");
+        let installed =
+            check_before_install(std::slice::from_ref(&dir), refuse(lib.clone(), owner)).expect_err("refused");
+        for text in [used.to_string(), installed.to_string()] {
+            let (item, owner) = (lib.display(), format!("{} can be changed by {owner}", lib.display()));
+            assert!(text.contains(&owner), "{text}");
+            let commands = format!(r#"icacls "{item}" /setowner "*S-1-5-32-544" /L, then icacls "{item}" /reset /L. "#);
+            assert!(text.contains(&commands), "{text}");
+            assert!(text.contains("If in doubt, remove it"), "{text}");
+        }
+        // Not the folder itself: the one above it may let every user add files, so it gets its own rules in one step.
+        let named = dir.join("the user's");
+        let text = repair_hint(&named, &ChangeableBy::new(&named, owner.to_string()).into());
+        let commands = format!(
+            r#"run in Windows PowerShell as administrator: icacls "{}" /setowner "*S-1-5-32-544" /L, then $a = New-Object "#,
+            named.display()
+        );
+        assert!(text.contains(&commands), "{text}");
+        let close = format!(
+            "(Get-Item -LiteralPath '{}').SetAccessControl($a). If in doubt",
+            named.display().to_string().replace("the user's", "the user''s")
+        );
+        assert!(text.contains(&close), "{text}");
+        assert!(!text.contains("/reset"), "{text}");
+        // Something above the folder, or another reason: no command for that.
+        let above = ChangeableBy::new(dir.parent().expect("parent"), "Users (S-1-5-32-545)".to_string());
+        for e in [above.into(), std::io::Error::other("is a link or junction")] {
+            assert_eq!(
+                repair_hint(&dir, &e),
+                "Have an administrator look at it, then try again"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Runs the commands of a repair text as they are, and calls `after` after each. `/setowner` needs an elevated prompt,
+    /// which a test may not have.
+    #[cfg(windows)]
+    fn run_repair(text: &str, mut after: impl FnMut(&str)) {
+        use std::os::windows::process::CommandExt;
+        let (_, rest) = text.split_once(" as administrator: ").expect("the commands");
+        let (commands, _) = rest.split_once(". If in doubt").expect("the end of the commands");
+        let commands: Vec<&str> = commands.split(", then ").collect();
+        assert!(commands.len() >= 2, "{text}");
+        for command in commands {
+            let run = if command.starts_with("icacls ") {
+                std::process::Command::new(crate::platform::system_program("cmd.exe"))
+                    .raw_arg(format!("/d /s /c \"{command}\""))
+                    .output()
+            } else {
+                std::process::Command::new(crate::platform::powershell_path())
+                    .args(["-NoProfile", "-NonInteractive", "-Command"])
+                    .arg(format!("$ErrorActionPreference = 'Stop'; {command}"))
+                    .output()
+            };
+            let out = run.expect("run");
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success() || command.contains("/setowner"),
+                "{command}: {said}"
+            );
+            after(command);
+        }
+    }
+
+    #[cfg(windows)]
+    fn rules_of(path: &Path) -> String {
+        let folder = crate::platform::win::open_as_itself(path).expect("open");
+        crate::platform::win::owner_and_dacl(&folder).expect("rules").1
+    }
+
+    #[cfg(windows)]
+    fn link(link: &Path, to: &Path) {
+        let out = std::process::Command::new(crate::platform::system_program("cmd.exe"))
+            .args(["/d", "/c", "mklink", "/J"])
+            .args([link, to])
+            .output()
+            .expect("mklink");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_repair_never_goes_through_a_link() {
+        use crate::platform::win::set_folder_rules;
+        let dir = made_up_folder();
+        // Another program's folder, closed to users, and one that takes its rules from the folder above.
+        let (closed, plain) = (dir.join("closed"), dir.join("plain"));
+        let everyone = "D:P(A;OICI;FA;;;WD)";
+        for folder in [&closed, &plain] {
+            std::fs::create_dir_all(folder.join("inside")).expect("mkdir");
+        }
+        // What is inside has rules of its own: going through a link would replace those.
+        for folder in [&closed, &closed.join("inside"), &plain.join("inside")] {
+            set_folder_rules(folder, everyone).expect("rules");
+        }
+        let folders = [
+            closed.clone(),
+            closed.join("inside"),
+            plain.clone(),
+            plain.join("inside"),
+        ];
+        let before: Vec<String> = folders.iter().map(|f| rules_of(f)).collect();
+        // Links to them in two items of the Chocolatey folder, and one item that is a link.
+        for item in ["helpers", "lib"] {
+            link(&dir.join(item).join("to-closed"), &closed);
+            link(&dir.join(item).join("to-plain"), &plain);
+        }
+        link(&dir.join("extensions"), &closed);
+        let someone = || "its owner S-1-5-21-1-2-3-1001".to_string();
+        for item in ["helpers", "lib", "extensions"] {
+            let text = repair_hint(&dir, &ChangeableBy::new(&dir.join(item), someone()).into());
+            run_repair(&text, |_| {});
+        }
+        // The folder itself: here `helpers` plays its part, because the two others are in the made-up one. Then a link does.
+        let root = dir.join("helpers");
+        for folder in [&root, &dir.join("extensions")] {
+            run_repair(
+                &repair_hint(folder, &ChangeableBy::new(folder, someone()).into()),
+                |_| {},
+            );
+        }
+        let after: Vec<String> = folders.iter().map(|f| rules_of(f)).collect();
+        assert_eq!(after, before, "the rules of a folder behind a link");
+        for made in [&root, &closed] {
+            set_folder_rules(made, everyone).expect("rules");
+        }
+        for made in [
+            "helpers/to-closed",
+            "helpers/to-plain",
+            "lib/to-closed",
+            "lib/to-plain",
+            "extensions",
+        ] {
+            let _ = std::fs::remove_dir(dir.join(made));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_repair_works_for_an_account_that_was_deleted() {
+        use crate::platform::win::{dir_sddl, set_folder_rules};
+        // No computer has this account, so Windows finds no name for it, as for one that was deleted.
+        let gone = "S-1-5-21-1111111111-2222222222-3333333333-1001";
+        let dir = made_up_folder();
+        let with_gone = format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;{gone})(A;OICI;0x1200a9;;;BU)");
+        let sorted = |sddl: &str| {
+            let mut entries: Vec<String> = sddl.split('(').skip(1).map(str::to_string).collect();
+            entries.sort();
+            entries
+        };
+        for folder in [&dir, &dir.join("lib")] {
+            set_folder_rules(folder, &with_gone).expect("rules");
+            assert!(rules_of(folder).contains(gone));
+            run_repair(
+                &repair_hint(&dir, &ChangeableBy::new(folder, gone.to_string()).into()),
+                |_| {},
+            );
+            let now = rules_of(folder);
+            assert!(!now.contains(gone), "{now}");
+            if folder == &dir {
+                // Exactly what the agent gives a new one.
+                assert!(now.starts_with("D:P"), "{now}");
+                assert_eq!(sorted(&now), sorted(dir_sddl(crate::platform::DirAcl::PublicRead)));
+            }
+        }
+        set_folder_rules(&dir, "D:P(A;OICI;FA;;;WD)").expect("rules");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_repair_of_the_folder_opens_nothing_in_between() {
+        use crate::platform::win::set_folder_rules;
+        // The folder above lets everyone add files and passes that down, as `%ProgramData%` does.
+        let everyone = "D:P(A;OICI;FA;;;WD)";
+        let above = made_up_folder();
+        set_folder_rules(&above, everyone).expect("rules");
+        let root = above.join("the user's chocolatey");
+        let folders = [root.clone(), root.join("extensions"), root.join("extensions").join("x")];
+        std::fs::create_dir_all(&folders[2]).expect("mkdir");
+        let open = |folder: &PathBuf| rules_of(folder).contains(";;;WD)");
+        assert!(folders.iter().all(open), "open at first");
+        let someone = "its owner S-1-5-21-1-2-3-1001".to_string();
+        let text = repair_hint(&root, &ChangeableBy::new(&root, someone).into());
+        run_repair(&text, |_| {});
+        assert!(!folders.iter().any(open), "closed, with what is inside");
+        // The same again on the closed folder: no command opens anything on its way.
+        run_repair(&text, |command| {
+            for folder in &folders {
+                assert!(!open(folder), "{} is open after {command}", folder.display());
+            }
+        });
+        for made in &folders {
+            set_folder_rules(made, everyone).expect("rules");
+        }
+        let _ = std::fs::remove_dir_all(&above);
+    }
+
+    #[test]
+    fn the_installer_is_told_its_folders() {
+        let c = installer_command(Path::new("i.ps1"), "p".into(), Path::new("t"), Path::new("c"));
+        let value = |k: &str| c.env.iter().find(|(name, _)| name == k).map(|(_, v)| v.as_str());
+        assert_eq!(
+            [value("PATH"), value("TEMP"), value("TMP")],
+            [Some("p"), Some("t"), Some("t")]
+        );
+        assert_eq!(value("ChocolateyInstall"), Some("c"));
+        assert!(c.tied, "it does not go on without the agent");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_any_user_could_have_made_is_refused() {
+        // Its folder above is one an ordinary user can change, as this test's own temporary folder is.
+        let dir = made_up_folder();
+        assert!(check_folder(&dir).is_err());
+        assert!(check_before_install(std::slice::from_ref(&dir), check_folder).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_items_in_the_folder_count_too() {
+        // The Windows folder itself passes, but every user may add files to one of the folders in it (Temp).
+        let system_file = crate::platform::system_program("kernel32.dll");
+        let windows = system_file
+            .ancestors()
+            .nth(2)
+            .expect("the Windows folder")
+            .to_path_buf();
+        crate::platform::check_trusted_folder(&windows).expect("the folder itself passes");
+        assert!(check_folder(&windows).is_err());
+        assert!(check_before_install(&[windows], check_folder).is_err());
+    }
+
     #[cfg(windows)]
     #[test]
     fn a_choco_exe_any_user_could_have_planted_is_refused() {
@@ -895,6 +1629,11 @@ mod tests {
         std::fs::write(dir.join("choco.exe"), b"MZ").expect("write");
         let err = first_trusted([dir.join("choco.exe")], crate::platform::trusted_program_path).expect_err("refused");
         assert!(err.to_string().contains("not an administrator"), "{err}");
+        // The check says which file or folder it was, which the repair needs.
+        let exe = dir.join("choco.exe");
+        let refused = crate::platform::trusted_program_path(&exe).expect_err("refused");
+        let found = ChangeableBy::of(&refused).expect("names what was refused");
+        assert!(exe.starts_with(&found.path), "{}", found.path.display());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

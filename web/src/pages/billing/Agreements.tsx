@@ -12,6 +12,7 @@ import { useCanEdit, useInvalidate, useScope } from "@/lib/scope";
 import { clientColumn, fmtDay, RowMenu } from "@/pages/psa/common";
 import { ClientSelect } from "@/pages/psa/pickers";
 import { useWorkTypes } from "@/pages/psa/time";
+import { endDateFor, endNote, neverRan } from "./agreementEnd";
 import { describeMethod, invoiceLabel, todayInput, useBillingSettings, useClientBilling, type InvoiceStatus } from "./common";
 import { fmtMoney } from "./money";
 
@@ -21,6 +22,8 @@ type Agreement = {
   frequency: "monthly" | "quarterly" | "annual"; next_bill_on: string | null; last_billed_on: string | null; auto_send: boolean; autopay: boolean;
   covers_time: boolean; covered_work_type_ids: number[]; included_minutes: number | null; notes: string | null;
   device_count: number; contact_count: number; period_amount: number; invoice_count: number;
+  invoiced_through: string | null; // the last day that an invoice covers
+  still_covering: boolean; // ended early with a later end date: not billed, but covers labor until then
   items?: (Omit<Item, "quantity" | "unit_price"> & { quantity: number; unit_price: number })[];
   usage?: { period_start: string; period_end: string; included_minutes: number | null; covered_minutes: number; billable_minutes: number };
   invoices?: { id: number; number: string; status: string; issue_date: string; total: number }[];
@@ -66,6 +69,9 @@ function AgreementEditor({ open, onClose, agreement, clientId, onSaved }: { open
   const savedMethod = client.data?.autopay_method ?? null;
   const mailReady = useBillingSettings().data?.mail_configured;
   const set = (p: Partial<Form>) => setForm({ ...form, ...p });
+  const saved = agreement && { status: agreement.status, ends_on: agreement.ends_on ? dateInput(agreement.ends_on) : "", invoiced_through: agreement.invoiced_through ? dateInput(agreement.invoiced_through) : "" };
+  const setStatus = (status: Form["status"]) => set({ status, ends_on: endDateFor(status, saved, form, todayInput()) });
+  const ending = endNote(saved, form, todayInput(), fmtDay);
   const setItem = (i: number, p: Partial<Item>) => set({ items: form.items.map((it, j) => (j === i ? { ...it, ...p } : it)) });
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -99,8 +105,8 @@ function AgreementEditor({ open, onClose, agreement, clientId, onSaved }: { open
         <div className="grid gap-3.5 sm:grid-cols-2">
           <Field label="Client" required><ClientSelect value={form.client_id} onChange={(v) => set({ client_id: v })} disabled={!!agreement} /></Field>
           <Field label="Name" required><Input value={form.name} onChange={(e) => set({ name: e.target.value })} /></Field>
-          <Field label="Status" help="Only active agreements are billed and cover labor. Draft is for one still being set up; Ended stops billing for good.">
-            <Select value={form.status} onChange={(e) => set({ status: e.target.value as Form["status"] })}>
+          <Field label="Status" help="Only active agreements are billed. Draft is for one still being set up. Ended stops billing for good.">
+            <Select value={form.status} onChange={(e) => setStatus(e.target.value as Form["status"])}>
               <option value="active">Active</option><option value="draft">Draft (not billed)</option><option value="ended">Ended</option>
             </Select>
           </Field>
@@ -110,7 +116,9 @@ function AgreementEditor({ open, onClose, agreement, clientId, onSaved }: { open
             </Select>
           </Field>
           <Field label="Starts"><Input type="date" value={form.starts_on} onChange={(e) => set({ starts_on: e.target.value })} /></Field>
-          <Field label="Ends" help="Leave empty to keep billing until you end the agreement."><Input type="date" value={form.ends_on} onChange={(e) => set({ ends_on: e.target.value })} /></Field>
+          <Field label="Ends" help="Leave empty to keep billing until you end the agreement." hint={ending && <span className={ending.warn ? "text-amber-700" : undefined}>{ending.text}</span>}>
+            <Input type="date" value={form.ends_on} disabled={neverRan(saved, form, todayInput())} onChange={(e) => set({ ends_on: e.target.value })} />
+          </Field>
           {agreement && <Field label="Next invoice" help="The date the next period's invoice is created. Change it to skip or repeat a period."><Input type="date" value={form.next_bill_on} onChange={(e) => set({ next_bill_on: e.target.value })} /></Field>}
         </div>
 
@@ -234,6 +242,7 @@ function AgreementDetail({ id, onEdit, onClose }: { id: number; onEdit: (a: Agre
           <Badge tone={statusTone[a.status]}>{statusLabel[a.status]}</Badge>
           <span>{freqLabel[a.frequency]} from {fmtDay(a.starts_on)}{a.ends_on ? ` to ${fmtDay(a.ends_on)}` : ""}</span>
           {a.next_bill_on && a.status === "active" && <span>· next invoice {fmtDay(a.next_bill_on)}</span>}
+          {a.still_covering && a.ends_on && <span className="text-amber-700">· no longer billed, but covers labor through {fmtDay(a.ends_on)}</span>}
         </div>
         <Card title={`Next invoice${preview.data ? `: ${preview.data.period}` : ""}`} help="Before tax, at today's device and contact counts. Time beyond the included hours is not on it: it stays in Unbilled work and is billed by the hour." pad={false}>
           {preview.error ? <div className="p-4"><ErrorNote error={preview.error} /></div> : preview.isLoading ? <Loading /> : previewItems.length === 0 ? (
@@ -284,7 +293,7 @@ function AgreementDetail({ id, onEdit, onClose }: { id: number; onEdit: (a: Agre
   );
 }
 
-type AgreementSummary = { total: number; active_count: number; monthly_amount: number };
+type AgreementSummary = { total: number; active_count: number; still_covering_count: number; monthly_amount: number };
 
 export default function Agreements() {
   const scope = useScope();
@@ -292,7 +301,8 @@ export default function Agreements() {
   const { toast, confirm } = useFeedback();
   const canEdit = useCanEdit("billing.edit");
   const currency = useBillingSettings().data?.currency ?? "usd";
-  const list = useList<Agreement>("/billing/agreements", scope.query);
+  const [onlyCovering, setOnlyCovering] = useState(false);
+  const list = useList<Agreement>("/billing/agreements", { ...scope.query, ...(onlyCovering ? { still_covering: 1 } : {}) });
   // Headline numbers for every agreement in view, not only this page.
   const summary = useQuery({ queryKey: ["list", "/billing/agreements", "summary", scope.clientId ?? 0], queryFn: () => api.get<AgreementSummary>("/billing/agreements", { ...scope.query, limit: 1 }) });
   const [viewing, setViewing] = useState<number | null>(null);
@@ -316,6 +326,7 @@ export default function Agreements() {
         <div className="min-w-0">
           <span className="flex min-w-0 items-center gap-2"><span className="truncate font-medium text-ink-900">{a.name}</span>{a.status !== "active" && <Badge tone={statusTone[a.status]}>{statusLabel[a.status]}</Badge>}</span>
           <span className="block text-[12px] text-ink-500 xl:hidden">{freqLabel[a.frequency]}</span>
+          {a.still_covering && a.ends_on && <span className="block text-[12px] text-amber-700">No longer billed, but covers labor through {fmtDay(a.ends_on)}</span>}
         </div>
       ),
     },
@@ -338,14 +349,21 @@ export default function Agreements() {
         title={<span className="inline-flex items-center gap-1.5">Agreements<HelpTip label="About agreements">A client's contract, billed each period: flat fees, a price per managed device or per contact, and the ticket time it covers. For the same fixed lines on a schedule, use a recurring invoice.</HelpTip></span>}
         subtitle={s && s.total > 0 ? `${plural(s.active_count, "active agreement")} · about ${fmtMoney(s.monthly_amount, currency)} a month` : <ScopeNote />}
         actions={newButton} />
+      {s && (s.still_covering_count > 0 || onlyCovering) && (
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50 px-4 py-2.5 text-[13px] text-amber-900">
+          <span>{s.still_covering_count === 0 ? "No ended agreement covers labor anymore."
+            : `${plural(s.still_covering_count, "ended agreement")} ${s.still_covering_count === 1 ? "is no longer billed, but covers labor until its end date" : "are no longer billed, but cover labor until their end dates"}. If that is not what you want, edit the end date.`}</span>
+          <Button size="sm" onClick={() => setOnlyCovering(!onlyCovering)}>{onlyCovering ? "Show all agreements" : s.still_covering_count === 1 ? "Show it" : "Show them"}</Button>
+        </div>
+      )}
       <DataTable
         columns={columns}
         list={list}
         onRowClick={(a) => setViewing(a.id)}
         searchPlaceholder={scope.clientId ? "Search agreements…" : "Search agreements or clients…"}
         empty={
-          <EmptyState icon={FileSignature} title={list.q ? "No agreements match" : "No agreements yet"} action={!list.q ? newButton || undefined : undefined}>
-            {list.q ? "Try a different search." : "Agreements bill a client every period: a flat fee, a price per managed device or per contact, and the labor they cover."}
+          <EmptyState icon={FileSignature} title={list.q || onlyCovering ? "No agreements match" : "No agreements yet"} action={!list.q && !onlyCovering ? newButton || undefined : undefined}>
+            {list.q ? "Try a different search." : onlyCovering ? "Show all agreements to see the others." : "Agreements bill a client every period: a flat fee, a price per managed device or per contact, and the labor they cover."}
           </EmptyState>
         }
       />

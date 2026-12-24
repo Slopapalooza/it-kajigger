@@ -20,18 +20,22 @@ type module struct {
 	a          *app.App
 	started    time.Time // when this process started; offline time is not counted from before it
 	hub        *hub
+	claims     claimConns // agents that wait for a technician to confirm their computer (enroll_claims.go)
 	policies   *policyCache
 	remote     remoteState
 	transfers  remoteTransfers // file transfer requests waiting for the agent (remote_transfer.go)
 	signing    signingState
 	reportAuth remoteReportAuthState
 	ghost      *ghostState
+	unsent     unsentJobs // jobs that have to go back in the queue (jobs.go)
 	// guestLimits are the guest API's rate limits (remote_guest_public.go).
 	guestLimits guestLimiter
 	// supportLimits are remote support's limits on wrong codes (remote_support_public.go).
 	supportLimits supportLimiter
 	// sealer signs ITKJ Remote Support again when the support address changes (remote_support_seal.go).
 	sealer supportSealer
+	// bitlocker is what the sweep of bitlocker parts remembers between passes (configurations_bitlocker.go).
+	bitlocker bitlockerSweep
 }
 
 var (
@@ -58,12 +62,16 @@ func Mount(pub, priv chi.Router, a *app.App) {
 			defer cancel()
 			m.sealStoredScriptSecrets(ctx)
 		}()
+		go m.loadPolicyTemplates()
 	}
 	admin := priv.With(auth.RequireAdmin)
 	h := httpx.H
 
 	admin.Delete("/rmm/recovery-keys/{id}", h(m.deleteRecoveryKey))
+	admin.Delete("/rmm/devices/{id}/admin-passwords/{pid}", h(m.deleteAdminPassword))
+	admin.Delete("/rmm/admin-passwords/{pid}", h(m.deleteAdminPassword))
 	m.mountRestoreRoutes(admin)
+	admin.Put("/rmm/compliance/settings", h(m.putComplianceSettings))
 	admin.Put("/rmm/choco/business", h(m.putChocoBusiness))
 	admin.Put("/rmm/choco/business/license", h(m.putChocoLicense))
 	admin.Delete("/rmm/choco/business/license", h(m.deleteChocoLicense))
@@ -82,6 +90,9 @@ func Mount(pub, priv chi.Router, a *app.App) {
 			r.Post("/devices/{id}/"+verb, h(m.deviceVerb(verb)))
 		}
 		r.Delete("/devices/{id}/maintenance", h(m.deviceVerb("maintenance")))
+		for _, decision := range []string{"accept", "reject", "separate"} {
+			r.Post("/devices/{id}/claims/{cid}/"+decision, h(m.decideClaim(decision)))
+		}
 		r.Post("/devices/{id}/run", h(m.runOnDevice))
 		r.Get("/devices/{id}/software", h(m.deviceSoftware))
 		r.Post("/devices/{id}/software/replace", h(m.replaceSoftware))
@@ -122,6 +133,19 @@ func Mount(pub, priv chi.Router, a *app.App) {
 		r.Get("/devices/{id}/library", h(m.deviceLibrary))
 		r.Get("/it-folder", h(m.getITFolder))
 
+		// Configurations (configurations.go, configurations_agent.go, configurations_devices.go)
+		r.With(m.withPolicyCatalog).Route("/configurations", m.mountConfigurations)
+		r.Route("/policy-templates", m.mountPolicyTemplates)
+		r.Get("/configuration-templates", h(m.listConfigurationTemplates))
+		r.Get("/compliance/summary", h(m.complianceSummary))
+		r.Get("/compliance/devices", h(m.complianceDevices))
+		r.Get("/compliance/settings", h(m.getComplianceSettings))
+		r.Get("/devices/{id}/compliance", h(m.deviceCompliance))
+		r.Put("/devices/{id}/compliance/{check}/exception", h(m.putComplianceException))
+		r.Delete("/devices/{id}/compliance/{check}/exception", h(m.deleteComplianceException))
+		r.Get("/devices/{id}/configurations", h(m.deviceConfigurations))
+		m.mountAdminPasswords(r)
+
 		// Policies
 		r.Get("/policies", h(m.listPolicies))
 		r.Post("/policies", h(m.savePolicy))
@@ -129,6 +153,7 @@ func Mount(pub, priv chi.Router, a *app.App) {
 		r.Patch("/policies/{id}", h(m.savePolicy))
 		r.Delete("/policies/{id}", h(m.deletePolicy))
 		r.Post("/policies/{id}/duplicate", h(m.duplicatePolicy))
+		r.Post("/policies/{id}/refresh", h(m.refreshPolicyDevices))
 		m.mountFolders(r)
 
 		// Monitoring
@@ -257,11 +282,13 @@ func MountAgent(r chi.Router, a *app.App) {
 			for _, c := range m.hub.all() {
 				c.close()
 			}
+			m.claims.closeWhere(func(*claimConn) bool { return true })
 		}
 	})
 	r.Post("/enroll", httpx.H(m.enroll))
 	r.Get("/ws", m.agentSocket)
 	r.Get("/whoami", httpx.H(m.agentWhoami))
+	r.Post("/uninstalled", httpx.H(m.agentUninstalled))
 	r.Post("/tickets", httpx.H(m.agentTicket))
 	r.Get("/download/{component}", httpx.H(m.agentDownload))
 	r.Get("/library/{version}", httpx.H(m.agentLibraryDownload))

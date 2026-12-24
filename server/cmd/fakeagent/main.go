@@ -8,6 +8,10 @@
 // -remote-fail, always fails to arm so the failure path can be seen in the UI; -remote-silent names one
 // that never answers at all, which the server gives up on after 30 seconds.
 //
+// The simulated devices keep their keys in the file -keys names, so the next run connects as the same devices. A device
+// whose key is gone enrolls without proof and waits for a technician to accept it (section 1.1), as a reinstalled
+// computer does; -forget-keys shows that.
+//
 // Code signing (section 10): the simulated devices log the publishers the server tells them to accept, and
 // whether an offered build is marked signed. They verify nothing and never touch a certificate store.
 package main
@@ -16,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -23,6 +28,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -44,6 +50,8 @@ type agent struct {
 	p      profile
 	id     int64
 	key    string
+	proof  string // the key it had before, offered at the next enrollment
+	keys   *keyFile
 
 	mu        sync.Mutex
 	ws        *websocket.Conn
@@ -115,6 +123,8 @@ func main() {
 	beat := flag.Duration("heartbeat", 20*time.Second, "heartbeat interval")
 	remoteFail := flag.String("remote-fail", "WS-102", "device (name without the prefix) whose ITKJ Remote module fails to arm; empty for none")
 	remoteSilent := flag.String("remote-silent", "", "device (name without the prefix) that never answers a request to arm; empty for none")
+	keysPath := flag.String("keys", defaultKeysPath(), "file the simulated devices keep their keys in; empty to keep none")
+	forget := flag.Bool("forget-keys", false, "start without the kept keys, as computers that were reset do")
 	failUpdate := flag.String("fail-update", "", "simulate a failed, rolled back agent update when this version is offered")
 	flag.Parse()
 	failUpdateVersion = *failUpdate
@@ -126,11 +136,15 @@ func main() {
 	case *token != "":
 		cred = map[string]any{"token": *token}
 	}
+	keys, err := openKeys(*keysPath, *forget)
+	if err != nil {
+		log.Fatalf("read the kept keys: %v", err)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	var wg sync.WaitGroup
 	for i, p := range fleet(*prefix, *count) {
-		a := &agent{server: strings.TrimRight(*server, "/"), p: p, diskFree: 0.25 + rand.Float64()*0.5, cpu: 5 + rand.Float64()*20}
+		a := &agent{server: strings.TrimRight(*server, "/"), p: p, keys: keys, diskFree: 0.25 + rand.Float64()*0.5, cpu: 5 + rand.Float64()*20}
 		if p.trait == "lowdisk" {
 			a.diskFree = 0.04
 		}
@@ -176,14 +190,84 @@ func fleet(prefix string, n int) []profile {
 	return out
 }
 
+// keyFile holds the simulated devices' keys between runs, by server and device name.
+type keyFile struct {
+	mu   sync.Mutex
+	path string // empty: kept in memory only
+	keys map[string]savedKey
+}
+
+type savedKey struct {
+	DeviceID int64  `json:"device_id"`
+	Key      string `json:"key"`
+}
+
+func defaultKeysPath() string {
+	dir, err := os.UserCacheDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(dir, "kajigger-fakeagent", "keys.json")
+}
+
+func openKeys(path string, forget bool) (*keyFile, error) {
+	f := &keyFile{path: path, keys: map[string]savedKey{}}
+	if path == "" {
+		return f, nil
+	}
+	b, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return f, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(b, &f.keys); err != nil {
+		return nil, err
+	}
+	if forget {
+		f.keys = map[string]savedKey{}
+	}
+	return f, nil
+}
+
+func (f *keyFile) get(name string) savedKey {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.keys[name]
+}
+
+func (f *keyFile) put(name string, k savedKey) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.keys[name] = k
+	if f.path == "" {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(f.path), 0o700); err != nil {
+		return err
+	}
+	b, _ := json.MarshalIndent(f.keys, "", "  ")
+	return os.WriteFile(f.path, b, 0o600)
+}
+
+func (a *agent) keyName() string { return a.server + " " + a.p.name }
+
 func (a *agent) run(ctx context.Context, cred map[string]any, beat time.Duration) {
+	kept := a.keys.get(a.keyName())
+	a.id, a.key = kept.DeviceID, kept.Key
 	for ctx.Err() == nil {
-		if err := a.enroll(ctx, cred); err != nil {
-			log.Printf("%s: enroll: %v", a.p.name, err)
-			sleep(ctx, 10*time.Second)
-			continue
+		if a.key == "" {
+			if err := a.enroll(ctx, cred); err != nil {
+				log.Printf("%s: enroll: %v", a.p.name, err)
+				sleep(ctx, 10*time.Second)
+				continue
+			}
 		}
 		err := a.session(ctx, beat)
+		if errors.Is(err, errUnknownDevice) {
+			a.key, a.proof = "", a.key // enroll again, with the old key as the proof
+		}
 		if ctx.Err() == nil {
 			log.Printf("%s: session ended: %v", a.p.name, err)
 			sleep(ctx, 5*time.Second)
@@ -205,6 +289,9 @@ func (a *agent) enroll(ctx context.Context, cred map[string]any) error {
 	for k, v := range cred {
 		fields[k] = v
 	}
+	if a.proof != "" {
+		fields["previous_key"] = a.proof
+	}
 	body, _ := json.Marshal(fields)
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, a.server+"/agent/v1/enroll", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
@@ -216,6 +303,7 @@ func (a *agent) enroll(ctx context.Context, cred map[string]any) error {
 	var out struct {
 		DeviceID  int64  `json:"device_id"`
 		DeviceKey string `json:"device_key"`
+		Claim     bool   `json:"claim"`
 		Error     string `json:"error"`
 	}
 	_ = json.NewDecoder(res.Body).Decode(&out)
@@ -223,7 +311,12 @@ func (a *agent) enroll(ctx context.Context, cred map[string]any) error {
 		return fmt.Errorf("HTTP %d: %s", res.StatusCode, out.Error)
 	}
 	a.id, a.key = out.DeviceID, out.DeviceKey
-	return nil
+	if out.Claim {
+		log.Printf("%s: the server knows device %d already; a technician has to accept this one on its page", a.p.name, a.id)
+	} else {
+		a.proof = ""
+	}
+	return a.keys.put(a.keyName(), savedKey{DeviceID: a.id, Key: a.key})
 }
 
 func serial(name string) string {
@@ -241,11 +334,17 @@ func (a *agent) send(ctx context.Context, v any) error {
 	return a.ws.Write(ctx, websocket.MessageText, b)
 }
 
+// errUnknownDevice: the server does not take the key.
+var errUnknownDevice = errors.New("the server does not know this device's key")
+
 func (a *agent) session(ctx context.Context, beat time.Duration) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	wsURL := "ws" + strings.TrimPrefix(a.server, "http") + "/agent/v1/ws"
-	ws, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": {"Bearer " + a.key}}})
+	ws, res, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": {"Bearer " + a.key}}})
+	if res != nil && res.StatusCode == http.StatusUnauthorized {
+		return errUnknownDevice
+	}
 	if err != nil {
 		return err
 	}
@@ -263,12 +362,16 @@ func (a *agent) session(ctx context.Context, beat time.Duration) error {
 		a.sendInventory(ctx)
 		t := time.NewTicker(beat)
 		defer t.Stop()
+		inventory := time.NewTicker(time.Hour) // the default policy's interval; without it the antivirus report gets overdue
+		defer inventory.Stop()
 		for {
 			_ = a.send(ctx, a.heartbeat())
 			select {
 			case <-ctx.Done():
 				return
 			case <-t.C:
+			case <-inventory.C:
+				a.sendInventory(ctx)
 			}
 		}
 	}()
@@ -496,7 +599,8 @@ func (a *agent) sendInventory(ctx context.Context) {
 			a.missing = a.missing[1:]
 		}
 	}
-	inv("patches", map[string]any{"scanned_at": time.Now().UTC(), "missing": a.missing, "recently_installed": []any{}})
+	complete := map[string]any{"state": "complete", "error": nil}
+	inv("patches", map[string]any{"scanned_at": time.Now().UTC(), "scans": map[string]any{"os": complete, "software": complete}, "missing": a.missing, "recently_installed": []any{}})
 	rt := a.p.trait != "avoff"
 	age := 0.4
 	if a.p.trait == "avoff" {

@@ -524,7 +524,7 @@ func TestBitLockerFleet(t *testing.T) {
 	if st != 200 || sum["blocked"] != float64(2) || len(sum["reasons"].([]any)) != 2 {
 		t.Errorf("summary with servers: %d %v", st, sum)
 	}
-	for _, bad := range []string{"role=admin", "device_type=tablet", "online=maybe", "reason=TPM!"} {
+	for _, bad := range []string{"role=admin", "device_type=phone", "online=maybe", "reason=TPM!"} {
 		if st, _ := get("/bitlocker/devices?view=blocked&" + bad); st != 400 {
 			t.Errorf("%s: got %d, want 400", bad, st)
 		}

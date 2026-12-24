@@ -9,6 +9,8 @@ export type User = {
 };
 export type AuthStatus = {
   needs_setup: boolean; user: User | null; company_name: string | null;
+  /** The server was set up before but has no accounts now: its first-run page opens again only on the server. */
+  setup_closed?: boolean;
   /** The company logo's address, "" when none is uploaded. */
   logo_url?: string;
   sso?: { enabled: boolean; label: string; password_login: "all" | "admins" };

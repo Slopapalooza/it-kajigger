@@ -5,7 +5,8 @@ import { BrowserRouter, Navigate, Outlet, Route, Routes, useLocation, useNavigat
 import "./app.css";
 import { CustomerFacing, FeedbackProvider, Loading } from "./components/ui";
 import AppShell from "./layout/AppShell";
-import { ApiError } from "./lib/api";
+import { watchActivity } from "./lib/activity";
+import { api, ApiError } from "./lib/api";
 import { shouldLoadNewBuild } from "./lib/build";
 import { useAuthStatus, useMode, useScope } from "./lib/scope";
 import { msp } from "./components/MspOnly";
@@ -48,6 +49,7 @@ function RequireAuth({ children }: { children: ReactNode }) {
     window.addEventListener("kj:unauthorized", onUnauthorized);
     return () => window.removeEventListener("kj:unauthorized", onUnauthorized);
   }, [location.pathname, location.search]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => watchActivity(() => void api.get("/auth/status").catch(() => undefined)), []);
   if (status.isLoading) return <div className="pt-24"><Loading /></div>;
   if (status.data?.needs_setup) return <Navigate to="/setup" replace />;
   if (!status.data?.user) return <SignedOut from={location.pathname + location.search} />;
