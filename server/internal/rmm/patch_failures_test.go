@@ -227,3 +227,36 @@ func TestValidFailedSeverity(t *testing.T) {
 		}
 	}
 }
+
+// A download that changed and an installer the package does not contain get plain words, also from agents that cannot do
+// anything about them; the agent's own reason wins.
+func TestChocoFileProblems(t *testing.T) {
+	const changed = "GoogleChrome v160.0.8195.45 [Approved]\r\n" +
+		"Error - hashes do not match. Actual value was '530D3DEB'.\r\n" +
+		`ERROR: Checksum for 'C:\ProgramData\ITKJ\Temp\0a1b2c3d\chocolatey\GoogleChrome\160.0.8195.45\googlechromestandaloneenterprise64.msi' did not meet 'd5659ce5' for checksum type 'sha256'.` + "\r\n" +
+		"The upgrade of GoogleChrome was NOT successful.\r\n"
+	const missing = "paint.net v5.2.1 [Approved]\r\n" +
+		`ERROR: Running ["C:\WINDOWS\System32\msiexec.exe" /i "C:\ProgramData\chocolatey\lib\paint.net\tools\paint.net.5.2.1.winmsi.x64.msi" /qn /norestart /l*v "C:\ProgramData\ITKJ\Temp\0a1b2c3d\chocolatey\paint.net.5.2.1.MsiInstall.log"] was not successful. Exit code was '1619'. Exit code indicates the following: MSI could not be found` + "\r\n" +
+		"The upgrade of paint.net was NOT successful.\r\n"
+	const list = "\r\nChocolatey upgraded 0/2 packages. 2 packages failed.\r\n\r\nFailures\r\n" +
+		` - GoogleChrome (exited -1) - Error while running 'C:\ProgramData\chocolatey\lib\GoogleChrome\tools\chocolateyInstall.ps1'.` + "\r\n See log for details.\r\n" +
+		` - paint.net (exited 1619) - Error while running 'C:\ProgramData\chocolatey\lib\paint.net\tools\ChocolateyInstall.ps1'.` + "\r\n See log for details.\r\n"
+	got := chocoUpgradeFailures(changed + missing + list)
+	if len(got) != 2 || got["googlechrome"] != chocoChecksumReason || got["paint.net"] != chocoNoInstallerReason {
+		t.Errorf("from Chocolatey's output: %v", got)
+	}
+	if got := softwareFailureReason("GoogleChrome", "failed", "exit code -1", changed, "0.1.46"); got != chocoChecksumReason {
+		t.Errorf("an install: %q", got)
+	}
+	// The agent installed one of them and explains the other.
+	fixed := changed + missing + list + "Package problem: GoogleChrome: the file it downloads has changed, and nobody signed the new file\r\n" +
+		chocoAgainLine + "paint.net\r\n The upgrade of paint.net was successful.\r\n"
+	got = chocoUpgradeFailures(fixed)
+	if len(got) != 1 || got["googlechrome"] != "The file it downloads has changed, and nobody signed the new file" {
+		t.Errorf("with the agent's lines: %v", got)
+	}
+	// Another exit code of Windows Installer keeps Chocolatey's own words.
+	if got := chocoAppProblems(strings.ReplaceAll(missing, "'1619'", "'1603'")); len(got) != 0 {
+		t.Errorf("exit code 1603: %v", got)
+	}
+}

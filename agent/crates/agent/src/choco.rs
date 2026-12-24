@@ -721,8 +721,8 @@ pub fn upgrade_command(
         .merged())
 }
 
-/// Checks the downloaded installer before it runs: it must carry a valid
-/// Authenticode signature from Chocolatey Software.
+/// Reads a file's Authenticode signature: Chocolatey's own installer must carry a valid one from Chocolatey Software
+/// before it runs, and a changed download one from its publisher ([`crate::choco_files`]).
 const VERIFY_SCRIPT: &str = r#"
 $sig = Get-AuthenticodeSignature -LiteralPath $env:KJ_FILE
 $subject = ''
@@ -730,9 +730,21 @@ if ($sig.SignerCertificate) { $subject = [string]$sig.SignerCertificate.Subject 
 @{ status = [string]$sig.Status; subject = $subject } | ConvertTo-Json -Compress
 "#;
 
+/// What a file's signature says: its status, and the signer's name.
+#[derive(Debug, serde::Deserialize)]
+pub struct Signature {
+    pub status: String,
+    pub subject: String,
+}
+
+pub async fn signature_of(file: &Path) -> Result<Signature> {
+    let name = file.to_string_lossy().into_owned();
+    crate::ps::run_json(VERIFY_SCRIPT, &[("KJ_FILE", name)], Duration::from_secs(120)).await
+}
+
 /// The value of one attribute (`O`, `CN`) of a distinguished name as .NET prints it
 /// (`CN="Chocolatey Software, Inc", O="Chocolatey Software, Inc", L=Topeka, S=Kansas, C=US`).
-fn dn_attribute(subject: &str, name: &str) -> Option<String> {
+pub fn dn_attribute(subject: &str, name: &str) -> Option<String> {
     let mut parts = Vec::new();
     let (mut current, mut quoted) = (String::new(), false);
     for c in subject.chars() {
@@ -834,17 +846,7 @@ pub async fn bootstrap_command(
         .await
         .context("could not store the Chocolatey installer")?;
 
-    #[derive(serde::Deserialize)]
-    struct Signature {
-        status: String,
-        subject: String,
-    }
-    let verified: Result<Signature> = crate::ps::run_json(
-        VERIFY_SCRIPT,
-        &[("KJ_FILE", path.to_string_lossy().into_owned())],
-        Duration::from_secs(120),
-    )
-    .await;
+    let verified = signature_of(&path).await;
     let trusted = match &verified {
         Ok(sig) => signature_is_trusted(&sig.status, &sig.subject),
         Err(_) => false,

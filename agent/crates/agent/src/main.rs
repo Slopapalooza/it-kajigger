@@ -7,6 +7,7 @@ mod backoff;
 mod bitlocker;
 mod choco;
 mod choco_apps;
+mod choco_files;
 mod choco_first;
 mod choco_setup;
 mod cli;

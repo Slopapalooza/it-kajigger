@@ -106,15 +106,36 @@ const (
 	chocoBlockedError = "Chocolatey is blocked on this device: "
 )
 
-// chocoAppLine is what agent 0.1.46 and later write for a package that installs a Windows app (MSIX) when the agent could
-// not put the app in place for all users, or could not remove the program it replaces: "Windows app package:
-// imageglass: <reason>". Chocolatey itself only says that the package's script failed.
-var chocoAppLine = regexp.MustCompile(`(?m)^Windows app package: ([A-Za-z0-9][A-Za-z0-9._-]*): ([^\r\n]+)`)
+// chocoAppLine is what the agent writes for a package it looked at itself after Chocolatey failed it, which only says that
+// the package's script failed: "Windows app package: imageglass: <reason>" (agent 0.1.46 and later) when it could not put
+// the package's app in place for all users, or could not remove the program it replaces, and "Package problem: zoom:
+// <reason>" (agent 0.1.47 and later) for the file a package installs from.
+var chocoAppLine = regexp.MustCompile(`(?m)^(?:Windows app package|Package problem): ([A-Za-z0-9][A-Za-z0-9._-]*): ([^\r\n]+)`)
 
-// chocoAppProblems reads the chocoAppLine reasons of a Chocolatey run, keyed in lower case; the last one for a package
-// counts.
+// What Chocolatey prints when a download's checksum is not the one the package names, and when Windows Installer cannot
+// open a package's installer. The folder in the path names the package.
+var (
+	chocoChecksum    = regexp.MustCompile(`(?m)Checksum for '[^'\r\n]*[\\/]([A-Za-z0-9][A-Za-z0-9._-]*)[\\/][^'\\/\r\n]+[\\/][^'\\/\r\n]+' did not meet '`)
+	chocoNoInstaller = regexp.MustCompile(`(?m)Running \[[^\r\n]*[\\/]lib[\\/]([A-Za-z0-9][A-Za-z0-9._-]*)[\\/][^\r\n]*\] was not successful\. Exit code was '1619'`)
+)
+
+const (
+	chocoChecksumReason = "The file it downloads has changed since the package was made (its checksum is different). This usually means a newer " +
+		"version is out and the package has not followed yet: the update works again once it has."
+	chocoNoInstallerReason = "Windows Installer could not open the package's installer (1619). Usually the package is broken: its script looks for " +
+		"a file the package does not contain. A new version of the package has to fix that."
+)
+
+// chocoAppProblems reads why packages of a Chocolatey run failed, keyed in lower case, where more is known than that their
+// script failed: the agent's chocoAppLine reasons (the last one for a package counts), else what Chocolatey's output shows.
 func chocoAppProblems(output string) map[string]string {
 	out := map[string]string{}
+	for _, mm := range chocoChecksum.FindAllStringSubmatch(output, -1) {
+		out[strings.ToLower(mm[1])] = chocoChecksumReason
+	}
+	for _, mm := range chocoNoInstaller.FindAllStringSubmatch(output, -1) {
+		out[strings.ToLower(mm[1])] = chocoNoInstallerReason
+	}
 	for _, mm := range chocoAppLine.FindAllStringSubmatch(output, -1) {
 		reason := []rune(strings.TrimSpace(mm[2]))
 		if len(reason) == 0 {

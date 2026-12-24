@@ -14,6 +14,7 @@ use super::output::Outcome;
 use super::{JobCtx, JobResult};
 use crate::choco;
 use crate::choco_apps;
+use crate::choco_files;
 use crate::choco_first;
 use crate::proc::{Command, Ended};
 use crate::safety::SystemChange;
@@ -169,6 +170,9 @@ pub const AGAIN_LINE: &str = "Running Chocolatey again for the packages it refus
 /// The start of the line that says why a package's Windows app is not (fully) in place, before `<package>: <reason>`.
 /// The server shows the reason for that package (docs/agent-protocol.md, section 3).
 pub const APP_LINE: &str = "Windows app package: ";
+/// The start of the line that says why a package failed, where the agent knows more than Chocolatey said, before
+/// `<package>: <reason>` ([`choco_files`]). The server shows the reason, as for [`APP_LINE`].
+pub const PACKAGE_LINE: &str = "Package problem: ";
 /// The start of a job's error when the packages that block Chocolatey could not be put back in step.
 pub const BLOCKED_ERROR: &str = "Chocolatey is blocked on this device: ";
 
@@ -204,10 +208,11 @@ fn repair_packages(pairs: &[choco::OutOfStep], done: &[String]) -> Vec<String> {
     out
 }
 
-/// What became of the packages of a run that failed because they install a Windows app ([`choco_apps`]).
+/// What became of the packages of a run that failed because they install a Windows app ([`choco_apps`]), or because of the
+/// file they install from ([`choco_files`]).
 #[derive(Default)]
 struct Apps {
-    /// Packages whose app is in place now, and recorded by Chocolatey.
+    /// Packages that are in place now, and recorded by Chocolatey.
     fixed: Vec<String>,
     /// `<package>: <reason>` for each one that is not, or not fully.
     problems: Vec<String>,
@@ -216,8 +221,14 @@ struct Apps {
 
 impl Apps {
     fn problem(&mut self, ctx: &JobCtx, package: &str, reason: String) {
+        self.note(ctx, APP_LINE, package, reason);
+    }
+    fn package_problem(&mut self, ctx: &JobCtx, package: &str, reason: String) {
+        self.note(ctx, PACKAGE_LINE, package, reason);
+    }
+    fn note(&mut self, ctx: &JobCtx, line: &str, package: &str, reason: String) {
         let text = format!("{package}: {}", reason.replace(['\r', '\n'], " "));
-        ctx.reporter.line(&format!("{APP_LINE}{text}"));
+        ctx.reporter.line(&format!("{line}{text}"));
         self.problems.push(text);
     }
     fn is_fixed(&self, package: &str) -> bool {
@@ -294,7 +305,140 @@ async fn install_apps(
     Ok(apps)
 }
 
-/// Has Chocolatey record a package whose app the agent installed. The package file is the one Chocolatey downloaded: a
+/// Installs the packages a run failed because of the file they install from, where that is safe ([`choco_files`] says when
+/// and why), and explains the ones it leaves. `own` is the package the job is about, which `again` installs; `None` when
+/// `again` takes any package.
+#[allow(clippy::too_many_arguments)]
+async fn fix_files(
+    ctx: &JobCtx,
+    permit: &SystemChange,
+    choco: &std::path::Path,
+    failures: &[choco::Failure],
+    output: &str,
+    own: Option<&str>,
+    again: &impl Fn(&[String]) -> anyhow::Result<Command>,
+    apps: &mut Apps,
+) -> Result<(), JobResult> {
+    let root = choco::folder_of(choco);
+    for package in failures.iter().filter(|f| !f.out_of_step).map(|f| f.package.as_str()) {
+        let Some(versions) = choco_apps::versions(output, package) else {
+            continue;
+        };
+        if let Some(changed) = choco_files::changed(output, package) {
+            let found = match choco_files::accept(&changed, root, package, versions.installed.clone()).await {
+                Ok(f) => f,
+                Err(why) => {
+                    apps.package_problem(
+                        ctx,
+                        package,
+                        format!(
+                            "the file it downloads has changed since the package was made, and {why}. This usually means \
+                             a newer version is out and the package has not followed yet: the update works again once it has"
+                        ),
+                    );
+                    continue;
+                }
+            };
+            ctx.reporter.line("");
+            ctx.reporter.line(&format!(
+                "{package} downloads a file that has changed since the package was made. The new file carries a valid \
+                 signature of its publisher, {}, so the agent installs that one.",
+                found.signer
+            ));
+            ctx.reporter.line(&format!("{AGAIN_LINE}{package}"));
+            let names = [package.to_string()];
+            let cmd = match own {
+                Some(p) if !p.eq_ignore_ascii_case(package) => choco::upgrade_command(permit, choco, &names, false),
+                _ => again(&names),
+            };
+            let cmd = cmd.map(|c| c.args(choco_files::checksum_options(&found.sha256)));
+            let (outcome, _) = run_choco_kept(ctx, cmd).await?;
+            apps.reboot |= reboot_required(&outcome);
+            match outcome.status {
+                JobStatus::Success => apps.fixed.push(package.to_string()),
+                JobStatus::Failed => {
+                    let why = outcome.error.unwrap_or_else(|| "Chocolatey failed".to_string());
+                    apps.package_problem(
+                        ctx,
+                        package,
+                        format!("its publisher's new file did not install either: {why}"),
+                    );
+                }
+                _ => return Err(JobResult::done(outcome)),
+            }
+            continue;
+        }
+        let Some(missing) = choco_files::missing(output, root, package) else {
+            continue;
+        };
+        let Some(folder) = choco_apps::failed_folder(root, package, &versions.tried) else {
+            continue;
+        };
+        let broken = "the package is broken: its script looks for an installer the package does not contain";
+        let file = match choco_files::find_installer(&folder, &missing) {
+            Ok(Some(f)) => f,
+            Ok(None) => continue,
+            Err(why) => {
+                apps.package_problem(
+                    ctx,
+                    package,
+                    format!("{broken}, and {why}. A new version of the package has to fix that"),
+                );
+                continue;
+            }
+        };
+        #[cfg(windows)]
+        let system_dir = crate::platform::win::system_dir();
+        #[cfg(not(windows))]
+        let system_dir = PathBuf::from(r"C:\Windows\System32");
+        ctx.reporter.line("");
+        ctx.reporter.line(&format!(
+            "The script of {package} looks for {}, which the package does not contain. The agent installs the installer it \
+             does contain: {}.",
+            missing.place.display(),
+            file.file_name().unwrap_or_default().to_string_lossy()
+        ));
+        let cmd = match choco_files::msi_command(permit, &system_dir, &file, &missing.options) {
+            Ok(c) => c,
+            Err(e) => {
+                apps.package_problem(ctx, package, format!("{broken}, and {e:#}"));
+                continue;
+            }
+        };
+        match ctx.run_process(cmd).await {
+            Ok(Ended::Exited(0)) => {}
+            Ok(Ended::Exited(code)) if REBOOT_EXIT_CODES.contains(&code) => apps.reboot = true,
+            Ok(Ended::Exited(code)) => {
+                apps.package_problem(
+                    ctx,
+                    package,
+                    format!("{broken}, and the one it contains ended with exit code {code}"),
+                );
+                continue;
+            }
+            Ok(ended) => return Err(JobResult::done(Outcome::from_ended(ended)).refresh(&[Section::Software])),
+            Err(e) => {
+                apps.package_problem(
+                    ctx,
+                    package,
+                    format!("{broken}, and the one it contains could not be started: {e}"),
+                );
+                continue;
+            }
+        }
+        match record_app(ctx, permit, choco, package, &versions.tried, &folder).await? {
+            Ok(()) => apps.fixed.push(package.to_string()),
+            Err(why) => apps.package_problem(
+                ctx,
+                package,
+                format!("it is installed, but Chocolatey did not record that: {why}"),
+            ),
+        }
+    }
+    Ok(())
+}
+
+/// Has Chocolatey record a package the agent installed itself. The package file is the one Chocolatey downloaded: a
 /// copy, because Chocolatey clears the folder it is in when it works on the package again.
 async fn record_app(
     ctx: &JobCtx,
@@ -436,8 +580,9 @@ fn with_problems(outcome: Outcome, failures: &[choco::Failure], problems: &[Stri
     }
 }
 
-/// Runs a Chocolatey install or upgrade (`first`), putting packages back in step when they block it, and installing the
-/// Windows apps Chocolatey could not ([`install_apps`]).
+/// Runs a Chocolatey install or upgrade (`first`), putting packages back in step when they block it, and installing what
+/// Chocolatey could not: Windows apps ([`install_apps`]), and packages with a wrong installer file ([`fix_files`]). `own`
+/// is the one package of an install job.
 ///
 /// Chocolatey 2 refuses to install or update anything on a device while two installed packages are out of step
 /// ([`choco::OutOfStep`]), whichever packages the job is about. The way out it names is updating those packages: so
@@ -448,6 +593,7 @@ async fn run_choco_in_step(
     ctx: &JobCtx,
     permit: &SystemChange,
     choco: &std::path::Path,
+    own: Option<&str>,
     first: anyhow::Result<Command>,
     again: impl Fn(&[String]) -> anyhow::Result<Command>,
 ) -> JobResult {
@@ -476,10 +622,13 @@ async fn run_choco_in_step(
             return finish(outcome, failed_besides, reboot);
         }
         let mut failures = choco::parse_failures(&text);
-        let apps = match install_apps(ctx, permit, choco, &failures, &text).await {
+        let mut apps = match install_apps(ctx, permit, choco, &failures, &text).await {
             Ok(a) => a,
             Err(r) => return r,
         };
+        if let Err(r) = fix_files(ctx, permit, choco, &failures, &text, own, &again, &mut apps).await {
+            return r;
+        }
         reboot |= apps.reboot;
         failures.retain(|f| !apps.is_fixed(&f.package));
         if failures.is_empty() && !apps.fixed.is_empty() {
@@ -582,7 +731,7 @@ pub async fn install(ctx: &JobCtx, permit: &SystemChange) -> JobResult {
             payload.params.as_deref(),
         )
     };
-    run_choco_in_step(ctx, permit, &choco, install(&[]), install)
+    run_choco_in_step(ctx, permit, &choco, Some(&payload.package), install(&[]), install)
         .await
         .refresh(&[Section::Software])
 }
@@ -646,6 +795,7 @@ pub async fn upgrade(ctx: &JobCtx, permit: &SystemChange) -> JobResult {
         ctx,
         permit,
         &choco,
+        None,
         choco::upgrade_command(permit, &choco, &payload.packages, payload.all),
         |refused| choco::upgrade_command(permit, &choco, refused, false),
     )
@@ -820,7 +970,7 @@ pub async fn replace(ctx: &JobCtx, permit: &SystemChange) -> JobResult {
             choco::install_command(permit, &choco, &payload.package, None, None)
         }
     };
-    let installed = run_choco_in_step(ctx, permit, &choco, install(&[]), install).await;
+    let installed = run_choco_in_step(ctx, permit, &choco, Some(&payload.package), install(&[]), install).await;
     let mut outcome = installed.outcome;
     let reboot = done.reboot
         || outcome
