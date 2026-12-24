@@ -26,7 +26,7 @@ zeroize = "1.9"
 
 [target.'cfg(windows)'.dependencies]
 windows-core = "0.61"
-windows = { version = "0.61", features = [
+windows = { version = "0.101", features = [
   "Win32_Foundation",
   "Win32_Graphics_Gdi",
   "Win32_Security",
@@ -47,7 +47,7 @@ windows = { version = "0.61", features = [
 
 [target.'cfg(windows)'.dev-dependencies]
 # Unit tests create a private named pipe to check the I/O deadlines.
-windows = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_Pipes"] }
+windows = { version = "0.101", features = ["Win32_Storage_FileSystem", "Win32_System_Pipes"] }
 
 [build-dependencies]
 winresource = "0.1"
