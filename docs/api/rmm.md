@@ -1711,6 +1711,14 @@ a `files.cancel` without a valid `op_id`. It waits up to five minutes for `files
 recorded with the counts it was confirmed with (`Delete folder C:\Old and everything in it (3 files, 1 folders, 0
 links, 12 bytes)`). `files.download` and `files.upload` are refused there: they use the routes below.
 
+What takes up the space on a drive goes through `/call` too: `files.scan`, `files.scan_status`, `files.scan_list`,
+`files.scan_largest`, `files.scan_places`, `files.scan_cancel`, and the changes `files.empty` and
+`files.remove_profile` (protocol section 11.4, "Disk space" to "User profiles"). They need an agent with the
+capability `ghost_files_scan`: the workspace's `files_scan_supported` says whether the device has it, and the calls
+answer 409 `AgentTooOld` when it does not. A scan runs on the device and is polled with `files.scan_status`; the server
+keeps none of it. When the device no longer has the scan, the answer is `failed` with `result.gone` true. `files.empty` is recorded with the folder and the age it was given,
+`files.remove_profile` with the folder and the user's SID.
+
 | Method | Path | Body / notes |
 |---|---|---|
 | POST | `/rmm/ghost/{wid}/files/downloads` | `{path, purpose?}`. `purpose: "view"` opens the file for the text editor: the same transfer, audited as `Opened <path> in the text editor (...)` rather than `Downloaded`. The agent opens the file, with every check of a content read, and holds it for a minute. -> `{status: "ok", transfer_id, path, name, size, modified, href, expires_in}`, or the agent's answer `{status: "refused" \| "failed", error}`. |

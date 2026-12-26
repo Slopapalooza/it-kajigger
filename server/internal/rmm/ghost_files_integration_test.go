@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -28,6 +29,7 @@ import (
 // refused before anything is sent, a download streams with flow control and is audited with its SHA-256, its link
 // works once, an upload streams no more than the window ahead of the agent, is checked against what the agent
 // staged, and moves into place as a recorded change; size limits, missing expectations, and an old agent are refused.
+// Disk space scans are reads, and emptying a temporary folder and removing a user's profile are recorded changes.
 func TestGhostFileTransfers(t *testing.T) {
 	requireTestDB(t)
 	ctx := context.Background()
@@ -101,7 +103,8 @@ func TestGhostFileTransfers(t *testing.T) {
 	asJSON := func(v any) io.Reader { raw, _ := json.Marshal(v); return bytes.NewReader(raw) }
 
 	c := &agentConn{deviceID: deviceID, clientID: clientID, approved: true, version: "0.1.32",
-		caps: map[string]bool{"ghost": true, ghostFilesCap: true, ghostFilesTreeCap: true}, send: make(chan []byte, 256), done: make(chan struct{})}
+		caps: map[string]bool{"ghost": true, ghostFilesCap: true, ghostFilesTreeCap: true, ghostFilesScanCap: true},
+		send: make(chan []byte, 256), done: make(chan struct{})}
 	m.hub.add(c)
 	// next waits for the next frame of a type pushed to the agent.
 	next := func(kind string) map[string]any {
@@ -454,6 +457,77 @@ func TestGhostFileTransfers(t *testing.T) {
 		t.Error("a copy must be audited")
 	}
 
+	// Disk space: what the server checks never reaches the agent, looking at a scan is a read, and emptying is a change.
+	seenAt := "2026-12-26T14:02:11.0412345Z"
+	for _, bad := range []map[string]any{
+		{"operation": "files.scan", "params": map[string]any{"path": `\\server\share`}},
+		{"operation": "files.scan_list", "params": map[string]any{"path": `C:\`}},
+		{"operation": "files.scan_places", "params": map[string]any{"scan_id": "../x"}},
+		{"operation": "files.empty", "params": map[string]any{"path": `C:\Windows\Temp`, "seen_at": seenAt}},
+		{"operation": "files.empty", "params": map[string]any{"path": `C:\Windows\Temp`, "older_than_hours": 24}},
+		{"operation": "files.remove_profile", "params": map[string]any{"path": `C:\Users\sam`, "sid": "BWL\\sam"}},
+		{"operation": "files.remove_profile", "params": map[string]any{"path": `C:\Users\sam`, "sid": nil, "last_used": "yesterday"}},
+	} {
+		if st, res := call("POST", base+"/call", bad); st != 400 {
+			t.Errorf("%v: %d %v", bad, st, res)
+		}
+	}
+	if !quiet("ghost_call") {
+		t.Fatal("a refused disk space operation reached the agent")
+	}
+	var recorded int
+	mustDo(t, a.DB.QueryRow(ctx, `select count(*) from ghost_operations where device_id = $1 and operation in ('files.empty', 'files.remove_profile')`, deviceID).Scan(&recorded))
+	if recorded != 0 {
+		t.Errorf("a refused change must not be recorded: %d", recorded)
+	}
+	done = async("POST", base+"/call", asJSON(map[string]any{"operation": "files.scan_list", "params": map[string]any{"scan_id": "s-1"}}))
+	if f = next("ghost_call"); f["operation"] != "files.scan_list" || f["op_id"] != nil {
+		t.Fatalf("scan_list frame: %v", f)
+	}
+	answer(f, "ok", map[string]any{"scan_id": "s-1", "items": []any{}})
+	<-done
+	done = async("POST", base+"/call", asJSON(map[string]any{"operation": "files.empty",
+		"params": map[string]any{"path": `C:\Windows\Temp`, "older_than_hours": 24, "seen_at": seenAt}, "expect": map[string]any{"kind": "folder"}}))
+	f = next("ghost_call")
+	if p, _ := f["params"].(map[string]any); f["op_id"] == nil || p["older_than_hours"] != float64(24) || p["seen_at"] != seenAt {
+		t.Fatalf("empty frame: %v", f)
+	}
+	answer(f, "ok", map[string]any{"path": `C:\Windows\Temp`, "place": "windows_temp", "newer_count": 5, "failed_count": 2, "left_count": 1})
+	if rec := <-done; rec.Code != 200 || !strings.Contains(rec.Body.String(), `"ok"`) {
+		t.Errorf("emptying: %d %s", rec.Code, rec.Body)
+	}
+	line = `Empty C:\Windows\Temp, except what changed in the last 24 hours`
+	mustDo(t, a.DB.QueryRow(ctx, `select status from ghost_operations where device_id = $1 and operation = 'files.empty' and summary = $2`,
+		deviceID, line).Scan(&status))
+	if status != "ok" || !audited("ghost_change", line) {
+		t.Errorf("emptying must be recorded and audited: %q", status)
+	}
+	var message string
+	mustDo(t, a.DB.QueryRow(ctx, `select message from activities where device_id = $1 and kind = 'ghost.change' and strpos(message, $2) > 0`,
+		deviceID, line).Scan(&message))
+	if !strings.Contains(message, "done. Left because they are in use or protected: 3") {
+		t.Errorf("the activity must say what was left: %q", message)
+	}
+
+	// Removing a user's profile is a change that names whose it is.
+	sid := "S-1-5-21-3091827364-1573920486-904216773-1764"
+	done = async("POST", base+"/call", asJSON(map[string]any{"operation": "files.remove_profile",
+		"params": map[string]any{"path": `C:\Users\sam`, "sid": sid, "last_used": seenAt}, "expect": map[string]any{"kind": "folder"}}))
+	f = next("ghost_call")
+	if p, _ := f["params"].(map[string]any); f["op_id"] == nil || p["sid"] != sid || p["last_used"] != seenAt {
+		t.Fatalf("remove_profile frame: %v", f)
+	}
+	answer(f, "ok", map[string]any{"path": `C:\Users\sam`, "sid": sid, "failed_count": 0, "left_count": 0})
+	if rec := <-done; rec.Code != 200 || !strings.Contains(rec.Body.String(), `"ok"`) {
+		t.Errorf("removing a profile: %d %s", rec.Code, rec.Body)
+	}
+	line = `Remove the user profile C:\Users\sam (` + sid + `) and everything in it`
+	mustDo(t, a.DB.QueryRow(ctx, `select status from ghost_operations where device_id = $1 and operation = 'files.remove_profile' and summary = $2`,
+		deviceID, line).Scan(&status))
+	if status != "ok" || !audited("ghost_change", line) {
+		t.Errorf("removing a profile must be recorded and audited: %q", status)
+	}
+
 	// The text editor: opening is audited as such, and a save must name the content it replaces.
 	text := []byte("hello")
 	done = async("POST", base+"/files/downloads", asJSON(map[string]any{"path": `C:\Tools\notes.txt`, "purpose": "view"}))
@@ -514,6 +588,18 @@ func TestGhostFileTransfers(t *testing.T) {
 	}
 	if rec := <-put; rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "workspace closed") {
 		t.Errorf("an upload when the workspace closes: %d %s", rec.Code, rec.Body)
+	}
+
+	// An agent without the disk space scan is told so before anything is sent.
+	c.caps = map[string]bool{"ghost": true, ghostFilesCap: true, ghostFilesTreeCap: true}
+	for op, params := range map[string]string{"files.scan": `{"path":"C:\\"}`, "files.scan_status": `{}`,
+		"files.empty":          `{"path":"C:\\Windows\\Temp","older_than_hours":24,"seen_at":"` + seenAt + `"}`,
+		"files.remove_profile": `{"path":"C:\\Users\\sam","sid":null,"last_used":null}`} {
+		_, err := m.filesCall(ctx, &ghostWorkspace{ID: wid, DeviceID: deviceID}, op, json.RawMessage(params))
+		var he *httpx.Error
+		if !errors.As(err, &he) || he.Code != "AgentTooOld" {
+			t.Errorf("%s on an agent without ghost_files_scan: %v", op, err)
+		}
 	}
 
 	// An agent with the Files panel but without whole-folder operations is told so before anything is sent.

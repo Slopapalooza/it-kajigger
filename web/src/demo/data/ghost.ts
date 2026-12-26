@@ -13,6 +13,7 @@ import {
 import { closeTerm, startTerm, termInput, termOutput, type Term } from "./ghost-shell";
 import { describeRegistry, registryChange, registryRead, registryRefusal, REGISTRY_CHANGES } from "./ghost-registry";
 import { describeFiles, filesChange, filesRead, filesRefusal, FILES_CHANGES, startDownload, startUpload, stageUpload, takeDownload } from "./ghost-files";
+import { describeEmpty, dropScan, emptyLeft, emptyPlace, isSpaceRead, spaceRead, spaceRefusal } from "./ghost-space";
 
 type Panel = "events" | "services" | "printers" | "processes" | "registry" | "files";
 type WsRow = {
@@ -67,7 +68,7 @@ function view(w: WsRow) {
     ticket_id: w.ticket_id, ticket_number: t?.number ?? null, ticket_subject: t?.subject ?? null, purpose: w.purpose, read: w.read, write: w.write,
     terminal: switches.terminal ? w.terminal : null, state: w.state, error: null, generation: w.generation, expires_at: iso(w.expires)!,
     seconds_left: Math.max(0, Math.floor((w.expires - Date.now()) / 1000)), created_at: iso(w.created)!, ready_at: iso(w.created + 1200), closed_at: iso(w.closed),
-    close_reason: w.close_reason, closed_by_name: w.closed_by ? userName(w.closed_by) : null, online: d.online, user_context: true, files_supported: true, files_tree_supported: true, is_mine: w.user_id === ME,
+    close_reason: w.close_reason, closed_by_name: w.closed_by ? userName(w.closed_by) : null, online: d.online, user_context: true, files_supported: true, files_tree_supported: true, files_scan_supported: true, is_mine: w.user_id === ME,
   };
 }
 
@@ -92,6 +93,7 @@ function logActivity(d: DemoDevice, kind: string, severity: string, message: str
 
 function close(w: WsRow, reason: string, by: number | null) {
   Object.assign(w, { state: "closed", closed: Date.now(), close_reason: reason, closed_by: by });
+  dropScan(w.id);
   for (const t of terms.values()) if (t.wsId === w.id) closeTerm(t, "closed", "The workspace ended, so the terminal stopped.");
 }
 
@@ -113,7 +115,7 @@ function describe(op: string, params: Record<string, any>, expect: Record<string
     }
     case "printers.restart_spooler": return "Restart the print spooler";
     case "processes.kill": return `End process ${params.pid}${expect?.name ? ` (${expect.name})` : ""}`;
-    default: return op.startsWith("registry.") ? describeRegistry(op, params, expect) : op.startsWith("files.") ? describeFiles(op, params, expect) : op;
+    default: return op.startsWith("registry.") ? describeRegistry(op, params, expect) : op === "files.empty" ? describeEmpty(params) : op.startsWith("files.") ? describeFiles(op, params, expect) : op;
   }
 }
 
@@ -123,6 +125,7 @@ const isChange = (op: string) => ["services.control", "printers.job_control", "p
 /** The change itself, after the check that the state is still what the technician saw. */
 function change(d: DemoDevice, op: string, p: Record<string, any>, expect: Record<string, any> | null, run?: { wsId: number; opId: string }): Outcome | Promise<Outcome> {
   if (op.startsWith("registry.")) return registryChange(d, op, p, expect);
+  if (op === "files.empty") return emptyPlace(d, p, expect, run);
   if (op.startsWith("files.")) return filesChange(d, op, p, expect, run);
   const h = hostFor(d);
   if (op === "services.control") {
@@ -194,11 +197,12 @@ async function call(c: Ctx) {
   if (!w.read.includes(panel)) throw new DemoError(403, `the ${panel} panel is not allowed in this workspace`, "PolicyDenied");
   if (!switches.host_tools) throw new DemoError(409, "an administrator has turned Ghost Shell off", "PolicyDenied");
   // Paths the agent would refuse, and transfers, never reach the device through /call.
-  if (panel === "files") filesRefusal(op, params);
+  if (panel === "files") (isSpaceRead(op) || op === "files.empty" ? spaceRefusal : filesRefusal)(op, params);
   if (!isChange(op)) {
     // Reading the event log takes the agent a moment; the rest is quick.
     await wait(op.startsWith("events.") ? 250 + Math.random() * 350 : 120 + Math.random() * 200);
     if (panel === "registry") return { ...(await registryRead(d, w.id, op, params)), op_id: null };
+    if (isSpaceRead(op)) return { ...spaceRead(d, op, params, w.id), op_id: null };
     if (panel === "files") return { ...(await filesRead(d, op, params, w.id)), op_id: null };
     return { ...read(d, op, params), op_id: null };
   }
@@ -221,7 +225,7 @@ async function record(w: WsRow, d: DemoDevice, op: string, params: Record<string
   Object.assign(row, { status: res.status, error: res.error, result: res.result, finished_at: new Date().toISOString() });
   const words: Record<string, string> = { ok: "done", stale: "not changed: the state had moved on", refused: "refused", failed: "failed" };
   const severity: Record<string, string> = { ok: "success", stale: "warning", refused: "warning", failed: "error" };
-  logActivity(d, "ghost.change", severity[res.status]!, `Ghost Shell: ${summary} (${userName(ME)}): ${words[res.status]}${res.error && res.status !== "ok" ? `. ${res.error}` : ""}`);
+  logActivity(d, "ghost.change", severity[res.status]!, `Ghost Shell: ${summary} (${userName(ME)}): ${words[res.status]}${res.error && res.status !== "ok" ? `. ${res.error}` : ""}${op === "files.empty" && res.status === "ok" ? emptyLeft(res.result) : ""}`);
   return { status: res.status, error: res.error, result: res.result, op_id: row.op_id };
 }
 

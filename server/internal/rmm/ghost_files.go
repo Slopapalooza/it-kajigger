@@ -11,6 +11,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,16 +30,20 @@ import (
 // chunk at a time, and are never stored on the server. Each one is audited with the SHA-256 of what moved.
 
 const (
-	ghostFilesCap     = "ghost_files" // agents 0.1.32 and later
+	ghostFilesCap = "ghost_files" // agents 0.1.32 and later
 	// ghostFilesTreeCap: whole folders (files.summary, recursive files.delete), copies, moves, and their jobs.
 	ghostFilesTreeCap = "ghost_files_tree"
-	fileTransferMax   = 256 << 20     // the agent's limit, both ways
-	fileChunkBytes    = 192 << 10     // the most a ghost_file data frame carries
-	fileWindow        = 8             // chunks in flight beyond the last acknowledgment
+	// ghostFilesScanCap: the disk space scan (files.scan*), files.empty, and files.remove_profile.
+	ghostFilesScanCap = "ghost_files_scan"
+	fileTransferMax   = 256 << 20 // the agent's limit, both ways
+	fileChunkBytes    = 192 << 10 // the most a ghost_file data frame carries
+	fileWindow        = 8         // chunks in flight beyond the last acknowledgment
 	fileDownloadValid = 60 * time.Second
 	fileIdle          = 60 * time.Second // no frame for this long ends a transfer
 	fileStageWait     = 2 * time.Minute  // the agent flushes the staged file before it says so
 	fileHashWait      = 5 * time.Minute  // files.hash and files.properties read a whole file
+	fileScanWait      = 60 * time.Second // files.scan_list and files.scan_largest: a folder with 100,000 entries on a slow disk
+	fileEmptyMaxHours = 8760             // files.empty: the oldest an item may have to be, a year
 	fileTransfersEach = 8                // transfers one technician may have open at once
 	fileMaxPath       = 32767
 )
@@ -263,7 +268,8 @@ func (m *module) filesCall(ctx context.Context, ws *ghostWorkspace, operation st
 	if operation == "files.download" || operation == "files.upload" {
 		return 0, httpx.BadRequest("downloads and uploads go through the file transfer routes")
 	}
-	if _, err := m.filesConn(ctx, ws); err != nil {
+	c, err := m.filesConn(ctx, ws)
+	if err != nil {
 		return 0, err
 	}
 	var p struct {
@@ -282,11 +288,11 @@ func (m *module) filesCall(ctx context.Context, ws *ghostWorkspace, operation st
 		Recursive bool `json:"recursive"`
 	}
 	_ = json.Unmarshal(params, &recursive)
-	if needsFilesTree(operation, recursive.Recursive) {
-		if c := m.hub.get(ws.DeviceID); c == nil || !c.caps[ghostFilesTreeCap] {
-			return 0, &httpx.Error{Status: http.StatusConflict, Code: "AgentTooOld",
-				Message: "copying, moving, and deleting whole folders need a newer agent on this device (0.1.35 or later)"}
-		}
+	if err := filesAgentCan(c.caps, operation, recursive.Recursive); err != nil {
+		return 0, err
+	}
+	if needsFilesScan(operation) {
+		return filesScanCall(operation, params)
 	}
 	switch operation {
 	case "files.jobs":
@@ -326,6 +332,20 @@ func (m *module) filesCall(ctx context.Context, ws *ghostWorkspace, operation st
 	return 0, nil
 }
 
+// filesAgentCan refuses an operation whose capability the device's agent did not announce.
+func filesAgentCan(caps map[string]bool, operation string, recursive bool) error {
+	var why string
+	switch {
+	case needsFilesTree(operation, recursive) && !caps[ghostFilesTreeCap]:
+		why = "copying, moving, and deleting whole folders need a newer agent on this device (0.1.35 or later)"
+	case needsFilesScan(operation) && !caps[ghostFilesScanCap]:
+		why = "measuring disk space, emptying temporary folders, and removing user profiles need a newer agent on this device (later than 0.1.47)"
+	default:
+		return nil
+	}
+	return &httpx.Error{Status: http.StatusConflict, Code: "AgentTooOld", Message: why}
+}
+
 // needsFilesTree reports whether an operation needs an agent with ghost_files_tree: older agents with the Files panel
 // would refuse it, or (a recursive delete) read it as a plain delete.
 func needsFilesTree(operation string, recursive bool) bool {
@@ -338,12 +358,90 @@ func needsFilesTree(operation string, recursive bool) bool {
 	return false
 }
 
+// needsFilesScan reports whether an operation needs an agent with ghost_files_scan.
+func needsFilesScan(operation string) bool {
+	switch operation {
+	case "files.scan", "files.scan_status", "files.scan_list", "files.scan_largest", "files.scan_places", "files.scan_cancel",
+		"files.empty", "files.remove_profile":
+		return true
+	}
+	return false
+}
+
+// filesScanCall checks a disk space operation and says how long to wait for a read. Which folders files.empty takes,
+// how old their items must be at least, and which profiles can be removed is the agent's decision.
+func filesScanCall(operation string, params json.RawMessage) (time.Duration, error) {
+	var p struct {
+		Path           *string         `json:"path"`
+		ScanID         *string         `json:"scan_id"`
+		OlderThanHours json.RawMessage `json:"older_than_hours"`
+		SeenAt         *string         `json:"seen_at"`
+		SID            *string         `json:"sid"`
+		LastUsed       *string         `json:"last_used"`
+	}
+	if len(params) > 0 {
+		if err := json.Unmarshal(params, &p); err != nil {
+			return 0, httpx.BadRequest("parameters must be a JSON object")
+		}
+	}
+	switch operation {
+	case "files.scan_list", "files.scan_largest", "files.scan_places", "files.scan_cancel":
+		if p.ScanID == nil || !validOpID(*p.ScanID) {
+			return 0, httpx.BadRequest("say which scan it is about (scan_id)")
+		}
+	}
+	switch operation {
+	case "files.scan", "files.empty", "files.remove_profile":
+		if p.Path == nil {
+			return 0, httpx.BadRequest("a path is needed")
+		}
+		if err := checkLocalPath(*p.Path); err != nil {
+			return 0, err
+		}
+	case "files.scan_list", "files.scan_largest":
+		// Without a path it is the scan's own folder.
+		if p.Path != nil {
+			if err := checkLocalPath(*p.Path); err != nil {
+				return 0, err
+			}
+		}
+		return fileScanWait, nil
+	}
+	if operation == "files.empty" {
+		// Read as text: a number in quotes or with a fraction is not one the agent takes.
+		if hours, err := strconv.Atoi(string(p.OlderThanHours)); err != nil || hours < 0 || hours > fileEmptyMaxHours {
+			return 0, httpx.BadRequest(fmt.Sprintf("say how old an item must be to go, in whole hours from 0 to %d (older_than_hours)", fileEmptyMaxHours))
+		}
+		if p.SeenAt == nil {
+			return 0, httpx.BadRequest("say when the numbers were read (seen_at)")
+		}
+		if _, err := time.Parse(time.RFC3339Nano, *p.SeenAt); err != nil {
+			return 0, httpx.BadRequest("seen_at is the time files.scan_places gave, such as 2026-12-26T14:02:11.0412345Z")
+		}
+	}
+	if operation == "files.remove_profile" {
+		// Both are null for a folder that no account has, and the last use for a profile Windows has no time for.
+		if p.SID != nil && !userSID.MatchString(*p.SID) {
+			return 0, httpx.BadRequest("sid is the user's SID as the folder's profile shows it, or null")
+		}
+		if p.LastUsed != nil {
+			if _, err := time.Parse(time.RFC3339Nano, *p.LastUsed); err != nil {
+				return 0, httpx.BadRequest("last_used is the time the folder's profile shows, or null")
+			}
+		}
+	}
+	return 0, nil
+}
+
+// userSID is a SID as Windows writes it.
+var userSID = regexp.MustCompile(`^S-1(-[0-9]{1,15}){1,16}$`)
+
 // validFileName is a name the agent checks in full: not empty and without a path separator or a stream colon.
 func validFileName(s string) bool {
 	return strings.TrimSpace(s) != "" && !strings.ContainsAny(s, `\/:`) && len(s) <= 1024
 }
 
-// validOpID is a change's id as the server makes them.
+// validOpID is a change's id as the server makes them. A scan's id, which the agent makes, has the same form.
 func validOpID(s string) bool {
 	if s == "" || len(s) > 64 {
 		return false
@@ -382,6 +480,24 @@ func describeFileChange(op string, params, expect map[string]any) string {
 			return fmt.Sprintf("%s folder %s to %s", verb, path, dest)
 		}
 		return fmt.Sprintf("%s %s to %s", verb, path, dest)
+	case "files.empty":
+		what, stays := path, "changed"
+		if parent := parentOf(path); len(parent) == 3 && strings.EqualFold(baseName(path), "$Recycle.Bin") {
+			what, stays = "the recycle bin on "+strings.ToUpper(parent[:2])+", for every user", "was deleted"
+		}
+		switch hours := number(params, "older_than_hours"); hours {
+		case "0":
+			return "Empty " + what
+		case "1":
+			return fmt.Sprintf("Empty %s, except what %s in the last hour", what, stays)
+		default:
+			return fmt.Sprintf("Empty %s, except what %s in the last %s hours", what, stays, hours)
+		}
+	case "files.remove_profile":
+		if sid := str(params, "sid"); sid != "" {
+			return fmt.Sprintf("Remove the user profile %s (%s) and everything in it", path, sid)
+		}
+		return fmt.Sprintf("Remove the leftover profile folder %s and everything in it", path)
 	case "files.upload":
 		size := "?"
 		if f, ok := params["size"].(float64); ok {
@@ -390,6 +506,19 @@ func describeFileChange(op string, params, expect map[string]any) string {
 		return fmt.Sprintf("Upload %s to %s (%s bytes, SHA-256 %s)", baseName(path), parentOf(path), size, str(params, "sha256"))
 	}
 	return op
+}
+
+// emptyLeftText says how many items files.empty could not delete, or "" when there were none. They do not make the
+// change fail, so "done" alone would hide them. Items kept for their age are in the change's own line already.
+func emptyLeftText(result json.RawMessage) string {
+	var r struct {
+		Failed int64 `json:"failed_count"`
+		Left   int64 `json:"left_count"`
+	}
+	if json.Unmarshal(result, &r) != nil || r.Failed+r.Left <= 0 {
+		return ""
+	}
+	return fmt.Sprintf(". Left because they are in use or protected: %d", r.Failed+r.Left)
 }
 
 // number is a count from a change's parameters or expectation, as text ("?" when it is missing).

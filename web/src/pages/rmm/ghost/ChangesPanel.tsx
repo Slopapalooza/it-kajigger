@@ -18,6 +18,7 @@ export function useOperations(wsId: number) {
 
 function detail(op: Operation): string | null {
   if (op.status === "stale" && op.operation.startsWith("registry.")) return `Found: ${stateText(op.result?.actual)}.`;
+  if (op.status === "stale" && op.operation === "files.remove_profile" && op.result?.actual?.exists !== false) return "The profile was used or changed after the list was read. Nothing was removed.";
   if (op.status === "stale") {
     const a = op.result?.actual;
     if (a && typeof a === "object") {

@@ -18,6 +18,7 @@ a fictional MSP, Brightline IT, and its clients Summit Ridge Accounting, Harborv
 - Ghost Shell works on a pretend computer behind each online device: services, processes, printers, and event logs
   change as the visitor works, and the terminal is a simulated PowerShell and Command Prompt that knows the common
   commands (`help` lists them). The front desk PC SRA-WS-102 has a print job stuck at the reception copier to fix.
+  Disk space scans the same pretend disk that Files shows, and what is deleted or emptied there is gone in both.
 - Anything else that needs a live device or server answers "... is not available in the demo": remote control, file
   transfer, running scripts, payments, and email.
 - File downloads, software icons, desktop previews, and rack elevations are images or files a real server serves, so
@@ -70,7 +71,9 @@ The fake API lives in `web/src/demo/`:
 | `data/ghost-host.ts` | The pretend computer behind each device: services, processes, printers and queues, event logs |
 | `data/ghost-shell.ts` | The simulated terminal: line editing, the commands it knows, and their output, and the pretend disk it shares with the Files panel |
 | `data/ghost-registry.ts` | Ghost Shell Registry panel: the pretend registry, search, and changes to keys and values |
-| `data/ghost-files.ts` | Ghost Shell Files panel: browsing that disk, properties and hashes, downloads and uploads, and copy, move, rename, edit, and delete |
+| `data/ghost-files.ts` | Ghost Shell Files panel: browsing that disk, properties and hashes, downloads and uploads, copy, move, rename, edit, and delete, and removing user profiles |
+| `data/ghost-disk.ts` | What fills the pretend drives: Windows, programs, user profiles, temporary files, recycle bins, and what each kind of server keeps |
+| `data/ghost-space.ts` | Ghost Shell Disk space: a scan of that disk, its results by folder, and emptying temporary folders and the recycle bin |
 | `data/psa.ts`, `data/billing.ts` | Tickets and replies, contacts, documentation, time, invoices, quotes, and agreements |
 | `data/netbox.ts` | NetBox objects per client, the same sites, racks, and networks `server/cmd/devseed` creates |
 | `data/jit.ts` | Admin access requests, sessions, rules, catalog, blocklist, audit, and settings |

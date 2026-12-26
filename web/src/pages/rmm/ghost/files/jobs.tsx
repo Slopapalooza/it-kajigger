@@ -1,7 +1,7 @@
-// Changes that run a while on the device (copying, moving, or deleting whole folders): their progress, read with
+// Changes that run a while on the device (copying, moving, or deleting whole folders, emptying temporary ones): their progress, read with
 // `files.jobs`, and a way to cancel them between two items (`files.cancel`).
 import { useQuery } from "@tanstack/react-query";
-import { CircleStop, Copy, FolderInput, Trash2 } from "lucide-react";
+import { BrushCleaning, CircleStop, Copy, FolderInput, Trash2, UserX } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Button, cx, Meter, useFeedback } from "@/components/ui";
 import { errorMessage } from "@/lib/api";
@@ -27,13 +27,18 @@ const verbs: Record<string, [string, typeof Copy]> = {
   "files.copy": ["Copying", Copy],
   "files.move": ["Moving", FolderInput],
   "files.delete": ["Deleting", Trash2],
+  "files.empty": ["Emptying", BrushCleaning],
+  "files.remove_profile": ["Removing the profile", UserX],
 };
 
 /** How far a job is, in words: bytes when it moves content, items otherwise. */
 export function jobProgress(j: FileJob): { percent: number; text: string } {
   if (j.phase === "counting") return { percent: 0, text: "Counting what it holds" };
-  const byBytes = j.total_bytes > 0 && j.operation !== "files.delete";
-  const percent = byBytes ? (j.done_bytes / j.total_bytes) * 100 : j.total_items ? (j.done_items / j.total_items) * 100 : 0;
+  if (j.phase === "removing the profile") return { percent: 0, text: "Taking it out of Windows" };
+  // Nobody counted before: there is no total to compare with.
+  if (!j.total_items) return { percent: 0, text: `${counted(j.done_items, "item")} so far` };
+  const byBytes = j.total_bytes > 0 && (j.operation === "files.copy" || j.operation === "files.move");
+  const percent = ((byBytes ? j.done_bytes / j.total_bytes : j.done_items / j.total_items)) * 100;
   const items = `${j.done_items.toLocaleString()} of ${counted(j.total_items, "item")}`;
   return { percent: Math.min(100, percent), text: byBytes ? `${fmtBytes(j.done_bytes)} of ${fmtBytes(j.total_bytes)} · ${items}` : items };
 }

@@ -124,6 +124,12 @@ impl LocalPath {
         }
     }
 
+    /// How long the path is, in UTF-16 units.
+    pub fn length(&self) -> usize {
+        // The drive letter and its colon, then a backslash before every name.
+        2 + self.parts.iter().map(|p| 1 + p.encode_utf16().count()).sum::<usize>()
+    }
+
     /// The last component, or `None` for a drive's root.
     pub fn name(&self) -> Option<&str> {
         self.parts.last().map(String::as_str)
@@ -159,7 +165,8 @@ impl LocalPath {
         }
     }
 
-    fn lower(&self) -> Vec<String> {
+    /// The names in lower case, to compare them as Windows does.
+    pub fn lower(&self) -> Vec<String> {
         self.parts.iter().map(|p| p.to_lowercase()).collect()
     }
 }
@@ -240,6 +247,56 @@ pub struct SystemFolders {
     pub agent_program: Option<LocalPath>,
 }
 
+/// The Windows folder.
+pub fn windows(sys: &SystemFolders) -> LocalPath {
+    sys.windows.clone().unwrap_or_else(|| LocalPath {
+        drive: 'C',
+        parts: vec!["Windows".into()],
+    })
+}
+
+/// A folder whose content `files.empty` deletes: what is in it is there to be thrown away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    WindowsTemp,
+    UserTemp,
+    RecycleBin,
+}
+
+impl Place {
+    pub fn name(self) -> &'static str {
+        match self {
+            Place::WindowsTemp => "windows_temp",
+            Place::UserTemp => "user_temp",
+            Place::RecycleBin => "recycle_bin",
+        }
+    }
+
+    /// How long an item stays at least. A program that is installing or updating may still need what it unpacked.
+    pub fn min_hours(self) -> u32 {
+        match self {
+            Place::WindowsTemp | Place::UserTemp => 24,
+            Place::RecycleBin => 0,
+        }
+    }
+}
+
+/// Whether `path` is one of the folders `files.empty` takes: the temporary folder of Windows, that of a user in
+/// `Users` on the Windows drive, or a drive's recycle bin.
+pub fn place(path: &LocalPath, sys: &SystemFolders) -> Option<Place> {
+    let parts = path.lower();
+    let windows = windows(sys);
+    if path.drive == windows.drive {
+        if parts == windows.child("temp").lower() {
+            return Some(Place::WindowsTemp);
+        }
+        if parts.len() == 5 && parts[0] == "users" && parts[2..] == ["appdata", "local", "temp"] {
+            return Some(Place::UserTemp);
+        }
+    }
+    (parts == ["$recycle.bin"]).then_some(Place::RecycleBin)
+}
+
 impl LocalPath {
     /// Whether this path is `other` or inside it.
     pub fn within(&self, other: &LocalPath) -> bool {
@@ -257,10 +314,7 @@ pub fn kept(path: &LocalPath, sys: &SystemFolders) -> Option<&'static str> {
     if parts.is_empty() {
         return Some("a drive's root folder");
     }
-    let windows = sys.windows.clone().unwrap_or_else(|| LocalPath {
-        drive: 'C',
-        parts: vec!["Windows".into()],
-    });
+    let windows = windows(sys);
     if path == &windows || (path.drive == windows.drive && path.lower() == windows.lower()) {
         return Some("the Windows folder");
     }
@@ -299,10 +353,7 @@ pub fn kept(path: &LocalPath, sys: &SystemFolders) -> Option<&'static str> {
 /// folder) and the agent's own program folder. Single files and empty folders there are left to Windows' own
 /// permissions, as before.
 pub fn system_tree(path: &LocalPath, sys: &SystemFolders) -> Option<&'static str> {
-    let windows = sys.windows.clone().unwrap_or_else(|| LocalPath {
-        drive: 'C',
-        parts: vec!["Windows".into()],
-    });
+    let windows = windows(sys);
     if path.within(&windows) {
         let temp = windows.child("Temp");
         if path.within(&temp) && path.parts.len() > temp.parts.len() {
@@ -495,5 +546,30 @@ mod tests {
         assert!(p(r"C:\a\b").within(&p(r"c:\A")));
         assert!(!p(r"C:\ab").within(&p(r"C:\a")));
         assert!(p(r"C:\a").within(&p(r"C:\")));
+    }
+
+    #[test]
+    fn places_are_the_temporary_folders_and_the_recycle_bin() {
+        let sys = SystemFolders { windows: Some(p(r"C:\Windows")), agent_program: None };
+        assert_eq!(place(&p(r"c:\WINDOWS\temp"), &sys), Some(Place::WindowsTemp));
+        assert_eq!(place(&p(r"C:\Users\sam\AppData\Local\Temp"), &sys), Some(Place::UserTemp));
+        assert_eq!(place(&p(r"C:\$Recycle.Bin"), &sys), Some(Place::RecycleBin));
+        assert_eq!(place(&p(r"D:\$RECYCLE.BIN"), &sys), Some(Place::RecycleBin));
+        for not in [
+            r"C:\",
+            r"C:\Windows",
+            r"D:\Windows\Temp",
+            r"C:\Windows\Temp\x",
+            r"C:\Temp",
+            r"C:\Users\sam",
+            r"C:\Users\sam\AppData\Local",
+            r"C:\Users\sam\AppData\Local\Temp\x",
+            r"C:\Users\sam\AppData\Roaming\Temp",
+            r"D:\Users\sam\AppData\Local\Temp",
+            r"C:\$Recycle.Bin\S-1-5-18",
+            r"C:\x\$Recycle.Bin",
+        ] {
+            assert_eq!(place(&p(not), &sys), None, "{not}");
+        }
     }
 }

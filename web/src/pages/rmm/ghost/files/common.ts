@@ -8,7 +8,11 @@ export type FileLink = { type: "junction" | "symlink" | "mount" | "other"; targe
 export type FileItem = {
   name: string; path: string; kind: "file" | "folder" | "link"; folder: boolean; size: number | null; modified: string | null; created: string | null;
   attributes: string[]; cloud_only: boolean; protected: string | null; link: FileLink | null;
+  /** A user's profile: only on folders in the one Windows keeps the profiles in, from agents that can remove them. */
+  profile?: Profile | null;
 };
+/** Whose a profile folder is. `leftover`: Windows has no record of it. `why`: what speaks against removing it now. */
+export type Profile = { sid: string | null; account: string | null; last_used: string | null; leftover: boolean; why: string | null };
 /** `files.summary`: what a folder holds, and whether it may be deleted or copied whole. */
 export type Summary = {
   path: string; kind: "folder"; modified: string | null; files: number; folders: number; links: number; bytes: number; cloud_only: number;
@@ -20,6 +24,13 @@ export type FileJob = {
   op_id: string; operation: string; path: string; phase: string; current: string; total_items: number; done_items: number;
   total_bytes: number; done_bytes: number; seconds: number; canceling: boolean;
 };
+
+/** `files.drives`. */
+export type Drive = { name: string; path: string; kind: string; ready: boolean; label?: string | null; file_system?: string | null; size?: number | null; free?: number | null; error?: string };
+export type Drives = { drives: Drive[]; refused: { name: string; why: string }[] };
+export const driveName = (d: Drive) => (d.label ? `${d.label} (${d.name.replace(/\\$/, "")})` : d.name);
+export const driveFacts = (d: Drive) =>
+  [d.kind === "fixed" ? "Local disk" : d.kind === "removable" ? "Removable" : d.kind === "cdrom" ? "Optical drive" : d.kind, d.file_system].filter(Boolean).join(" · ");
 
 /** The agent's limit, both ways. */
 export const MAX_BYTES = 256 * 1024 * 1024;
@@ -54,6 +65,36 @@ export const within = (path: string, folder: string) => {
 };
 
 export const counted = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
+
+/**
+ * The agent answers at most four reads of a device at once and refuses the rest. Reads that come in numbers (the folders
+ * of a scan, what several folders hold) wait their turn here, two at a time in each `lane`.
+ */
+const lanes = new Map<string, { busy: number; waiting: (() => void)[] }>();
+export async function inTurn<T>(lane: string, read: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  const l = lanes.get(lane) ?? { busy: 0, waiting: [] };
+  lanes.set(lane, l);
+  // A read that ends hands its place to the next one, so `busy` counts it already.
+  if (l.busy >= 2) await new Promise<void>((go) => l.waiting.push(go));
+  else l.busy++;
+  try {
+    signal?.throwIfAborted();
+    return await read();
+  } finally {
+    const next = l.waiting.shift();
+    if (next) next();
+    else l.busy--;
+  }
+}
+
+/** Asks again for a while when the device refuses a read because it is still answering others: four at a time are its limit. */
+export async function patiently<T>(read: () => Promise<CallResult<T>>): Promise<CallResult<T>> {
+  for (let left = 5; ; left--) {
+    const res = await read();
+    if (left === 0 || res.status !== "refused" || !/still answering earlier requests/.test(res.error ?? "")) return res;
+    await new Promise((go) => setTimeout(go, 1000));
+  }
+}
 
 export async function sha256Hex(bytes: Uint8Array) {
   const digest = await crypto.subtle.digest("SHA-256", bytes as BufferSource);
@@ -156,7 +197,14 @@ export async function finalResult(wsId: number, res: CallResult, stop: () => boo
   const until = Date.now() + 6 * 3600_000;
   while (Date.now() < until && !stop()) {
     await new Promise((r) => setTimeout(r, 2000));
-    const ops = await api.get<{ items: Operation[] }>(`/rmm/ghost/${wsId}/operations`);
+    let ops: { items: Operation[] };
+    try {
+      ops = await api.get<{ items: Operation[] }>(`/rmm/ghost/${wsId}/operations`);
+    } catch (e) {
+      // The connection or the server is away for a moment. The device goes on, and its answer can still be read then.
+      if (e instanceof ApiError && [0, 502, 503, 504].includes(e.status)) continue;
+      throw e;
+    }
     const op = ops.items.find((o) => o.op_id === res.op_id);
     if (op && finished.has(op.status as CallStatus)) return { status: op.status as CallStatus, error: op.error, result: op.result, op_id: op.op_id };
   }

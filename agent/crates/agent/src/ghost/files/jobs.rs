@@ -134,6 +134,13 @@ pub fn list(workspace_id: i64) -> Value {
     json!({ "jobs": mine.iter().map(|j| j.json()).collect::<Vec<_>>() })
 }
 
+/// Whether a job of this workspace is running.
+pub fn any(workspace_id: i64) -> bool {
+    jobs()
+        .as_ref()
+        .is_some_and(|m| m.values().any(|j| j.workspace_id == workspace_id))
+}
+
 /// `files.cancel`: asks a job of this workspace to stop. Whether it was running.
 pub fn cancel(workspace_id: i64, op_id: &str) -> bool {
     match jobs().as_ref().and_then(|m| m.get(op_id).cloned()) {
@@ -155,6 +162,15 @@ pub fn end_workspace(workspace_id: i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_workspace_has_a_job_while_its_change_runs() {
+        assert!(!any(9_311));
+        let job = start(9_311, Some("any-1"), "files.delete", "x");
+        assert!(any(9_311) && !any(9_312));
+        drop(job);
+        assert!(!any(9_311));
+    }
 
     #[test]
     fn jobs_are_listed_per_workspace_and_canceled_there_only() {

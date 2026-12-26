@@ -47,6 +47,13 @@ gates in "Order of work", F9 included.
   delete a folder with everything in it after holding the Delete button for two seconds; folder sizes on request; a
   text editor with highlighting for scripts, XML, JSON, INI, and other common types, which saves back only over the
   content it opened. Long copies, moves, and deletes show their progress and can be canceled.
+- **Disk space** (2026-12-26, needs an agent with the capability `ghost_files_scan`): what takes up the space on a
+  drive or in a folder, folder by folder, with the largest files and the temporary folders and recycle bin that can be
+  emptied (agent-protocol.md 11.4). It belongs to the Files panel, so the policy that allows Files allows it. Unit
+  tests on both sides and Windows tests of the agent's code; not yet tested end to end on a device.
+- **User profiles** (2026-12-26, with Disk space): the profile folders in `C:\Users` show whose they are and when they
+  were last used, in Files and in Disk space, and a profile nobody uses anymore can be removed there: Windows' record
+  of it, its folder, and everything in it. The user's account stays. Not yet tested on a real profile.
 - **Registry** (2026-12-12): HKLM, HKU, HKCR, and HKCC as SYSTEM sees them, in the 64-bit or the 32-bit view. HKU
   names each loaded profile's user and marks who is signed in. Values show their type, numbers in decimal and hex.
   A search under a key matches key names, value names, and data, stops at a time and result limit, and can be
@@ -194,6 +201,21 @@ never pretend to be the Windows tool.
   or renamed, and whole folders inside the Windows folder are never deleted or moved. A folder holding a credential
   store is never copied or deleted. Links inside are deleted as links and never copied, so a delete or a copy never
   reaches through one.
+- **Disk space** is measured on the device, with pauses that leave it to whoever is working there, by listing folders;
+  no file is opened for its content. The agent holds the result in memory for one workspace: it ends with the
+  workspace, after 30 minutes without a question, or with the next scan, and nothing is stored on the server. The sums
+  follow links nowhere and count a file with several names once. They only show where to look: a delete from there is
+  the same change as in the Files panel, checked against the device as it is at that moment.
+- **Emptying** takes only Windows' temporary folder, users' temporary folders, and the recycle bin, never a folder the
+  technician names. Items from the last 24 hours stay in the temporary folders, also when they were only moved there
+  since (in a moved folder that was worked in afterwards, each item goes by its own times), as does anything newer
+  than the scan, in use, or on the list of files that are never deleted. The recycle bin goes by when each item was
+  deleted.
+- **Removing a user's profile** goes by Windows' record of whose a folder is. It is refused while the user is signed
+  in, while anything in the folder is open, for the profiles of Windows, services, and temporary administrator
+  accounts, while a record of Windows' cannot be made out and may be of that folder, and when the profile was used
+  after the technician looked. Nothing is deleted before Windows has let go of the profile, so it is either still
+  whole or no longer anybody's.
 - **Copies and moves** never replace anything: a copy takes its name only when it is complete, a canceled one is
   removed, and a move to another drive deletes only what it copied and found unchanged.
 - **The text editor** saves through the same staged upload, expecting the SHA-256 of what it opened, so a file

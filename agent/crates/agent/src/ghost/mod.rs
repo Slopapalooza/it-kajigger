@@ -279,12 +279,7 @@ pub fn handle_message(core: &Arc<Core>, m: GhostMessage) {
                 }
             };
             let grant = grant_from(&m, Instant::now());
-            if ends_terminals(replaced, &grant) {
-                ghost.close_terminals(Some(m.workspace_id));
-            }
-            if replaced {
-                files::transfer::end_workspace(m.workspace_id);
-            }
+            let ends_terminals = ends_terminals(replaced, &grant);
             log::info!(
                 target: "ghost",
                 "workspace {} (generation {}) open for {} ({}): read {:?}, change {:?}, terminal {}",
@@ -295,6 +290,14 @@ pub fn handle_message(core: &Arc<Core>, m: GhostMessage) {
                 st.grants.insert(m.workspace_id, grant);
                 !std::mem::replace(&mut st.sweeping, true)
             };
+            // Only now: a call of the generation before that is still starting something finds the new grant, and ends
+            // what it started. Nothing of the new generation can have begun yet, as this message is still being handled.
+            if ends_terminals {
+                ghost.close_terminals(Some(m.workspace_id));
+            }
+            if replaced {
+                files::transfer::end_workspace(m.workspace_id);
+            }
             if start_sweeper {
                 tokio::spawn(sweep(core.clone()));
             }
@@ -464,6 +467,13 @@ pub fn handle_call(core: &Arc<Core>, call: GhostCall) {
                 .await
                 .unwrap_or_else(|e| ops::Outcome::failed(format!("the operation failed: {e}")));
             core.ghost.lock().reads -= 1;
+            // A scan outlives its call, so it must not outlive a workspace that ended while it was being started. Only
+            // that scan ends: what else the workspace does may belong to the grant that replaced this one.
+            if call.operation == "files.scan"
+                && core.ghost.allows(call.workspace_id, call.generation, op.panel, false).is_err()
+            {
+                files::end_scan(call.workspace_id, &outcome.result);
+            }
             core.send_volatile(result_frame(&call, outcome));
         });
         return;

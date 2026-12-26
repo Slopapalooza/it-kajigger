@@ -38,7 +38,7 @@ function WritePanels() {
     <PanelChoice
       path="write"
       label="Panels that can change things"
-      help="Starting and stopping services, canceling print jobs and restarting the spooler, ending processes, changing registry values and keys (each registry change is exported first, so it can be undone), and uploading, renaming, and deleting files. Elsewhere the panels only show what is there. A panel that cannot be opened cannot change anything either."
+      help="Starting and stopping services, canceling print jobs and restarting the spooler, ending processes, changing registry values and keys (each registry change is exported first, so it can be undone), uploading, renaming, and deleting files, emptying temporary folders and the recycle bin, and removing user profiles. Elsewhere the panels only show what is there. A panel that cannot be opened cannot change anything either."
       fallback={CHANGE_PANELS}
       panels={CHANGE_PANELS}
       within={read}

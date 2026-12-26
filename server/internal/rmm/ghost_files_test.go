@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -60,6 +61,22 @@ func TestDescribeFileChange(t *testing.T) {
 			`Copy C:\a.txt to D:\Backup\a.txt`},
 		{"files.move", map[string]any{"path": `C:\Old`, "to": `C:\Archive`, "name": "Old (2)"}, map[string]any{"kind": "folder"},
 			`Move folder C:\Old to C:\Archive\Old (2)`},
+		{"files.empty", map[string]any{"path": `C:\Windows\Temp`, "older_than_hours": float64(24)}, map[string]any{"kind": "folder"},
+			`Empty C:\Windows\Temp, except what changed in the last 24 hours`},
+		{"files.empty", map[string]any{"path": `C:\Users\sam\AppData\Local\Temp`, "older_than_hours": float64(1)}, nil,
+			`Empty C:\Users\sam\AppData\Local\Temp, except what changed in the last hour`},
+		{"files.empty", map[string]any{"path": `C:\$Recycle.Bin`, "older_than_hours": float64(0)}, nil,
+			`Empty the recycle bin on C:, for every user`},
+		{"files.empty", map[string]any{"path": `d:/$RECYCLE.BIN/`, "older_than_hours": float64(48)}, nil,
+			`Empty the recycle bin on D:, for every user, except what was deleted in the last 48 hours`},
+		{"files.empty", map[string]any{"path": `C:\$Recycle.Bin`, "older_than_hours": float64(1)}, nil,
+			`Empty the recycle bin on C:, for every user, except what was deleted in the last hour`},
+		{"files.empty", map[string]any{"path": `C:\Data\$Recycle.Bin`, "older_than_hours": float64(0)}, nil,
+			`Empty C:\Data\$Recycle.Bin`},
+		{"files.remove_profile", map[string]any{"path": `C:\Users\sam`, "sid": "S-1-5-21-1-2-3-1001", "last_used": nil}, nil,
+			`Remove the user profile C:\Users\sam (S-1-5-21-1-2-3-1001) and everything in it`},
+		{"files.remove_profile", map[string]any{"path": `C:\Users\old`, "sid": nil, "last_used": nil}, nil,
+			`Remove the leftover profile folder C:\Users\old and everything in it`},
 	}
 	for _, c := range cases {
 		if got := describeChange(c.op, c.params, c.expect); got != c.want {
@@ -70,12 +87,14 @@ func TestDescribeFileChange(t *testing.T) {
 
 func TestFilesOpsAreFiled(t *testing.T) {
 	for _, name := range []string{"files.drives", "files.list", "files.properties", "files.hash", "files.download",
-		"files.summary", "files.jobs", "files.cancel"} {
+		"files.summary", "files.jobs", "files.cancel", "files.scan", "files.scan_status", "files.scan_list", "files.scan_largest",
+		"files.scan_places", "files.scan_cancel"} {
 		if op, ok := ghostOps[name]; !ok || op.change || op.panel != "files" {
 			t.Errorf("%s must be a read of the files panel", name)
 		}
 	}
-	for _, name := range []string{"files.rename", "files.delete", "files.upload", "files.copy", "files.move"} {
+	for _, name := range []string{"files.rename", "files.delete", "files.upload", "files.copy", "files.move", "files.empty",
+		"files.remove_profile"} {
 		if op, ok := ghostOps[name]; !ok || !op.change || op.panel != "files" {
 			t.Errorf("%s must be a change of the files panel", name)
 		}
@@ -211,6 +230,143 @@ func TestWholeFolderOperationsNeedTheirCapability(t *testing.T) {
 	}
 	if !needsFilesTree("files.delete", true) || needsFilesTree("files.delete", false) || needsFilesTree("files.list", false) {
 		t.Error("only a recursive delete needs it among the older operations")
+	}
+}
+
+func TestDiskSpaceOperationsNeedTheirCapability(t *testing.T) {
+	old := map[string]bool{ghostFilesCap: true, ghostFilesTreeCap: true}
+	scans := map[string]bool{ghostFilesCap: true, ghostFilesTreeCap: true, ghostFilesScanCap: true}
+	for _, op := range []string{"files.scan", "files.scan_status", "files.scan_list", "files.scan_largest", "files.scan_places",
+		"files.scan_cancel", "files.empty", "files.remove_profile"} {
+		err := filesAgentCan(old, op, false)
+		var he *httpx.Error
+		if !errors.As(err, &he) || he.Status != http.StatusConflict || he.Code != "AgentTooOld" || !strings.Contains(he.Message, "newer agent") {
+			t.Errorf("%s on an agent without ghost_files_scan: %v", op, err)
+		}
+		if err := filesAgentCan(scans, op, false); err != nil {
+			t.Errorf("%s on an agent with ghost_files_scan: %v", op, err)
+		}
+	}
+	for _, op := range []string{"files.list", "files.delete", "files.summary", "files.jobs", "files.cancel"} {
+		if err := filesAgentCan(old, op, true); err != nil {
+			t.Errorf("%s does not need ghost_files_scan: %v", op, err)
+		}
+	}
+	if err := filesAgentCan(map[string]bool{ghostFilesCap: true}, "files.delete", true); err == nil || !strings.Contains(err.Error(), "0.1.35") {
+		t.Errorf("a recursive delete on an agent without ghost_files_tree: %v", err)
+	}
+}
+
+func TestWorkspaceSaysWhetherTheAgentScans(t *testing.T) {
+	m := &module{hub: newHub()}
+	m.hub.add(&agentConn{deviceID: 1, caps: map[string]bool{ghostFilesCap: true, ghostFilesTreeCap: true}})
+	m.hub.add(&agentConn{deviceID: 2, caps: map[string]bool{ghostFilesCap: true, ghostFilesTreeCap: true, ghostFilesScanCap: true}})
+	for deviceID, want := range map[int64]bool{1: false, 2: true, 3: false} { // 3 is offline
+		row := map[string]any{"device_id": deviceID}
+		m.decorateWorkspace(row, nil)
+		if row["files_scan_supported"] != want {
+			t.Errorf("device %d: files_scan_supported is %v", deviceID, row["files_scan_supported"])
+		}
+	}
+}
+
+func TestFilesScanCallChecks(t *testing.T) {
+	good := []struct {
+		op, params string
+		wait       time.Duration
+	}{
+		{"files.scan", `{"path":"C:\\"}`, 0},
+		{"files.scan_status", ``, 0},
+		{"files.scan_status", `{}`, 0},
+		{"files.scan_list", `{"scan_id":"s-4c1e"}`, fileScanWait},
+		{"files.scan_list", `{"scan_id":"s-4c1e","path":"C:\\Users","sort":"allocated","desc":true}`, fileScanWait},
+		{"files.scan_largest", `{"scan_id":"s-4c1e","path":null,"limit":100}`, fileScanWait},
+		{"files.scan_places", `{"scan_id":"s-4c1e"}`, 0},
+		{"files.scan_cancel", `{"scan_id":"s-4c1e"}`, 0},
+		{"files.empty", `{"path":"C:\\Windows\\Temp","older_than_hours":24,"seen_at":"2026-12-26T14:02:11.0412345Z"}`, 0},
+		{"files.empty", `{"path":"C:\\$Recycle.Bin","older_than_hours":0,"seen_at":"2026-12-26T14:02:11.0412345Z"}`, 0},
+		{"files.empty", `{"path":"C:\\$Recycle.Bin","older_than_hours":8760,"seen_at":"2026-12-26T14:02:11Z"}`, 0},
+		{"files.remove_profile", `{"path":"C:\\Users\\sam","sid":"S-1-5-21-1-2-3-1001","last_used":"2024-03-01T08:00:00.1234567Z"}`, 0},
+		{"files.remove_profile", `{"path":"C:\\Users\\ana","sid":"S-1-12-1-4294967295-2-3-4","last_used":null}`, 0},
+		{"files.remove_profile", `{"path":"C:\\Users\\old","sid":null}`, 0},
+	}
+	for _, c := range good {
+		if wait, err := filesScanCall(c.op, json.RawMessage(c.params)); err != nil || wait != c.wait {
+			t.Errorf("%s %s: wait %v, %v", c.op, c.params, wait, err)
+		}
+	}
+
+	const seen = `"seen_at":"2026-12-26T14:02:11.0412345Z"`
+	bad := []struct{ op, params string }{
+		{"files.scan", ``},
+		{"files.scan", `{}`},
+		{"files.scan", `[]`},
+		{"files.scan", `{"path":""}`},
+		{"files.scan", `{"path":"Users"}`},
+		{"files.scan_list", ``},
+		{"files.scan_list", `{"path":"C:\\"}`},
+		{"files.scan_list", `{"scan_id":""}`},
+		{"files.scan_list", `{"scan_id":"s-1","path":""}`},
+		{"files.scan_list", `{"scan_id":"s-1","path":"Users"}`},
+		{"files.scan_largest", `{"path":"C:\\"}`},
+		{"files.scan_largest", `{"scan_id":"../x"}`},
+		{"files.scan_largest", `{"scan_id":"s-1","path":"C:"}`},
+		{"files.scan_places", `{}`},
+		{"files.scan_places", `{"scan_id":"s 1"}`},
+		{"files.scan_cancel", `{}`},
+		{"files.scan_cancel", `{"scan_id":"` + strings.Repeat("a", 65) + `"}`},
+		{"files.empty", ``},
+		{"files.empty", `{"older_than_hours":24,` + seen + `}`},
+		{"files.empty", `{"path":"Temp","older_than_hours":24,` + seen + `}`},
+		{"files.empty", `{"path":"C:\\Windows\\Temp",` + seen + `}`},
+		{"files.empty", `{"path":"C:\\Windows\\Temp","older_than_hours":null,` + seen + `}`},
+		{"files.empty", `{"path":"C:\\Windows\\Temp","older_than_hours":-1,` + seen + `}`},
+		{"files.empty", `{"path":"C:\\Windows\\Temp","older_than_hours":8761,` + seen + `}`},
+		{"files.empty", `{"path":"C:\\Windows\\Temp","older_than_hours":1.5,` + seen + `}`},
+		{"files.empty", `{"path":"C:\\Windows\\Temp","older_than_hours":"24",` + seen + `}`},
+		{"files.empty", `{"path":"C:\\Windows\\Temp","older_than_hours":99999999999999999999,` + seen + `}`},
+		{"files.empty", `{"path":"C:\\Windows\\Temp","older_than_hours":24}`},
+		{"files.empty", `{"path":"C:\\Windows\\Temp","older_than_hours":24,"seen_at":""}`},
+		{"files.empty", `{"path":"C:\\Windows\\Temp","older_than_hours":24,"seen_at":"2026-12-26"}`},
+		{"files.empty", `{"path":"C:\\Windows\\Temp","older_than_hours":24,"seen_at":"2026-12-26 14:02:11"}`},
+		{"files.empty", `{"path":"C:\\Windows\\Temp","older_than_hours":24,"seen_at":1798293731}`},
+		{"files.remove_profile", ``},
+		{"files.remove_profile", `{"sid":"S-1-5-21-1-2-3-1001"}`},
+		{"files.remove_profile", `{"path":"sam","sid":"S-1-5-21-1-2-3-1001"}`},
+		{"files.remove_profile", `{"path":"C:\\Users\\sam","sid":""}`},
+		{"files.remove_profile", `{"path":"C:\\Users\\sam","sid":"CONTOSO\\sam"}`},
+		{"files.remove_profile", `{"path":"C:\\Users\\sam","sid":"S-1-5-21-1-2-3-1001.bak"}`},
+		{"files.remove_profile", `{"path":"C:\\Users\\sam","sid":7}`},
+		{"files.remove_profile", `{"path":"C:\\Users\\sam","sid":"S-1-5-21-1-2-3-1001","last_used":"yesterday"}`},
+	}
+	for _, c := range bad {
+		_, err := filesScanCall(c.op, json.RawMessage(c.params))
+		var he *httpx.Error
+		if !errors.As(err, &he) || he.Status != http.StatusBadRequest || he.Message == "" {
+			t.Errorf("%s %s must be refused with 400: %v", c.op, c.params, err)
+		}
+	}
+
+	for op, rest := range map[string]string{"files.scan": "", "files.scan_list": `,"scan_id":"s-1"`, "files.scan_largest": `,"scan_id":"s-1"`,
+		"files.empty": `,"older_than_hours":24,` + seen, "files.remove_profile": `,"sid":null`} {
+		_, err := filesScanCall(op, json.RawMessage(`{"path":"\\\\server\\share"`+rest+`}`))
+		var he *httpx.Error
+		if !errors.As(err, &he) || he.Status != http.StatusBadRequest || he.Code != "PathRefused" {
+			t.Errorf("%s on a network path must say why: %v", op, err)
+		}
+	}
+}
+
+func TestEmptyLeftText(t *testing.T) {
+	for result, want := range map[string]string{
+		`{"failed_count":3,"left_count":1,"newer_count":40}`: ". Left because they are in use or protected: 4",
+		`{"failed_count":0,"left_count":0,"newer_count":40}`: "",
+		`null`: "",
+		``:     "",
+	} {
+		if got := emptyLeftText(json.RawMessage(result)); got != want {
+			t.Errorf("%s: %q, want %q", result, got, want)
+		}
 	}
 }
 
