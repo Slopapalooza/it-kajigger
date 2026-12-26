@@ -28,6 +28,16 @@ export const WHATS_NEW: WhatsNewRelease[] = [
         title: "Remove old user profiles",
         body: "The folders in C:\\Users show whose they are and when they were last used, in Files and in Disk space. Remove profile deletes a profile that nobody needs anymore, with everything in it; the account stays. Needs agent 0.1.48.",
       },
+      {
+        title: "Turn off Microsoft services that slow devices down",
+        body: "Background activity in a configuration turns off Microsoft services and scheduled tasks that keep the disk or processor busy, such as the compatibility and inventory scans, Windows Error Reporting, and SysMain. Each one is its own choice, and removing the configuration puts back what it changed. Needs agent 0.1.48.",
+        to: "/configurations",
+        link: "Open Configurations",
+      },
+      {
+        title: "Find a setting in a configuration",
+        body: "Type what you are looking for above the list of sections, for example USB or telemetry, and only the sections that have it stay.",
+      },
     ],
   },
   {

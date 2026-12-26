@@ -285,7 +285,7 @@ the `ghost_file` transfers (section 11.4). The server offers the panel only on a
 `files.delete` with `recursive`, `files.copy`, `files.move`, `files.jobs`, and `files.cancel`. The server refuses
 those (409 `AgentTooOld`) for an agent that did not announce it: an older one would refuse them, and would read a
 recursive delete as a plain one.
-`ghost_files_scan` (the release after 0.1.47) adds the disk space scan, emptying temporary folders and the recycle
+`ghost_files_scan` (agent 0.1.48 and later) adds the disk space scan, emptying temporary folders and the recycle
 bin, and removing user profiles: `files.scan`, `files.scan_status`, `files.scan_list`, `files.scan_largest`,
 `files.scan_places`, `files.scan_cancel`, `files.empty`, and `files.remove_profile`. The server refuses those the same
 way for an agent that did not announce it.
