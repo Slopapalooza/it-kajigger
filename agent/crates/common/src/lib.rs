@@ -6,6 +6,7 @@
 
 pub mod configs;
 pub mod files;
+pub mod idle;
 pub mod paths;
 pub mod policy;
 pub mod preview;

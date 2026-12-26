@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use kajigger_common::traylink::{
     decode, read_frame, write_frame, AgentToTray, PrintersAnswer, TrayToAgent, CLIENT_ACCESS, FEATURE_DEFAULT_PRINTER,
-    FEATURE_DRIVES, FEATURE_PRINTERS, FEATURE_SETTINGS, FEATURE_WALLPAPER, PIPE_NAME, SERVICE_OWNER_SID,
+    FEATURE_DRIVES, FEATURE_IDLE, FEATURE_PRINTERS, FEATURE_SETTINGS, FEATURE_WALLPAPER, PIPE_NAME, SERVICE_OWNER_SID,
 };
 use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Security::Authorization::{ConvertSidToStringSidW, GetSecurityInfo, SE_KERNEL_OBJECT};
@@ -234,6 +234,7 @@ pub fn session(name: &str) -> io::Result<()> {
                 FEATURE_WALLPAPER.to_string(),
                 FEATURE_DRIVES.to_string(),
                 FEATURE_DEFAULT_PRINTER.to_string(),
+                FEATURE_IDLE.to_string(),
             ],
         },
     )?;
@@ -274,6 +275,11 @@ pub fn session(name: &str) -> io::Result<()> {
                     error: result.err(),
                 };
                 write_frame(&mut pipe, &TrayToAgent::DefaultPrinterResult(answer))?;
+                continue;
+            }
+            Ok(AgentToTray::IdleRequest { id }) => {
+                let idle_ms = if ENABLED.load(Ordering::Relaxed) { crate::idle::idle_ms() } else { None };
+                write_frame(&mut pipe, &TrayToAgent::IdleResult { id, idle_ms })?;
                 continue;
             }
             Err(e) => return Err(io::Error::new(io::ErrorKind::InvalidData, e)),
@@ -391,7 +397,7 @@ mod tests {
         match decode::<TrayToAgent>(&service.read()).expect("hello") {
             TrayToAgent::Hello { version, features } => {
                 assert_eq!(version, kajigger_common::AGENT_VERSION);
-                let want = [FEATURE_PRINTERS, FEATURE_SETTINGS, FEATURE_WALLPAPER, FEATURE_DRIVES, FEATURE_DEFAULT_PRINTER];
+                let want = [FEATURE_PRINTERS, FEATURE_SETTINGS, FEATURE_WALLPAPER, FEATURE_DRIVES, FEATURE_DEFAULT_PRINTER, FEATURE_IDLE];
                 assert_eq!(features, want.map(str::to_string).to_vec());
             }
             other => panic!("{other:?}"),
@@ -424,6 +430,11 @@ mod tests {
         service.write(&encode(&AgentToTray::SetDefaultPrinter(printer)).unwrap());
         match decode::<TrayToAgent>(&service.read()).expect("printer") {
             TrayToAgent::DefaultPrinterResult(r) => assert_eq!((r.id, r.ok), (4, false)),
+            other => panic!("{other:?}"),
+        }
+        service.write(&encode(&AgentToTray::IdleRequest { id: 5 }).unwrap());
+        match decode::<TrayToAgent>(&service.read()).expect("idle") {
+            TrayToAgent::IdleResult { id, idle_ms } => assert!(id == 5 && idle_ms.is_some()),
             other => panic!("{other:?}"),
         }
         drop(service);

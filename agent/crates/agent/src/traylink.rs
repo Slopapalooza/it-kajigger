@@ -99,6 +99,8 @@ pub struct TrayInfo {
     pub drives: bool,
     /// It sets its user's default printer when told to (16.24).
     pub default_printer: bool,
+    /// It says how long its session has had no input (section 5).
+    pub idle: bool,
 }
 
 /// Why a tray could not answer.
@@ -332,6 +334,20 @@ impl Hub {
         self.wait(id, rx, deadline)
     }
 
+    /// Asks the newest tray that runs in `session` how many milliseconds ago that session last had input. Blocks.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn idle_ms(&self, session: u32, timeout: Duration) -> Result<u64, AskError> {
+        let pick = |t: &TrayInfo| t.idle && t.session == session;
+        let sid = {
+            let st = self.lock();
+            let newest = st.conns.iter().filter(|c| pick(&c.info)).max_by_key(|c| c.connected);
+            newest.map(|c| c.info.sid.clone()).ok_or(AskError::NoTray)?
+        };
+        let answer = self.ask_frame(&sid, pick, |id| AgentToTray::IdleRequest { id }, timeout)?;
+        // A tray that could not tell is as good as none.
+        answer.result.as_u64().ok_or(AskError::NoTray)
+    }
+
     /// Asks several trays at once and waits at most `timeout` for all of them together. Blocks.
     pub fn ask_each(
         &self,
@@ -363,8 +379,8 @@ mod server {
     use std::time::Duration;
 
     use kajigger_common::traylink::{
-        body_len, decode, TrayToAgent, FEATURE_DEFAULT_PRINTER, FEATURE_DRIVES, FEATURE_PRINTERS, FEATURE_SETTINGS,
-        FEATURE_WALLPAPER, PIPE_NAME,
+        body_len, decode, TrayToAgent, FEATURE_DEFAULT_PRINTER, FEATURE_DRIVES, FEATURE_IDLE, FEATURE_PRINTERS,
+        FEATURE_SETTINGS, FEATURE_WALLPAPER, PIPE_NAME,
     };
     use kajigger_common::validate::clean_text;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -555,6 +571,7 @@ mod server {
             wallpaper: features.iter().any(|f| f == FEATURE_WALLPAPER),
             drives: features.iter().any(|f| f == FEATURE_DRIVES),
             default_printer: features.iter().any(|f| f == FEATURE_DEFAULT_PRINTER),
+            idle: features.iter().any(|f| f == FEATURE_IDLE),
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(QUEUE);
         if !hub().register(info.clone(), tx) {
@@ -580,6 +597,9 @@ mod server {
                             PrintersAnswer::failed(r.id, r.error.unwrap_or_default())
                         };
                         hub().deliver(conn, answer)
+                    }
+                    Ok(TrayToAgent::IdleResult { id, idle_ms }) => {
+                        hub().deliver(conn, PrintersAnswer::ok(id, serde_json::json!(idle_ms)))
                     }
                     _ => false,
                 };
@@ -721,6 +741,7 @@ mod tests {
             wallpaper: false,
             drives: false,
             default_printer: false,
+            idle: false,
         }
     }
 
@@ -750,6 +771,36 @@ mod tests {
         hub.set_tray_enabled(false);
         hub.notify_settings("S-1-5-21-1", false);
         assert!(rx1.try_recv().is_err(), "nothing while the tray is off by policy");
+    }
+
+    #[test]
+    fn the_idle_time_comes_from_the_tray_in_that_session() {
+        let hub = std::sync::Arc::new(Hub::new());
+        let soon = Duration::from_millis(50);
+        let (old, _old) = tokio::sync::mpsc::channel(4);
+        let (other, mut other_rx) = tokio::sync::mpsc::channel(4);
+        assert!(hub.register(tray(1, "S-1-5-21-1", true), old));
+        assert!(hub.register(TrayInfo { idle: true, session: 7, ..tray(2, "S-1-5-21-1", true) }, other));
+        assert_eq!(hub.idle_ms(1, soon), Err(AskError::NoTray), "an older tray, and one in another session");
+        assert!(other_rx.try_recv().is_err(), "the other session is not asked");
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        assert!(hub.register(TrayInfo { idle: true, ..tray(3, "S-1-5-21-1", true) }, tx));
+        for (says, want) in [(json!(125_900), Ok(125_900)), (json!(null), Err(AskError::NoTray))] {
+            let asking = {
+                let hub = hub.clone();
+                std::thread::spawn(move || hub.idle_ms(1, Duration::from_secs(10)))
+            };
+            let frame = rx.blocking_recv().expect("asked");
+            let AgentToTray::IdleRequest { id } = decode::<AgentToTray>(&frame[4..]).expect("frame") else {
+                panic!("not an idle request")
+            };
+            assert!(hub.deliver(3, PrintersAnswer::ok(id, says)));
+            assert_eq!(asking.join().expect("thread"), want);
+        }
+        assert_eq!(hub.idle_ms(1, soon), Err(AskError::TimedOut), "a tray that does not answer");
+        hub.set_tray_enabled(false);
+        assert_eq!(hub.idle_ms(1, soon), Err(AskError::NoTray), "turned off by policy");
     }
 
     fn request_id(frame: &[u8]) -> u64 {

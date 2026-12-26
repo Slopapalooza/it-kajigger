@@ -9,11 +9,12 @@ import { Button, Card, cx, DL, ErrorNote, Loading } from "@/components/ui";
 import { api, type List } from "@/lib/api";
 import { useCan, useCanEdit, useScope } from "@/lib/scope";
 import { useDeviceConfigurations } from "@/lib/configurations";
-import { fmtBytes, fmtDateTime, fmtDuration, plural, titleCase } from "@/lib/format";
+import { fmtBytes, fmtDateTime, fmtDuration, fmtIdle, plural, titleCase } from "@/lib/format";
 import { AlertActions, AlertTicket } from "../AlertActions";
 import { alertHref } from "../AlertDrawer";
 import { PercentChart, type Point } from "../charts";
 import { useAll } from "../lists";
+import { systemVolume } from "../metricFacts";
 import { Ago, fmtBps } from "../parts";
 import type { Alert } from "../types";
 import AgentUpdateCard from "./AgentUpdate";
@@ -155,6 +156,7 @@ function Performance() {
     const pick = (key: "cpu" | "mem" | "disk"): Point[] => (data?.items ?? []).filter((s) => s[key] !== null && s[key] !== undefined).map((s) => ({ t: new Date(s.ts).getTime(), v: Number(s[key]) }));
     return { cpu: pick("cpu"), mem: pick("mem"), disk: pick("disk") };
   }, [data]);
+  const disk = systemVolume(device.metrics);
   return (
     <Card
       title="Performance"
@@ -171,9 +173,9 @@ function Performance() {
     >
       {error ? <ErrorNote error={error} /> : isLoading ? <Loading /> : (
         <div className="grid gap-x-6 gap-y-5 lg:grid-cols-3">
-          <PercentChart label="CPU" points={series.cpu} hours={hours} />
-          <PercentChart label="Memory" points={series.mem} hours={hours} />
-          <PercentChart label="Disk (fullest volume)" points={series.disk} hours={hours} />
+          <PercentChart label="CPU" points={series.cpu} hours={hours} detail={device.cpu_cores ? plural(device.cpu_cores, "core") : ""} />
+          <PercentChart label="Memory" points={series.mem} hours={hours} total={device.metrics?.mem_total ?? device.ram_bytes} detail="" />
+          <PercentChart label={disk ? `Disk (${disk.name})` : "Disk"} points={series.disk} hours={hours} total={disk?.total} detail="" />
         </div>
       )}
     </Card>
@@ -256,6 +258,7 @@ export default function OverviewTab() {
             ["IP addresses", [...(device.local_ips ?? []), device.public_ip ? `${device.public_ip} (public)` : null].filter(Boolean).join(", ")],
             ["Domain", device.domain],
             ["Signed in", live ? (live.logged_in_users ?? []).join(", ") || "Nobody" : null],
+            ["Idle", typeof live?.idle_seconds === "number" ? <>{fmtIdle(live.idle_seconds)} <span className="text-ink-500">at the last check-in, <Ago ts={device.last_seen_at} /></span></> : null],
             ["Uptime", live?.uptime_seconds ? fmtDuration(live.uptime_seconds) : null],
             ["Last restart", device.last_boot_at ? fmtDateTime(device.last_boot_at) : null],
             ["Folder", device.folder_id ? <Link to={scope.forClient(device.client_id, `/devices?folder_id=${device.folder_id}`)} className="font-medium text-brand-700 hover:underline">{device.folder_path}</Link> : null],

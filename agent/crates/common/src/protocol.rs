@@ -344,6 +344,10 @@ pub struct Metrics {
     pub logged_in_users: Vec<String>,
     pub last_user: Option<String>,
     pub reboot_pending: bool,
+    /// Seconds since anyone last used the device (`crate::idle`). Left out when nobody is signed in and when it is not
+    /// known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_seconds: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -2711,6 +2715,7 @@ mod tests {
                 logged_in_users: vec!["CORP\\jsmith".into()],
                 last_user: Some("CORP\\jsmith".into()),
                 reboot_pending: false,
+                idle_seconds: Some(754),
             },
             isolation_actual: false,
             policy_version: 0,
@@ -2719,6 +2724,9 @@ mod tests {
         assert_eq!(v["metrics"]["volumes"][0]["name"], "C:");
         assert_eq!(v["metrics"]["mem_total"], 17179869184u64);
         assert_eq!(v["metrics"]["logged_in_users"][0], "CORP\\jsmith");
+        assert_eq!(v["metrics"]["idle_seconds"], 754);
+        let unknown = serde_json::to_value(Metrics::default()).unwrap();
+        assert!(unknown.get("idle_seconds").is_none(), "left out, not null or 0, when it is not known");
         assert_eq!(v["isolation_actual"], false);
         // Required in every heartbeat, 0 before any policy.
         assert_eq!(v["policy_version"], 0);

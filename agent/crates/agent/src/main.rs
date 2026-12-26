@@ -19,6 +19,7 @@ mod defender;
 mod desktop_preview;
 mod enroll;
 mod ghost;
+mod idle;
 mod install;
 mod inventory;
 mod jit;

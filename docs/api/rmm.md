@@ -90,7 +90,7 @@ volumes taken out of disk space monitoring on this device, or null; see "Volumes
   the agent reports a laptop chassis (agent 0.1.37 and later; `tablet` for a tablet, agent 0.1.47 and later) or, when it reports none or cannot tell, when the model's name is a laptop line
   (Latitude, EliteBook, ThinkPad, MacBook, and the like), else `desktop`. The type never changes which policies apply; the role does.
 - `av_realtime` is null when it is not known: no report, or one that no longer counts (`av_report_overdue` below).
-- `metrics`: `{cpu_percent, mem_total, mem_used, uptime_seconds, volumes: [{name,label,fs,total,free}], net_rx_bps, net_tx_bps, logged_in_users[], last_user, reboot_pending}`
+- `metrics`: `{cpu_percent, mem_total, mem_used, uptime_seconds, volumes: [{name,label,fs,total,free}], net_rx_bps, net_tx_bps, logged_in_users[], last_user, reboot_pending, idle_seconds?}`. `idle_seconds` is how long nobody had used the device at the last heartbeat; it is missing when nobody is signed in, when the agent could not tell, and before agent 0.1.49
 - `patch_summary`: `{last_scan_at, software_scan_at, last_install_at, pending, approved, failed, rejected, scans?: {os: {state, error?}, software: {state, error?}}}`.
   `last_scan_at` and `software_scan_at` are the last searches for Windows and for third-party updates that every source answered.
   `scans` is the latest search: `state` is `complete`, `incomplete` (what is missing may not be listed; `error` says why; every

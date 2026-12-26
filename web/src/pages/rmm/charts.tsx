@@ -1,6 +1,7 @@
 // Small hand-written SVG time-series chart for device metrics. One series per chart, a fixed 0-100% axis, hover readout.
 import { useEffect, useMemo, useRef, useState } from "react";
 import { cx } from "@/components/ui";
+import { fmtBytes } from "@/lib/format";
 
 export type Point = { t: number; v: number };
 
@@ -47,9 +48,12 @@ function fmtTick(t: number, spanMs: number): string {
 
 /**
  * Percentage over time. The x axis is a true time scale ending now, so a period when the device was offline shows as a visible gap
- * instead of a stretched line.
+ * instead of a stretched line. With `total`, the size in bytes that 100% stands for, values also show how much that is.
+ * `detail` is a line under the label; the amount takes its place, so charts side by side pass at least "" to stay level.
  */
-export function PercentChart({ label, points, hours, className }: { label: string; points: Point[]; hours: number; className?: string }) {
+export function PercentChart({ label, points, hours, total, detail, className }: {
+  label: string; points: Point[]; hours: number; total?: number | null; detail?: string; className?: string;
+}) {
   const [ref, width] = useWidth<HTMLDivElement>();
   const [hover, setHover] = useState<number | null>(null);
   const end = useMemo(() => Date.now(), [points]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -76,6 +80,8 @@ export function PercentChart({ label, points, hours, className }: { label: strin
     return out;
   }, [data]);
 
+  const amount = (percent: number) => fmtBytes(((total ?? 0) * percent) / 100);
+
   const last = data[data.length - 1];
   const avg = data.length ? data.reduce((s, p) => s + p.v, 0) / data.length : null;
   const peak = data.length ? Math.max(...data.map((p) => p.v)) : null;
@@ -97,9 +103,12 @@ export function PercentChart({ label, points, hours, className }: { label: strin
         <span className="truncate text-[13px] font-medium text-ink-700">{label}</span>
         <span className="text-[15px] font-semibold text-ink-900 tabular-nums">{last ? `${last.v.toFixed(0)}%` : "—"}</span>
       </div>
+      {detail !== undefined && (
+        <div className="h-4.5 truncate text-[12.5px] text-ink-700 tabular-nums">{last && total ? `${amount(last.v)} of ${fmtBytes(total)}` : detail}</div>
+      )}
       <div className="mb-1 h-4 truncate text-[12px] text-ink-500 tabular-nums">
         {hovered ? (
-          <><span className="font-semibold text-ink-900">{hovered.v.toFixed(0)}%</span> at {new Date(hovered.t).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}</>
+          <><span className="font-semibold text-ink-900">{hovered.v.toFixed(0)}%{total ? ` · ${amount(hovered.v)}` : ""}</span> at {new Date(hovered.t).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}</>
         ) : last ? (
           <>Average {avg!.toFixed(0)}% · peak {peak!.toFixed(0)}%</>
         ) : null}
@@ -110,7 +119,7 @@ export function PercentChart({ label, points, hours, className }: { label: strin
             width={width}
             height={H}
             role="img"
-            aria-label={`${label} over the last ${hours} hours${last ? `, currently ${last.v.toFixed(0)} percent` : ", no data"}`}
+            aria-label={`${label} over the last ${hours} hours${last ? `, currently ${last.v.toFixed(0)} percent${total ? `, ${amount(last.v)} of ${fmtBytes(total)}` : ""}` : ", no data"}`}
             onMouseMove={(e) => onMove(e.clientX, e.currentTarget.getBoundingClientRect())}
             onMouseLeave={() => setHover(null)}
           >

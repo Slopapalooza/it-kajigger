@@ -65,6 +65,11 @@ export function fmtDuration(seconds: unknown): string {
   return `${s - m * 60}s`;
 }
 
+/** How long nobody used a device, as the agent reports it (metrics.idle_seconds). */
+export function fmtIdle(seconds: number): string {
+  return seconds < 60 ? "less than a minute" : fmtDuration(seconds);
+}
+
 export function fmtMinutes(min: unknown): string {
   const m = Number(min) || 0;
   if (m < 60) return `${m}m`;

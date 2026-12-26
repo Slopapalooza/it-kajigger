@@ -153,6 +153,8 @@ impl MetricsCollector {
             logged_in_users,
             last_user: platform::last_user(),
             reboot_pending: platform::reboot_pending(),
+            // Asked beside the sample (`crate::idle`): it may wait for a program in the user's session.
+            idle_seconds: None,
         }
     }
 }

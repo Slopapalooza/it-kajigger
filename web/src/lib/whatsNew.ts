@@ -38,6 +38,10 @@ export const WHATS_NEW: WhatsNewRelease[] = [
         title: "Find a setting in a configuration",
         body: "Type what you are looking for above the list of sections, for example USB or telemetry, and only the sections that have it stay.",
       },
+      {
+        title: "See whether anyone is using a device",
+        body: "A device's Overview says how long nobody had used it at its last check-in, next to the desktop preview and under Device information. Needs agent 0.1.49.",
+      },
     ],
   },
   {

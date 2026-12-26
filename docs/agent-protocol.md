@@ -311,7 +311,7 @@ refuses anything that changes system protection or installs software (see sectio
     "volumes": [ { "name": "C:", "label": "Windows", "fs": "NTFS", "total": 510000000000, "free": 210000000000 } ],
     "net_rx_bps": 12000, "net_tx_bps": 4000,          // bits per second
     "logged_in_users": ["CORP\\jsmith"], "last_user": "CORP\\jsmith",
-    "reboot_pending": false
+    "reboot_pending": false, "idle_seconds": 754
   },
   "isolation_actual": false }
 ```
@@ -319,6 +319,20 @@ refuses anything that changes system protection or installs software (see sectio
 Each volume's `name` is its mount point without a trailing separator (`C:`, `D:\Mounts\Archive`, `/`). The server keys
 per-volume settings on it (volumes a technician takes out of disk space monitoring), so it must stay the same from one
 heartbeat to the next. The agent leaves out volumes Windows reports as removable (most USB flash drives).
+
+`idle_seconds` (agent 0.1.49 and later): how long ago anyone last used the device, as of this heartbeat. It is that of
+the signed-in session used last. The agent leaves it out when nobody is signed in, and when it does not know the idle
+time of a session someone is connected to, because that person may be working. Where it comes from:
+
+- The session at the console: from a program inside it (`GetLastInputInfo`), because Windows gives the service only the
+  time that session was connected. The tray answers over its link (`idle_request`, section 7.1). When none does within 2
+  seconds, or the policy hides the tray, the service runs `itkj-tray.exe --idle-time` there with the user's token, which
+  prints the milliseconds and exits (`0`; `4` when Windows does not say).
+- A connected remote session: Windows' `LastInputTime` for it.
+- A disconnected session: the time since it was disconnected.
+
+Input that a program or a remote control session sends counts as use, and after 49.7 days without input the count
+starts over.
 
 **`inventory`** (one frame per section; sent after `welcome`, then every `inventory_minutes`, and after any job that changes it)
 
@@ -1501,6 +1515,8 @@ service talk besides the files above.
 | tray to service | `drives_result` | `{ id, results: [{ letter, ok, error }] }` |
 | service to tray | `set_default_printer` | Stage 3, feature `default_printer`: `{ id, printer }` (16.24, 16.35) |
 | tray to service | `default_printer_result` | `{ id, ok, error }` |
+| service to tray | `idle_request` | Feature `idle` (agent 0.1.49 and later): `{ id }`. Asked of the tray in the console session, at each heartbeat (section 5) |
+| tray to service | `idle_result` | `{ id, idle_ms }`: milliseconds since the last keyboard or mouse input in the tray's session; without `idle_ms` when it cannot tell |
 
 - `list` answers `{ printers: [{ name, server, status: [..], jobs, driver, port, location, comment }], default }`:
   the user's connections (`EnumPrinters` with `PRINTER_ENUM_CONNECTIONS`) and their default printer.
@@ -1515,12 +1531,12 @@ words only, texts cut to one line, errors to 500 characters.
 Limits on the service side: 64 connections, 4 for each user (their newest is asked), and 16 that have not said hello
 yet; when those 16 are taken, the oldest of them is dropped to make room for a new one (agent 0.1.42 and later), so
 connections that say nothing cannot keep the trays out. An answer counts only from the connection the request went to, and only while the service still waits for it
-(list 8 seconds, jobs 15, job control 20); a connection holds at most 16 requests. A write that takes over 10 seconds
+(list 8 seconds, jobs 15, job control 20, idle time 2); a connection holds at most 16 requests. A write that takes over 10 seconds
 ends the connection, and so do more than 20 frames that answer nothing asked.
 
 The tray connects only while `tray_enabled` is true in the tray status, and again 10 seconds after a connection ends.
-While the policy turns the tray off, the service asks no tray, and a tray still connected answers `failed` and hangs
-up.
+While the policy turns the tray off, the service asks no tray, and a tray still connected answers a printer request with
+`failed` and hangs up.
 
 ## 8. Agent command line
 

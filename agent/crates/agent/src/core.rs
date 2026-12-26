@@ -636,9 +636,11 @@ impl Core {
 
     /// Builds and sends a heartbeat, and reports users who signed in since the last one.
     pub async fn send_heartbeat(&self) {
-        let Some(metrics) = inventory::metrics::sample(&self.metrics).await else {
+        let (sample, idle_seconds) = tokio::join!(inventory::metrics::sample(&self.metrics), crate::idle::seconds());
+        let Some(mut metrics) = sample else {
             return;
         };
+        metrics.idle_seconds = idle_seconds;
 
         let current: BTreeSet<String> = metrics.logged_in_users.iter().cloned().collect();
         let previous = self

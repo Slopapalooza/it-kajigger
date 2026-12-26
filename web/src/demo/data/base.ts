@@ -122,6 +122,8 @@ function makeDevice(clientId: number, code: string, p: Profile, index: number, i
         ...(extraVolumes[`${code}-${p.name}`] ?? []).map((v) => ({ name: v.name, label: v.label, fs: v.fs, total: v.totalGB * GB, free: Math.round(v.totalGB * GB * v.freeShare) })),
       ],
       logged_in_users: p.role === "server" ? [] : [user], last_user: user, reboot_pending: trait === "reboot",
+      // Workstations are locked in the demo, so nobody has used them for at least a few minutes.
+      ...(p.role === "server" ? {} : { idle_seconds: 380 + ((id * 1_117) % 9_000) }),
     } : null,
     patch_summary: {
       last_scan_at: online ? hoursAgo(3 + (id % 6)) : daysAgo(1), software_scan_at: online ? hoursAgo(3 + (id % 6)) : daysAgo(1),
