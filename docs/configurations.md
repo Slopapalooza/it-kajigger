@@ -16,6 +16,9 @@ agent 0.1.44 or later.
 
 A configuration has a section for each kind of setting. A section it does not configure is left alone on devices.
 
+**Find a setting** above the list of sections finds a section by its name, by a setting in it, or by another name for it,
+such as `telemetry`, `rdp`, or a service such as `diagtrack`.
+
 | Group | Section | What it sets | How many | For |
 |---|---|---|---|---|
 | Network | **Wi-Fi networks** | Networks every user of the device can join: name, WPA2-Personal, WPA3-Personal, or open with its own password; or WPA2-Enterprise and WPA3-Enterprise with PEAP, where users (or the device) sign in with their own account, checked against the RADIUS server's names and trusted roots. Connect automatically, hidden network. | Up to 50, each name once | The device |

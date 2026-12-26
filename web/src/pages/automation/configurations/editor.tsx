@@ -1,14 +1,16 @@
 // The bundle editor: name and description on top, then a section per part type on the left (like the policy editor),
 // each "Not configured" until a part is added, and "Where it applies" last. The sections come from CONFIG_TYPES and
 // PART_DEFS, so a new part type shows up here without changes to this file.
-import { MapPin, Plus, ShieldAlert, Trash2 } from "lucide-react";
-import { useEffect, useRef } from "react";
+import { MapPin, Plus, Search, ShieldAlert, Trash2, X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 import { Button, Card, cx, IconButton, Select } from "@/components/ui";
 import {
   CONFIG_GROUPS, CONFIG_TYPE_ORDER, CONFIG_TYPES, DEVICE_CLASS_LABEL, MAX_PARTS, type ConfigType, type Configuration, type CredentialsRefused,
 } from "@/lib/configurations";
+import { sectionSearch } from "@/lib/configSearch";
 import { plural, timeAgo } from "@/lib/format";
 import { useMode } from "@/lib/scope";
+import { findSections, type FindableSection } from "@/lib/wordMatch";
 import { PanelHeader } from "../policy/frame";
 import { bundleRoots, NameFields, newPart, PART_DEFS, WhereFields, type BundleReach, type ConfigForm, type FormProblems, type PartDraft, type SetForm } from "./forms";
 
@@ -29,9 +31,9 @@ const MENU_MIN = 240;
 /**
  * The section menu is longer than the window, so it scrolls by itself. It ends at the window's bottom when the page
  * opens, and grows as far as the section beside it goes once the page is scrolled; it never makes the page longer.
- * It opens scrolled to the current section, so that entry is never out of sight.
+ * It opens scrolled to the current section, so that entry is never out of sight; so does the whole list after a search.
  */
-function useSectionMenu(section: EditorSection) {
+function useSectionMenu(section: EditorSection, searching: boolean) {
   const ref = useRef<HTMLElement>(null);
   useEffect(() => {
     const nav = ref.current;
@@ -61,10 +63,12 @@ function useSectionMenu(section: EditorSection) {
     if (!nav || !item) return;
     const box = nav.getBoundingClientRect();
     const top = item.getBoundingClientRect().top - box.top + nav.scrollTop;
+    // The search box stays in place over the top of the list.
+    const head = nav.querySelector<HTMLElement>("[data-menu-search]")?.offsetHeight ?? 0;
     // In a low window the end of the menu may still be below the window's edge.
     const seen = Math.min(nav.clientHeight, (nav.closest("main")?.getBoundingClientRect().bottom ?? box.bottom) - box.top);
-    if (top < nav.scrollTop || top + item.offsetHeight > nav.scrollTop + seen) nav.scrollTop = top - Math.max(0, seen - item.offsetHeight) / 2;
-  }, [section]);
+    if (top < nav.scrollTop + head || top + item.offsetHeight > nav.scrollTop + seen) nav.scrollTop = top - Math.max(0, seen - item.offsetHeight) / 2;
+  }, [section, searching]);
   return ref;
 }
 
@@ -221,21 +225,53 @@ export function BundleEditor({ form, set, problems, editing, canEdit, section, o
   section: EditorSection; onSection: (s: EditorSection) => void;
 }) {
   const { single } = useMode();
-  const menuRef = useSectionMenu(section);
-  type NavItem = { id: EditorSection; label: string; icon: typeof MapPin; status: string; on: boolean; bad: boolean; group: string };
+  const [q, setQ] = useState("");
+  const [sel, setSel] = useState(0);
+  const searching = !!q.trim();
+  const menuRef = useSectionMenu(section, searching);
+  type NavItem = FindableSection & { id: EditorSection; icon: typeof MapPin; status: string; on: boolean; bad: boolean; group: string };
   const sections: NavItem[] = [
     ...CONFIG_TYPE_ORDER.map((t) => {
       const mine = form.parts.filter((p) => p.type === t);
       return {
-        id: t as EditorSection, label: CONFIG_TYPES[t].section, icon: CONFIG_TYPES[t].icon, status: statusOf(t, mine.length), on: mine.length > 0,
+        ...sectionSearch(t), id: t as EditorSection, icon: CONFIG_TYPES[t].icon, status: statusOf(t, mine.length), on: mine.length > 0,
         bad: mine.some((p) => problems.parts[p.uid]), group: CONFIG_TYPES[t].group as string,
       };
     }),
     {
-      id: WHERE, label: "Where it applies", icon: MapPin, on: true, bad: !!problems.general.clients, group: "Applies to",
+      id: WHERE, label: "Where it applies", also: "clients devices workstations servers available report only differences", icon: MapPin, on: true, bad: !!problems.general.clients, group: "Applies to",
       status: `${single ? "" : form.all_clients ? "All clients · " : `${plural(form.client_ids.length, "client")} · `}${DEVICE_CLASS_LABEL[form.device_class]}${form.mode === "report" ? " · report only" : ""}`,
     },
   ];
+  const matches = findSections(q, sections);
+  // The results stay after one is opened, so several can be looked at in turn.
+  const entry = (s: NavItem, found?: { settings: string[]; selected: boolean }) => {
+    const active = s.id === section;
+    return (
+      <button
+        type="button"
+        aria-current={active ? "page" : undefined}
+        onClick={() => onSection(s.id)}
+        className={cx(
+          "flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-[13.5px] transition-colors",
+          active ? "bg-brand-50 font-medium text-brand-800" : "text-ink-700 hover:bg-ink-50", found?.selected && (active ? "ring-1 ring-brand-200 ring-inset" : "bg-ink-50"),
+        )}
+      >
+        <s.icon className={cx("size-4 shrink-0", active ? "text-brand-600" : s.on ? "text-ink-500" : "text-ink-300")} />
+        <span className="min-w-0 flex-1">
+          <span className="block truncate">{s.label}</span>
+          {found?.settings.length ? (
+            <span className="line-clamp-2 text-[11.5px] font-normal text-ink-500" title={found.settings.join(", ")}>
+              {found.settings.slice(0, 2).join(", ")}{found.settings.length > 2 && ` and ${found.settings.length - 2} more`}
+            </span>
+          ) : (
+            <span className={cx("block truncate text-[11.5px] font-normal", s.id !== WHERE && s.on ? "text-brand-700" : "text-ink-400")}>{s.status}</span>
+          )}
+        </span>
+        {s.bad && <span className="size-2 shrink-0 rounded-full bg-red-500" aria-label="needs attention" />}
+      </button>
+    );
+  };
   return (
     <div className="space-y-4">
       <Card>
@@ -252,33 +288,34 @@ export function BundleEditor({ form, set, problems, editing, canEdit, section, o
           ))}
         </Select>
         <nav ref={menuRef} aria-label="Configuration sections" className="rounded-xl border border-ink-200 bg-white p-1.5 shadow-card max-lg:hidden lg:sticky lg:top-0 lg:overflow-y-auto">
-          {sections.map((s, i) => {
-            const active = s.id === section;
-            const heading = i === 0 || sections[i - 1]!.group !== s.group;
-            return (
-              <div key={s.id}>
-                {heading && (
-                  <div className={cx("px-2.5 pb-1 text-[10.5px] font-semibold tracking-wider text-ink-400 uppercase", i === 0 ? "pt-1" : "mt-1 border-t border-ink-100 pt-2")}>{s.group}</div>
-                )}
-              <button
-                type="button"
-                aria-current={active ? "page" : undefined}
-                onClick={() => onSection(s.id)}
-                className={cx(
-                  "flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-[13.5px] transition-colors",
-                  active ? "bg-brand-50 font-medium text-brand-800" : "text-ink-700 hover:bg-ink-50",
-                )}
-              >
-                <s.icon className={cx("size-4 shrink-0", active ? "text-brand-600" : s.on ? "text-ink-500" : "text-ink-300")} />
-                <span className="min-w-0 flex-1">
-                  <span className="block truncate">{s.label}</span>
-                  <span className={cx("block truncate text-[11.5px] font-normal", s.id !== WHERE && s.on ? "text-brand-700" : "text-ink-400")}>{s.status}</span>
-                </span>
-                {s.bad && <span className="size-2 shrink-0 rounded-full bg-red-500" aria-label="needs attention" />}
-              </button>
-              </div>
-            );
-          })}
+          <div data-menu-search className="sticky -top-1.5 z-10 -mx-1.5 -mt-1.5 mb-1.5 border-b border-ink-100 bg-white p-2">
+            <Search className="pointer-events-none absolute top-1/2 left-4.5 size-3.5 -translate-y-1/2 text-ink-400" aria-hidden />
+            <input
+              value={q}
+              onChange={(e) => { setQ(e.target.value); setSel(0); }}
+              onKeyDown={(e) => {
+                if (e.key === "Escape" && q) { e.stopPropagation(); setQ(""); }
+                else if (e.key === "ArrowDown") { e.preventDefault(); setSel((v) => Math.max(0, Math.min(v + 1, matches.length - 1))); }
+                else if (e.key === "ArrowUp") { e.preventDefault(); setSel((v) => Math.max(v - 1, 0)); }
+                else if (e.key === "Enter") { e.preventDefault(); if (matches[sel]) onSection(matches[sel].section.id); }
+              }}
+              placeholder="Find a setting…"
+              aria-label="Find a section or setting"
+              className="h-8 w-full rounded-md border border-ink-200 bg-white pr-7 pl-8 text-[13px] text-ink-900 placeholder:text-ink-400 focus:border-brand-400 focus:outline-none"
+            />
+            {q && <button type="button" aria-label="Clear" onClick={() => setQ("")} className="absolute top-1/2 right-4 -translate-y-1/2 text-ink-400 hover:text-ink-700"><X className="size-3.5" /></button>}
+          </div>
+          {searching ? (
+            matches.length ? matches.map((m, i) => <div key={m.section.id}>{entry(m.section, { settings: m.settings, selected: i === sel })}</div>)
+              : <p className="px-2.5 py-2 text-[13px] text-ink-500">No section or setting matches.</p>
+          ) : sections.map((s, i) => (
+            <div key={s.id}>
+              {(i === 0 || sections[i - 1]!.group !== s.group) && (
+                <div className={cx("px-2.5 pb-1 text-[10.5px] font-semibold tracking-wider text-ink-400 uppercase", i === 0 ? "pt-1" : "mt-1 border-t border-ink-100 pt-2")}>{s.group}</div>
+              )}
+              {entry(s)}
+            </div>
+          ))}
         </nav>
         <div className="min-w-0">
           {section === WHERE ? (
