@@ -9,6 +9,7 @@ import { Badge, Button, cx, Menu, Tooltip, useDebounced, type MenuItem } from "@
 import { api, type List } from "@/lib/api";
 import { initials, titleCase } from "@/lib/format";
 import { can, useAuthStatus, useCan, useMode, useScope, useUser, type Client } from "@/lib/scope";
+import { covers, tokens } from "@/lib/wordMatch";
 import { WaitingToasts } from "@/pages/jit/WaitingToasts";
 import { TimerChip } from "@/pages/psa/time";
 import { HattiePopup, onGizmo, useGizmoClicks } from "./GizmoEasterEgg";
@@ -134,10 +135,6 @@ function useVisible() {
   const user = useUser();
   return (n: { admin?: boolean; perm?: string | string[] }) => (!n.admin || user.role === "admin") && (!n.perm || can(user, n.perm));
 }
-
-const tokens = (...parts: string[]) => parts.join(" ").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
-/** Every typed word starts a word of the text ("vat" finds "VAT", not "reservations"). */
-const covers = (words: string[], toks: string[]) => words.every((w) => toks.some((t) => t.startsWith(w)));
 
 /**
  * Menu search: every item whose label, section, heading, or keywords start with each typed word. Items whose own

@@ -6,7 +6,7 @@ use crate::configs::desires::FileState;
 use crate::configs::sys::LocalUser;
 
 /// The parts as report-only items.
-fn reporting(mut parts: Value) -> Vec<ConfigItem> {
+pub(super) fn reporting(mut parts: Value) -> Vec<ConfigItem> {
     for p in parts.as_array_mut().unwrap() {
         p["mode"] = json!("report");
     }
@@ -208,6 +208,7 @@ fn every_type() -> Value {
             "firewall_profiles",
             json!({ "profiles": ["public"], "block_inbound": true })
         ),
+        part(32, 1, "background_activity", json!({ "error_reporting_off": true })),
     ])
 }
 

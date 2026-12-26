@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{json, Value};
 
 use kajigger_common::configs::{
-    ConfigBody, ConfigItem, ExplorerPlace, ExplorerSetting, HardeningSwitch, LibraryImage, Mode, OnDomain, PasswordField,
+    background_service_key, background_value_key, BackgroundSwitch, ConfigBody, ConfigItem, ExplorerPlace, ExplorerSetting, HardeningSwitch, LibraryImage, Mode, OnDomain, PasswordField,
     RegValueData, Restriction, TaskbarSetting, CLASSIC_MENU_CLSID, MODULE_NAMES, NETBT_INTERFACES, ONEDRIVE_CLSID,
     PERSONALIZATION_CSP,
 };
@@ -421,6 +421,11 @@ pub fn machine(sys: &dyn System, reg: &Checked<'_>, items: &[ConfigItem], files:
                     }
                 }
             }
+            ConfigBody::BackgroundActivity(b) => {
+                for (sw, off) in &b.switches {
+                    background(&mut w, id, *sw, *off, &skip);
+                }
+            }
             _ => {}
         }
     }
@@ -494,6 +499,39 @@ fn restrictions(
         }
         for (path, name, v) in field.values(choice) {
             w.value(id, &key, &path, name, RegData::Dword(v));
+        }
+    }
+}
+
+/// One switch of `background_activity` (16.41). A service or task this Windows does not have is as good as off.
+fn background(w: &mut Want, id: i64, sw: BackgroundSwitch, off: bool, skip: &dyn Fn(&str) -> bool) {
+    if !off {
+        // Nothing is written: holding the keys keeps weaker configurations from turning it off here.
+        for key in sw.keys().iter().filter(|k| !skip(k)) {
+            w.key(id, key, ItemState::Applied, "");
+        }
+        return;
+    }
+    let key = sw.task_key();
+    if !skip(&key) {
+        for path in sw.tasks() {
+            let task = Place::Task { path: (*path).into() };
+            w.place(id, &key, task, json!(false)).absent_ok = true;
+        }
+    }
+    for name in sw.services() {
+        let key = background_service_key(name);
+        if skip(&key) {
+            continue;
+        }
+        let service = Place::Service { name: (*name).into() };
+        w.place(id, &key, service, json!({ "startup": "disabled" })).absent_ok = true;
+        w.services.push((id, key, (*name).into(), false));
+    }
+    for (path, name, data) in sw.values() {
+        let key = background_value_key(path, name);
+        if !skip(&key) {
+            w.value(id, &key, path, name, RegData::Dword(*data));
         }
     }
 }

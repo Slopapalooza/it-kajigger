@@ -36,6 +36,7 @@ type cfgType struct {
 	Secrets  []string // the secret fields the type has
 	Multiple bool     // a bundle may hold several parts of the type (Wi-Fi networks); others at most one
 	Stage    int      // 2 or 3 for the stage 2 (16.5) and stage 3 (16.18) types: offline devices need that stage's agent
+	minAgent string   // the agent version offline devices need, when it is later than the stage's
 	// keysPerPart: the keys hold the part's id (cfgPartToken), so parts never conflict with each other (firewall_rules).
 	keysPerPart bool
 	// serverSide: this server applies the part itself and no item is sent (bitlocker, 16.40).
@@ -532,6 +533,9 @@ func minAgentFor(capability string) string {
 		return configStage3MinAgent
 	}
 	if t := cfgTypes[capability]; t != nil {
+		if t.minAgent != "" {
+			return t.minAgent
+		}
 		switch t.Stage {
 		case 2:
 			return configStage2MinAgent

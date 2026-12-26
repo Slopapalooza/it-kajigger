@@ -135,6 +135,7 @@ pub const CAPABILITIES: &[&str] = &[
     crate::configs::CAPABILITIES_STAGE3[12],
     crate::configs::CAPABILITY_FIREFOX,
     crate::configs::CAPABILITY_FIREWALL_PROFILES,
+    crate::configs::CAPABILITY_BACKGROUND_ACTIVITY,
     crate::configs::CAPABILITY_REPORT,
     "bitlocker_resume",
 ];
@@ -2371,13 +2372,13 @@ mod tests {
         assert_eq!(v["safe_mode"], true);
         assert_eq!(v["server_url"], "https://rmm.example.com");
         assert_eq!(v["capabilities"][0], "script");
-        assert_eq!(v["capabilities"].as_array().map(|a| a.len()), Some(55));
+        assert_eq!(v["capabilities"].as_array().map(|a| a.len()), Some(56));
         assert!(CAPABILITIES.contains(&"script_fields"));
         for c in crate::configs::CAPABILITIES_STAGE2.iter().chain(&crate::configs::CAPABILITIES_STAGE3) {
             assert!(CAPABILITIES.contains(&c), "{c}");
         }
         assert!(CAPABILITIES.contains(&"file_library"));
-        for c in ["configurations", "config.wifi", "config.browser", "config.taskbar", "config.firefox", "config.firewall_profiles", "config.report"] {
+        for c in ["configurations", "config.wifi", "config.browser", "config.taskbar", "config.firefox", "config.firewall_profiles", "config.background_activity", "config.report"] {
             assert!(CAPABILITIES.contains(&c), "{c}");
         }
         assert!(CAPABILITIES.contains(&"software_replace"));

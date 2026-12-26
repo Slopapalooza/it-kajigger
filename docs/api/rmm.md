@@ -687,6 +687,7 @@ Row (`GET /rmm/configurations`, and the top of `GET /rmm/configurations/{id}`):
 | `remote_desktop` | Remote Desktop, 16.30 | machine | one |
 | `office` | Office security settings, 16.31 | `user` with a user setting, else `machine` | one |
 | `firewall_profiles` | Windows Firewall kept on, 16.37 | machine | one |
+| `background_activity` | Microsoft's background services and tasks off, 16.41 (agent 0.1.48) | machine | one |
 | `bitlocker` | BitLocker turned on automatically, 16.40 | machine | one |
 
 `wifi` also takes enterprise networks (16.26): `security` `wpa2_enterprise` or `wpa3_enterprise` with `eap`.
@@ -716,7 +717,8 @@ The server applies each section's rules when a part is saved (400 naming the fie
 - `script`: `detect` and `fix` are 1 to 65,536 characters each. Scripts are shown to everyone who can read the
   configuration, as policies' scripts are; they hold no secrets.
 - `hardening.smb1_off` and a `features_services` entry for `SMB1Protocol` share a conflict key, so one configuration
-  cannot hold both.
+  cannot hold both. The same goes for the services and policies of `background_activity`'s switches and an entry for
+  them in `features_services`, `registry`, or `group_policy`.
 - `wallpaper` names files of the file library: `desktop.file` and `lock_screen.file` are `{ file_id }` (the other
   fields of the agent's shape may be sent back and are dropped). Each file must have a version, be a `.jpg`, `.jpeg`,
   `.png`, or `.bmp` of at most 50 MiB, and be available to every client the configuration is available to (to all

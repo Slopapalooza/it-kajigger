@@ -1,8 +1,8 @@
-//! The real machine for the stage 2 types (Windows, protocol sections 16.6 to 16.17): places that are not registry
-//! values (time zone, power, local accounts, password policy, features, services), the time service, and what the
+//! The real machine for the stage 2 types (Windows, protocol sections 16.6 to 16.17) and for 16.41: places that
+//! are not registry values (time zone, power, local accounts, password policy, features, services, tasks), the time service, and what the
 //! device is (edition, domain role, start time, power hardware).
 //!
-//! Tools (`tzutil`, `powercfg`, `w32tm`, `secedit`, `dism`) run from System32 only, with fixed arguments built here.
+//! Tools (`tzutil`, `powercfg`, `w32tm`, `secedit`, `dism`, `schtasks`) run from System32 only, with fixed arguments built here.
 
 use std::ffi::c_void;
 use std::io;
@@ -31,6 +31,7 @@ const DISM_UNKNOWN_FEATURE: i32 = 0x800F080Cu32 as i32;
 /// A tool's own limit; features may download (16.17).
 const TOOL_SECONDS: u64 = 300;
 const DISM_SECONDS: u64 = 3600;
+const TASK_SECONDS: u64 = 60;
 
 fn hklm(path: &str) -> io::Result<RegKey> {
     RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(path, KEY_READ | KEY_WOW64_64KEY)
@@ -123,6 +124,7 @@ pub fn place_read(place: &Place, tmp: &Path) -> io::Result<Option<Value>> {
         Place::PasswordPolicy { field } => Ok(Some(json!(modal_read(field)?))),
         Place::Feature { name } => feature_read(name),
         Place::Service { name } => service_read(name),
+        Place::Task { path } => task_read(path),
     }
 }
 
@@ -231,7 +233,62 @@ pub fn place_write(place: &Place, value: &Value, tmp: &Path) -> io::Result<bool>
             service_write(name, startup)?;
             Ok(false)
         }
+        Place::Task { path } => {
+            task_write(path, value.as_bool().ok_or_else(|| other("a task is on or off"))?)?;
+            Ok(false)
+        }
     }
+}
+
+// ------------------------------------------------------------------------------------------ scheduled tasks
+
+/// Whether Windows may run a scheduled task; `None` when this Windows does not have it.
+fn task_read(path: &str) -> io::Result<Option<Value>> {
+    // `schtasks` ends the same way for a task that is not there and one it cannot read, and the scheduler's list in the
+    // registry keeps entries of tasks Windows has removed. Every task has a file, which only says that it is there:
+    // users can put files in some of these folders, so what the task is comes from the scheduler.
+    let file = crate::platform::win::system_dir()
+        .join("Tasks")
+        .join(path.trim_start_matches('\\'));
+    if std::fs::symlink_metadata(file).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+        return Ok(None);
+    }
+    let args = ["/Query", "/TN", path, "/XML"].map(String::from);
+    match tool("schtasks.exe", &args, TASK_SECONDS)? {
+        (Some(0), xml) => match task_enabled(&xml) {
+            Some(on) => Ok(Some(json!(on))),
+            None => Err(other("schtasks.exe did not answer with a task")),
+        },
+        (Some(code), out) => Err(other(format!("schtasks.exe ended with {code}: {}", last_lines(&out, 2)))),
+        (None, _) => Err(other("schtasks.exe did not finish in time")),
+    }
+}
+
+/// A task's own switch in its XML, which leaves it out when it is on. Triggers have one of the same name.
+fn task_enabled(xml: &str) -> Option<bool> {
+    if !xml.contains("</Task>") {
+        return None;
+    }
+    let settings = xml
+        .split_once("<Settings>")
+        .and_then(|(_, rest)| rest.split_once("</Settings>"))
+        .map_or("", |(s, _)| s);
+    Some(!settings.contains("<Enabled>false</Enabled>"))
+}
+
+fn task_write(path: &str, on: bool) -> io::Result<()> {
+    let switch = if on { "/ENABLE" } else { "/DISABLE" };
+    let args = ["/Change", "/TN", path, switch].map(String::from);
+    match tool("schtasks.exe", &args, TASK_SECONDS)? {
+        (Some(0), _) => {}
+        (Some(code), out) => return Err(other(format!("schtasks.exe ended with {code}: {}", last_lines(&out, 2)))),
+        (None, _) => return Err(other("schtasks.exe did not finish in time")),
+    }
+    if !on {
+        // A run already under way is what loads the device. This fails when there is none, which is fine.
+        let _ = tool("schtasks.exe", &["/End", "/TN", path].map(String::from), TASK_SECONDS);
+    }
+    Ok(())
 }
 
 // ------------------------------------------------------------------------------------------------- time zone
@@ -1158,6 +1215,37 @@ mod tests {
         assert!((from_ntp(&to_ntp(t)) - t).abs() < 1e-6);
         assert_eq!(days(FOREVER), 0);
         assert_eq!(days(86_400 * 42), 42);
+    }
+
+    #[test]
+    fn a_task_is_on_unless_its_own_settings_say_otherwise() {
+        let task = |triggers: &str, settings: &str| {
+            format!("<?xml version=\"1.0\"?>\r\r\n<Task>\r\n<Triggers>{triggers}</Triggers>{settings}</Task>")
+        };
+        let off = "<Enabled>false</Enabled>";
+        assert_eq!(task_enabled(&task("", &format!("<Settings>{off}</Settings>"))), Some(false));
+        assert_eq!(task_enabled(&task("", "<Settings><Enabled>true</Enabled></Settings>")), Some(true));
+        assert_eq!(task_enabled(&task("", "<Settings><Hidden>true</Hidden></Settings>")), Some(true));
+        let trigger = format!("<TimeTrigger>{off}</TimeTrigger>");
+        assert_eq!(task_enabled(&task(&trigger, "<Settings></Settings>")), Some(true));
+        assert_eq!(task_enabled(&task(&trigger, "")), Some(true));
+        assert_eq!(task_enabled("ERROR: The system cannot find the path specified."), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reading_scheduled_tasks_changes_nothing() {
+        tokio::task::spawn_blocking(|| {
+            assert_eq!(task_read(r"\Microsoft\Windows\ITKJ no such folder\Task").unwrap(), None);
+            for sw in kajigger_common::configs::BackgroundSwitch::ALL {
+                for path in sw.tasks() {
+                    // Absent on some versions of Windows; readable by anyone where it is there.
+                    let state = task_read(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+                    assert!(state.is_none_or(|v| v.is_boolean()), "{path}");
+                }
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[test]

@@ -977,6 +977,8 @@ impl Pass<'_> {
             })
             .cloned()
             .collect();
+        // Last changed, first undone: a service comes back before the ones that need it to start.
+        stale.reverse();
         // Power values before the plan, so each is put back into its own plan before the old plan is active again.
         stale.sort_by_key(|r| matches!(r.place, Place::PowerPlan));
         for r in stale {
@@ -1060,7 +1062,7 @@ impl Pass<'_> {
         let current = match self.sys.place_read(&d.place) {
             Ok(Some(c)) => c,
             Ok(None) if d.absent_ok => {
-                return (ItemState::Applied, "SMB1 is not part of this Windows".into());
+                return (ItemState::Applied, absent_text(&d.place).into());
             }
             Ok(None) => return (ItemState::NotApplicable, not_here(&d.place)),
             Err(e) => return (ItemState::Failed, format!("could not read {label}: {}", short(&e))),
@@ -2207,6 +2209,15 @@ fn place_label(p: &Place) -> String {
         Place::PasswordPolicy { field } => field.replace('_', " "),
         Place::Feature { name } => format!("feature {name}"),
         Place::Service { name } => format!("service {name}"),
+        Place::Task { path } => format!("task {}", path.rsplit('\\').next().unwrap_or(path)),
+    }
+}
+
+/// The detail of a place that is not on this device where that is what the item wants (`absent_ok`).
+fn absent_text(p: &Place) -> &'static str {
+    match p {
+        Place::Feature { .. } => "SMB1 is not part of this Windows",
+        _ => "",
     }
 }
 

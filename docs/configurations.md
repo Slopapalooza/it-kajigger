@@ -16,6 +16,9 @@ agent 0.1.44 or later.
 
 A configuration has a section for each kind of setting. A section it does not configure is left alone on devices.
 
+**Find a setting** above the list of sections finds a section by its name, by a setting in it, or by another name for it,
+such as `telemetry`, `rdp`, or a service such as `diagtrack`.
+
 | Group | Section | What it sets | How many | For |
 |---|---|---|---|---|
 | Network | **Wi-Fi networks** | Networks every user of the device can join: name, WPA2-Personal, WPA3-Personal, or open with its own password; or WPA2-Enterprise and WPA3-Enterprise with PEAP, where users (or the device) sign in with their own account, checked against the RADIUS server's names and trusted roots. Connect automatically, hidden network. | Up to 50, each name once | The device |
@@ -34,6 +37,7 @@ A configuration has a section for each kind of setting. A section it does not co
 | Device | **Device name** | Names devices by a pattern such as `{client}-{serial:6}`: the client's abbreviation, the type of device (`{type}` is LAPTOP, `{type:3}` is LAP), the serial number, the asset tag, or random characters. | One | The device |
 | Device | **Time and time zone** | The time zone or automatic time zone, and the time servers the clock follows (devices in a domain follow the domain unless told otherwise). | One | The device |
 | Device | **Power and sleep** | The power plan, display, sleep, and hibernate timeouts plugged in and on battery, what the lid and power button do, and whether the device can hibernate. | One | The device |
+| Device | **Background activity** | Microsoft services and scheduled tasks that Windows works without and that are known to keep the disk or processor busy, turned off: compatibility and inventory scans, Windows Error Reporting, the diagnostic data service, usage surveys, the Program Compatibility Assistant, SysMain, search indexing, update sharing, offline maps, media sharing, Xbox and game recording, and widgets ([more](#turning-off-background-activity)). Needs agent 0.1.48. | One | The device |
 | Device | **Screen lock and sign-in** | Lock after inactivity, a notice before sign-in, hiding the last user's name, and Ctrl+Alt+Del. | One | The device |
 | Device | **Local accounts** | Rename the built-in Administrator (once, never undone), turn it or Guest off. The Administrator stays on where it is the only enabled administrator. | One | The device |
 | Device | **Local admin password** | A unique random password for a local administrator on each device (an account of its own or the built-in Administrator), rotated on a schedule, stored here before the device changes to it, and revealed on the device page. | One | The device |
@@ -55,6 +59,36 @@ device whose agent does not support a section shows it as **Agent too old**.
 
 Each network, and each of the other sections, is a part of the configuration. Every save makes a new revision of the
 whole configuration; **History** lists the revisions and restores an earlier one.
+
+## Turning off background activity
+
+Windows works without each of these, but something else may miss them:
+
+| Turned off | What to expect |
+|---|---|
+| Compatibility and inventory scans | Windows may offer feature updates late or not at all. |
+| Windows Error Reporting | No crash dumps or reports to find out why a program crashes. |
+| Diagnostic data service | No data for Intune's Endpoint analytics or Windows Update for Business reports. Onboarding to Defender for Endpoint asks for this service. |
+| Usage and device surveys | No device census, which Windows Update for Business reports need. |
+| Program Compatibility Assistant | No offer of compatibility settings when an old program or installer fails. |
+| SysMain (Superfetch) | Programs may open more slowly the first time, above all from a hard disk. |
+| Search indexing | Search in classic Outlook stops working or gets much slower, and so does searching for files. |
+| Update sharing | Each device downloads updates for itself. |
+| Offline maps | No maps without an internet connection. |
+| Media sharing | TVs and other players no longer find the device's media library. |
+| Xbox and game recording | Store games and Xbox controllers may not work, and the Game Bar does not record. |
+| Widgets | No Widgets in Windows 11 and no news and interests in Windows 10. |
+
+A new section starts with compatibility scans and error reporting turned off, and leaves the rest alone.
+
+**No** keeps something on for some devices: put it in a configuration higher in the order, and the one below no longer
+turns it off there. **Leave alone** decides nothing.
+
+Windows updates can turn these back on. The agent checks every hour and turns them off again. Removing the section puts
+everything back and starts the services that were running before.
+
+Windows Update, Delivery Optimization, and Defender are not on the list: devices need them to stay patched and protected.
+Any other service can be turned off by name under **Features and services**.
 
 ## Outbound block rules and the connection to IT-Kajigger
 
