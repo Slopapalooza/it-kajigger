@@ -61,6 +61,84 @@ export const HARDENING: HardeningDef[] = [
   { key: "remote_assistance_off", label: "Turn off Remote Assistance", help: "Windows' own Remote Assistance invitations. IT-Kajigger's remote control is not affected." },
 ];
 
+// ---------------------------------------------------------------- background activity (16.41)
+
+/** What a switch touches is fixed in the server and the agent; `services` and `policies` (HKLM path|name) are for its conflict keys. */
+export type BackgroundDef = { key: string; label: string; help: string; risk?: string; tasks?: boolean; services?: string[]; policies?: string[] };
+const APP_COMPAT = "software\\policies\\microsoft\\windows\\appcompat";
+export const BACKGROUND: BackgroundDef[] = [
+  {
+    key: "compatibility_appraiser_off", label: "Turn off compatibility and inventory scans",
+    help: "The Inventory and Compatibility Appraisal service and the Compatibility Appraiser (CompatTelRunner.exe), which go through every program and file to judge a Windows upgrade.",
+    risk: "Windows Update may offer feature updates late or not at all, because it no longer knows whether the device is ready.",
+    tasks: true, services: ["inventorysvc"], policies: [`${APP_COMPAT}|aitenable`, `${APP_COMPAT}|disableinventory`],
+  },
+  {
+    key: "error_reporting_off", label: "Turn off Windows Error Reporting",
+    help: "Windows no longer collects crash reports and sends them to Microsoft (WerFault.exe, WerSvc).",
+    risk: "Crash dumps and reports that help find out why a program crashes are no longer made.",
+    tasks: true, services: ["wersvc"], policies: ["software\\policies\\microsoft\\windows\\windows error reporting|disabled"],
+  },
+  {
+    key: "telemetry_service_off", label: "Turn off the diagnostic data service",
+    help: "Connected User Experiences and Telemetry (DiagTrack), which gathers usage data and sends it to Microsoft.",
+    risk: "Intune's Endpoint analytics and Windows Update for Business reports get no data from the device. Onboarding to Defender for Endpoint asks for this service.",
+    services: ["diagtrack"],
+  },
+  {
+    key: "customer_experience_off", label: "Turn off usage and device surveys",
+    help: "The scheduled tasks of the Customer Experience Improvement Program, the device census (DeviceCensus.exe), disk diagnostic data, and feedback.",
+    risk: "Windows Update for Business reports need the device census.",
+    tasks: true, policies: ["software\\policies\\microsoft\\sqmclient\\windows|ceipenable"],
+  },
+  {
+    key: "compatibility_assistant_off", label: "Turn off the Program Compatibility Assistant",
+    help: "The service that watches every program that starts for known problems (PcaSvc).",
+    risk: "Windows no longer offers compatibility settings when an old program or installer fails.",
+    tasks: true, services: ["pcasvc"], policies: [`${APP_COMPAT}|disablepca`],
+  },
+  {
+    key: "sysmain_off", label: "Turn off SysMain (Superfetch)",
+    help: "Loads programs into memory before they are opened. A known cause of full disk load on hard disks and on devices with little memory.",
+    risk: "Programs may open more slowly the first time, above all from a hard disk.",
+    services: ["sysmain"],
+  },
+  {
+    key: "search_indexing_off", label: "Turn off search indexing",
+    help: "The Windows Search service, which reads files and mail to keep its index up to date.",
+    risk: "Search in classic Outlook stops working or gets much slower, and so does searching for files. Best for servers and devices without Outlook.",
+    services: ["wsearch"],
+  },
+  {
+    key: "update_sharing_off", label: "Stop sharing updates with other PCs",
+    help: "Windows downloads updates and Store apps from Microsoft or your cache server only, and sends none to other devices. Updates keep working.",
+    risk: "An office with many devices downloads each update once per device.",
+    policies: ["software\\policies\\microsoft\\windows\\deliveryoptimization|dodownloadmode"],
+  },
+  {
+    key: "offline_maps_off", label: "Turn off offline maps", help: "The Downloaded Maps Manager and its map updates.",
+    risk: "Apps cannot use maps without an internet connection.",
+    tasks: true, services: ["mapsbroker"], policies: ["software\\policies\\microsoft\\windows\\maps|autodownloadandupdatemapdata"],
+  },
+  {
+    key: "media_sharing_off", label: "Turn off media sharing", help: "Windows Media Player's network sharing service, which reads the media library for TVs and other players.",
+    services: ["wmpnetworksvc"],
+  },
+  {
+    key: "xbox_off", label: "Turn off Xbox services and game recording", help: "Sign-in, saved games, networking, and accessories for Xbox, and recording by the Game Bar.",
+    risk: "Games from the Microsoft Store and Xbox controllers may not work, and the Game Bar no longer records the screen.",
+    tasks: true, services: ["xblgamesave", "xblauthmanager", "xboxgipsvc", "xboxnetapisvc"], policies: ["software\\policies\\microsoft\\windows\\gamedvr|allowgamedvr"],
+  },
+  {
+    key: "widgets_off", label: "Turn off widgets", help: "Widgets in Windows 11, and news and interests in Windows 10, with the browser processes behind them.",
+    policies: ["software\\policies\\microsoft\\dsh|allownewsandinterests", "software\\policies\\microsoft\\windows\\windows feeds|enablefeeds"],
+  },
+];
+/** As the server and the agent (16.41): services share their keys with features_services, policies with registry. */
+export const backgroundKeys = (b: BackgroundDef): string[] => [
+  ...(b.tasks ? [`background:${b.key}`] : []), ...(b.services ?? []).map((s) => `service:${s}`), ...(b.policies ?? []).map((p) => `registry:hklm:${p}`),
+];
+
 // ---------------------------------------------------------------- restrictions and privacy (16.15)
 
 export type RestrictionDef = { key: string; label: string; help: string; choices: Choice[]; note?: string };

@@ -29,7 +29,7 @@ use super::super::sys::{
 };
 use super::super::wifi;
 use super::{
-    blocks_agent, blocks_dhcp, cap_keys, cap_warnings, enterprise_not_here, firewall_profiles, has_user_part, item_detail,
+    absent_text, blocks_agent, blocks_dhcp, cap_keys, cap_warnings, enterprise_not_here, firewall_profiles, has_user_part, item_detail,
     keep_result, not_here, now_text, overall, place_label, read_value, rule_name, script_plan, short, stage3,
     start_alignment_warning, user_reports, verify_self_signed, wifi_adapters, CurrentValue, Desire, Ev, Inputs,
     Outcome, Pass, Persist, PlaceDesire, Status, NOT_JOINED_WARNING,
@@ -201,6 +201,7 @@ impl Look<'_> {
             | ConfigBody::Restrictions(_)
             | ConfigBody::PasswordPolicy(_)
             | ConfigBody::FeaturesServices(_)
+            | ConfigBody::BackgroundActivity(_)
             | ConfigBody::MappedDrives(_)
             | ConfigBody::OneDrive(_)
             | ConfigBody::Office(_) => {}
@@ -229,8 +230,17 @@ impl Look<'_> {
             self.push_value(d, verdict);
         }
         for d in &want.places {
-            let verdict = self.place(d);
-            self.add(&d.key, verdict);
+            let (state, detail) = self.place(d);
+            self.found.push(Found {
+                key: d.key.clone(),
+                // A switch has one key for all its tasks (16.41).
+                label: match d.place {
+                    Place::Task { .. } => place_label(&d.place),
+                    _ => String::new(),
+                },
+                state,
+                detail,
+            });
         }
         for (_, key, name, running) in &want.services {
             let now = self
@@ -283,7 +293,7 @@ impl Look<'_> {
         self.observed.held_at.remove(&d.key);
         match self.sys.place_read(&d.place) {
             Err(e) => failed(format!("could not read {}: {}", place_label(&d.place), short(&e))),
-            Ok(None) if d.absent_ok => (ItemState::Applied, "SMB1 is not part of this Windows".into()),
+            Ok(None) if d.absent_ok => (ItemState::Applied, absent_text(&d.place).into()),
             Ok(None) => not_applicable(not_here(&d.place)),
             Ok(Some(c)) if Place::holds(&c, &d.want) => {
                 if d.place.slow() {
@@ -1240,7 +1250,7 @@ fn place_text(p: &Place, v: &Value) -> String {
         }
     };
     match (p, v) {
-        (Place::Hibernate, _) => word("on", "off"),
+        (Place::Hibernate | Place::Task { .. }, _) => word("on", "off"),
         (Place::AccountDisabled { .. }, _) => word("disabled", "enabled"),
         (Place::Service { .. }, _) => v
             .get("startup")

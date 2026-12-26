@@ -4,11 +4,11 @@
 // overrides attach whole bundles.
 import { useQuery } from "@tanstack/react-query";
 import {
-  AppWindow, BadgeCheck, Ban, BatteryCharging, BrickWall, BrickWallShield, Building, ClipboardList, Clock, Cloud, FileCode, FileText, Flame, FolderOpen, HardDrive, Image, KeyRound, KeySquare,
+  AppWindow, BadgeCheck, Ban, BatteryCharging, BrickWall, BrickWallShield, Building, ClipboardList, Clock, Cloud, FileCode, FileText, Flame, FolderOpen, Gauge, HardDrive, Image, KeyRound, KeySquare,
   LayoutPanelLeft, ListTree, Lock, LockKeyhole, Printer, Puzzle, ScreenShare, ShieldCheck, Tag, UserCog, Users, Waypoints, Wifi, type LucideIcon,
 } from "lucide-react";
 import { groupLabel, KNOWN_FOLDERS, OFFICE_APPS } from "./configStage3";
-import { EXPLORER, HARDENING, PASSWORD_FIELDS, POWER_FIELDS, RESTRICTIONS } from "./configCatalog";
+import { BACKGROUND, EXPLORER, HARDENING, PASSWORD_FIELDS, POWER_FIELDS, RESTRICTIONS } from "./configCatalog";
 import { groupPolicyLabel } from "./policyTemplates";
 import type { Tone } from "@/components/ui";
 import { api, type List } from "./api";
@@ -18,7 +18,7 @@ export type ConfigType =
   | "wifi" | "browser" | "firefox" | "taskbar" | "explorer" | "wallpaper" | "time" | "power" | "screen_lock" | "local_accounts" | "password_policy"
   | "hardening" | "restrictions" | "features_services" | "registry" | "script"
   | "domain_join" | "device_name" | "admin_password" | "local_groups" | "mapped_drives" | "printers" | "certificates" | "firewall_rules" | "vpn"
-  | "onedrive" | "remote_desktop" | "office" | "bitlocker" | "firewall_profiles" | "group_policy";
+  | "onedrive" | "remote_desktop" | "office" | "bitlocker" | "firewall_profiles" | "group_policy" | "background_activity";
 export type ConfigScope = "machine" | "user";
 export type ConfigDeviceClass = "workstation" | "server" | "all";
 
@@ -259,6 +259,10 @@ export const CONFIG_TYPES: Record<ConfigType, {
     label: "Power and sleep", section: "Power and sleep", short: "Power", icon: BatteryCharging, scope: "machine", multiple: false, group: "Device",
     blurb: "The power plan, when the display and the device sleep, and what the lid and power button do.",
   },
+  background_activity: {
+    label: "Background activity", section: "Background activity", short: "Background", icon: Gauge, scope: "machine", multiple: false, group: "Device",
+    blurb: "Microsoft services and tasks Windows works without, such as compatibility scans and error reporting, turned off to free the disk and processor.",
+  },
   screen_lock: {
     label: "Screen lock and sign-in", section: "Screen lock and sign-in", short: "Screen lock", icon: Lock, scope: "machine", multiple: false, group: "Device",
     blurb: "Lock after inactivity, a notice before sign-in, the last user's name, and Ctrl+Alt+Del.",
@@ -378,7 +382,7 @@ export const CONFIG_STATE: Record<string, { label: string; tone: Tone; help: str
   failed: { label: "Failed", tone: "red", help: "The agent tried and could not apply it." },
   not_applicable: { label: "Not applicable", tone: "gray", help: "It does not apply to this device." },
   overridden: { label: "Overridden", tone: "gray", help: "A stronger configuration sets everything this one sets." },
-  unsupported: { label: "Agent too old", tone: "yellow", help: `Devices need agent ${CONFIG_AGENT} or later for configurations.` },
+  unsupported: { label: "Agent too old", tone: "yellow", help: `Devices need agent ${CONFIG_AGENT} or later for configurations; some sections need a newer one.` },
   contested: { label: "Contested", tone: "yellow", help: "Something else keeps changing it, usually Group Policy. The agent sets it again at each hourly check." },
 };
 export const stateOf = (s: string | null | undefined) => CONFIG_STATE[s ?? "pending"] ?? { label: s ?? "", tone: "gray" as Tone, help: "" };
@@ -734,6 +738,10 @@ export function summarize(type: string, s: Record<string, any> | null | undefine
     const by = (st: string) => (s.certificates ?? []).filter((c: { store: string }) => c.store === st).length;
     return CERT_STORES.map((x) => (by(x.value) ? `${by(x.value)} ${x.label.toLowerCase()}` : "")).filter(Boolean).join(" · ");
   }
+  if (type === "background_activity") {
+    const by = (v: boolean) => BACKGROUND.filter((b) => s[b.key] === v).length;
+    return [by(true) ? `${by(true)} turned off` : "", by(false) ? `${by(false)} left on` : ""].filter(Boolean).join(" · ");
+  }
   if (type === "firewall_rules") return count((s.rules ?? []).length, "rule");
   if (type === "bitlocker") return `${s.method === "XtsAes256" ? "XTS-AES 256" : "XTS-AES 128"} · ${s.used_space_only === false ? "whole drive" : "used space only"}`;
   if (type === "firewall_profiles") {
@@ -765,6 +773,7 @@ export function keyLabel(key: string): string {
   // NetBIOS has one key for every adapter: hardening:netbios (16.14).
   if (kind === "hardening") return from(HARDENING, tail === "netbios" ? "netbios_off" : tail);
   if (kind === "restrictions") return from(RESTRICTIONS, tail);
+  if (kind === "background") return from(BACKGROUND, tail);
   if (kind === "password") return `Password policy: ${tail === "complexity" ? "Complexity" : from(PASSWORD_FIELDS, tail)}`;
   if (kind === "feature") return tail === "smb1protocol" ? "SMB1" : `Feature ${tail}`;
   if (kind === "service") return `Service ${tail}`;

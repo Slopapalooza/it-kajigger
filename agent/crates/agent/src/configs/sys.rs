@@ -40,11 +40,12 @@ pub const DEFAULT_MOUNT: &str = "ITKJ_Default";
 /// The suffix of a user's classes hive under `HKU` (`HKU\<sid>_Classes`, 16.13).
 pub const CLASSES_SUFFIX: &str = "_Classes";
 
-/// A place that is not a registry value (16.6, 16.9, 16.12, 16.16, 16.17). Each is read and written as a JSON value:
+/// A place that is not a registry value (16.6, 16.9, 16.12, 16.16, 16.17, 16.41). Each is read and written as a JSON value:
 /// the time zone ID and power plan GUID as text, power values and password policy fields as numbers (as the
 /// settings give them: seconds, days, minutes, counts, complexity 0 or 1), the hibernate and account switches as
-/// `true`/`false`, a feature's state as `enabled`, `disabled`, `enable_pending`, or `disable_pending`, and a
-/// service as `{ "startup": "...", "running": bool }` (written as `{ "startup": "..." }`).
+/// `true`/`false`, a feature's state as `enabled`, `disabled`, `enable_pending`, or `disable_pending`, a
+/// service as `{ "startup": "...", "running": bool }` (written as `{ "startup": "..." }`), and a scheduled task as
+/// `true` when Windows may run it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Place {
@@ -58,6 +59,8 @@ pub enum Place {
     PasswordPolicy { field: String },
     Feature { name: String },
     Service { name: String },
+    /// One of the scheduled tasks `background_activity` turns off, by its path (16.41).
+    Task { path: String },
 }
 
 impl Place {

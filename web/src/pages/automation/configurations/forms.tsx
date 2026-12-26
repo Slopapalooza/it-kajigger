@@ -8,7 +8,7 @@ import { Plus, Trash2 } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { Badge, Button, Checkbox, cx, Field, HelpTip, IconButton, Input, Select, Switch, Textarea } from "@/components/ui";
 import {
-  browserNames, BROWSERS, CONFIG_TYPE_ORDER, curatedFor, DEVICE_CLASS_LABEL, entryBrowsers, isEnterprise, MAX_PARTS, orderedBrowsers, POLICY_NAME_RE, policyValueProblem, ssidProblem, TASKBAR,
+  browserNames, BROWSERS, CONFIG_TYPE_ORDER, curatedFor, DEVICE_CLASS_LABEL, entryBrowsers, isEnterprise, keyLabel, MAX_PARTS, orderedBrowsers, POLICY_NAME_RE, policyValueProblem, ssidProblem, TASKBAR,
   WIFI_SECURITY, wifiPasswordProblem,
   type BrowserName, type BrowserPolicy, type ConfigDeviceClass, type ConfigMode, type ConfigTemplate, type Configuration, type ConfigType, type CredentialsRefused, type CuratedSetting, type PolicyValue, type TaskbarKey, type TaskbarMode,
   type WifiSecurity,
@@ -19,7 +19,7 @@ import { ClientChecklist } from "../admin/Users";
 import { useMode } from "@/lib/scope";
 import { registryDef, scriptDef } from "./forms-advanced";
 import { accountsDef, passwordDef, powerDef, screenLockDef, timeDef } from "./forms-device";
-import { bitlockerDef, featuresDef, firewallProfilesDef, hardeningDef, restrictionsDef } from "./forms-security";
+import { backgroundDef, bitlockerDef, featuresDef, firewallProfilesDef, hardeningDef, restrictionsDef } from "./forms-security";
 import { explorerDef, wallpaperDef } from "./forms-ux";
 import { adminPasswordDef, deviceNameDef, domainJoinDef, localGroupsDef, remoteDesktopDef } from "./forms-join";
 import { firewallDef, vpnDef } from "./forms-network";
@@ -540,6 +540,7 @@ export const PART_DEFS: { [T in ConfigType]: PartDef<any> } = {
   domain_join: domainJoinDef, device_name: deviceNameDef, admin_password: adminPasswordDef, local_groups: localGroupsDef,
   mapped_drives: drivesDef, printers: printersDef, certificates: certificatesDef, firewall_rules: firewallDef, vpn: vpnDef,
   onedrive: onedriveDef, remote_desktop: remoteDesktopDef, office: officeDef, bitlocker: bitlockerDef, firewall_profiles: firewallProfilesDef,
+  background_activity: backgroundDef,
 };
 
 /** The trusted roots the bundle's certificates parts add. */
@@ -608,7 +609,8 @@ export function problemsOf(f: ConfigForm, opts: { single: boolean }): FormProble
       const other = seen.get(k);
       if (other && !mine.ssid) {
         if (p.type === "wifi") mine.ssid = "Another network of this configuration has this name.";
-        else mine.conflict = `${other} in this configuration already sets ${k.startsWith("feature:smb1protocol") ? "SMB1" : "the same thing"}.`;
+        // Background activity stands for services and policies its form does not name, so the message does.
+        else mine.conflict = `${other} in this configuration already sets ${k.startsWith("feature:smb1protocol") ? "SMB1" : /^(service|registry):/.test(k) ? keyLabel(k) : "the same thing"}.`;
         break;
       }
       seen.set(k, def.labelOf(p.draft));

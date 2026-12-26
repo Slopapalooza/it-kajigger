@@ -1472,6 +1472,7 @@ fn a_ledger_that_cannot_be_read_now_is_tried_again_and_never_replaced() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+mod background_activity;
 mod firewall_profiles;
 mod kept;
 mod report;

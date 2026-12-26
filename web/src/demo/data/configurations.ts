@@ -8,6 +8,7 @@
 // Wi-Fi, VPN, firewall rules, OneDrive, Office, and Remote Desktop. "Encryption and firewall" is on a pilot, and "Server
 // security" only reports.
 
+import { BACKGROUND, backgroundKeys } from "@/lib/configCatalog";
 import { browserNames, CONFIG_AGENT, type ConfigDeviceCounts, type ConfigMode, type ConfigRollout, type RolloutRequest } from "@/lib/configurations";
 import { groupPolicyDraftOf, groupPolicyKeys } from "@/lib/policyTemplates";
 import { deviceByName, devices, type DemoDevice } from "./base";
@@ -20,7 +21,7 @@ type PartType =
   | "wifi" | "browser" | "firefox" | "taskbar" | "explorer" | "wallpaper" | "time" | "power" | "screen_lock" | "local_accounts" | "password_policy"
   | "hardening" | "restrictions" | "features_services" | "registry" | "group_policy" | "script"
   | "domain_join" | "device_name" | "admin_password" | "local_groups" | "mapped_drives" | "printers" | "certificates" | "firewall_rules" | "vpn"
-  | "onedrive" | "remote_desktop" | "office" | "bitlocker" | "firewall_profiles";
+  | "onedrive" | "remote_desktop" | "office" | "bitlocker" | "firewall_profiles" | "background_activity";
 /** `has_password`: the part's one secret is stored (a Wi-Fi password, a join password, an L2TP pre-shared key). */
 type Part = { id: number; type: PartType; settings: Record<string, any>; has_password: boolean; secret_version: number; refused?: { device_id: number; at: string; detail: string } | null };
 type Rec = {
@@ -44,7 +45,7 @@ const TYPES: PartType[] = [
   "wifi", "browser", "firefox", "taskbar", "explorer", "wallpaper", "time", "power", "screen_lock", "local_accounts", "password_policy",
   "hardening", "restrictions", "features_services", "registry", "group_policy", "script",
   "domain_join", "device_name", "admin_password", "local_groups", "mapped_drives", "printers", "certificates", "firewall_rules", "vpn",
-  "onedrive", "remote_desktop", "office", "bitlocker", "firewall_profiles",
+  "onedrive", "remote_desktop", "office", "bitlocker", "firewall_profiles", "background_activity",
 ];
 const MULTIPLE = new Set<PartType>(["wifi", "registry", "group_policy", "script", "local_groups", "mapped_drives", "printers", "certificates", "firewall_rules", "vpn"]);
 /** The secret a part needs by its settings ("" for none). */
@@ -57,7 +58,7 @@ const LABELS: Record<string, string> = {
   firewall_rules: "Firewall rules",
   browser: "Chrome, Edge, and Brave", firefox: "Firefox", taskbar: "Taskbar and Start", explorer: "File Explorer", wallpaper: "Wallpaper and lock screen", time: "Time and time zone",
   power: "Power and sleep", screen_lock: "Screen lock and sign-in", local_accounts: "Local accounts", password_policy: "Password and lockout policy",
-  bitlocker: "BitLocker", firewall_profiles: "Windows Firewall", hardening: "Security hardening", restrictions: "Restrictions and privacy", features_services: "Features and services", group_policy: "Group Policy settings",
+  bitlocker: "BitLocker", firewall_profiles: "Windows Firewall", hardening: "Security hardening", restrictions: "Restrictions and privacy", features_services: "Features and services", background_activity: "Background activity", group_policy: "Group Policy settings",
 };
 
 // The standard workstation: most of the stage 2 sections in one bundle.
@@ -73,6 +74,7 @@ const acme: Record<string, Record<string, any>> = {
   hardening: { smb1_off: true, llmnr_off: true, netbios_off: true, wdigest_off: true, autorun_off: true, ps_script_block_logging: true, smb_signing_required: true },
   restrictions: { removable_storage: "read_only", consumer_features: "off", advertising_id: "off", activity_history: "off" },
   password_policy: { min_length: 12, max_age_days: 0, history: 10, complexity: true, lockout_threshold: 10, lockout_duration_minutes: 15, lockout_reset_minutes: 15, on_domain: "skip" },
+  background_activity: { compatibility_appraiser_off: true, error_reporting_off: true, offline_maps_off: true, xbox_off: true, widgets_off: true, search_indexing_off: false },
   features_services: { features: [{ name: "MicrosoftWindowsPowerShellV2Root", state: "disabled" }], services: [{ name: "RemoteRegistry", startup: "disabled", status: "stopped" }] },
   registry: { hive: "machine", values: [{ path: "SOFTWARE\\Acme\\Client", name: "Server", type: "sz", data: "app.acme.example" }, { path: "SOFTWARE\\Acme\\Client", name: "Port", type: "dword", data: 8443 }] },
   group_policy: demoGroupPolicy("machine", [{ policy: "Acme.Policies.Client::AutoUpdate", options: { Channel: "Stable", Hours: 12, Metered: false } }, { policy: "Acme.Policies.Client::HideTips" }]),
@@ -204,7 +206,7 @@ const records: Rec[] = [
   {
     id: 5, name: "Acme standard workstation", description: "The baseline every workstation gets: time, power, screen lock, File Explorer, the company wallpaper, hardening, and a BitLocker check.",
     all_clients: true, client_ids: [], device_class: "workstation",
-    parts: (["time", "power", "screen_lock", "explorer", "wallpaper", "hardening", "restrictions", "password_policy", "features_services", "registry", "script", "group_policy"] as PartType[])
+    parts: (["time", "power", "screen_lock", "explorer", "wallpaper", "hardening", "restrictions", "password_policy", "features_services", "registry", "script", "group_policy", "background_activity"] as PartType[])
       .map((type, i) => ({ id: 51 + i, type, settings: acme[type]!, has_password: false, secret_version: 0 })),
     revision: 1, created_at: daysAgo(15), created_by_name: "Priya Shah", updated_at: daysAgo(15), updated_by_name: "Priya Shah",
   },
@@ -304,6 +306,7 @@ function keysOf(p: Part): string[] {
   if (p.type === "printers") return [...(p.settings.tcpip ?? []).map((x: { name: string }) => `printer:${x.name.toLowerCase()}`), ...(p.settings.shared ?? []).map((x: { path: string }) => `printer:${x.path.toLowerCase()}`)];
   if (p.type === "office" || p.type === "onedrive" || p.type === "remote_desktop") return Object.keys(p.settings).filter((k) => !["skip_admins", "apps", "tenant_id"].includes(k)).map((k) => `${p.type}:${k}`);
   if (p.type === "features_services") return [...(p.settings.features ?? []).map((f: any) => `feature:${f.name.toLowerCase()}`), ...(p.settings.services ?? []).map((x: any) => `service:${x.name.toLowerCase()}`)];
+  if (p.type === "background_activity") return BACKGROUND.filter((b) => p.settings[b.key] !== undefined).flatMap(backgroundKeys);
   if (p.type === "firefox") return (p.settings.policies as { name: string }[]).map((x) => `firefox:${x.name.toLowerCase()}`);
   if (p.type !== "browser") return Object.keys(p.settings).filter((k) => !["skip_admins", "on_domain"].includes(k)).map((k) => `${p.type}:${k}`);
   const all = p.settings.browsers as string[];

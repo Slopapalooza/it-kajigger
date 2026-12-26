@@ -459,6 +459,9 @@ rules, OneDrive folder backup, Remote Desktop.
   settings and the exceptions.
 - *Group Policy settings* (`group_policy`): picked by name from imported administrative templates; the server turns them
   into registry values, so agents need nothing new. No template ships with IT-Kajigger.
+- *Background activity* (`background_activity`, added 2026-12-26, agent 0.1.48): a fixed list of Microsoft services, tasks,
+  and policies to turn off. Its policies share their conflict keys with `registry` parts instead of being reserved, so
+  configurations that already set one of them keep working.
 
 ## 11. Lab items (unverified until tested)
 
@@ -472,6 +475,8 @@ rules, OneDrive folder backup, Remote Desktop.
 - Windows Firewall turned back on after someone turned it off, with a domain's Group Policy, and beside another firewall.
 - Report-only configurations: that nothing on the device changes, for every type.
 - A few of Microsoft's own templates' settings, machine and user, on Windows 10 and 11.
+- Background activity: every task as SYSTEM on Windows 10, 11, and Server, SysMain off across a restart, and the rest of
+  16.41's list.
 
 ## 12. Decisions
 

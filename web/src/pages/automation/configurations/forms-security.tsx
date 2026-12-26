@@ -1,9 +1,9 @@
 // Security sections: BitLocker (agent protocol 16.40), Windows Firewall (16.37), hardening (16.14), restrictions and
-// privacy (16.15), and Windows features and services (16.17).
+// privacy (16.15), Windows features and services (16.17), and background activity (16.41).
 import { AlertTriangle, Plus, Trash2 } from "lucide-react";
 import { Link } from "react-router";
 import { Button, Checkbox, IconButton, Input, Select } from "@/components/ui";
-import { featureProblem, HARDENING, RESTRICTIONS, SERVICE_STARTUP, serviceProblem, YES_NO } from "@/lib/configCatalog";
+import { BACKGROUND, backgroundKeys, featureProblem, HARDENING, RESTRICTIONS, SERVICE_STARTUP, serviceProblem, YES_NO } from "@/lib/configCatalog";
 import { FIREWALL_PROFILES } from "@/lib/configurations";
 import { useScope } from "@/lib/scope";
 import { randomId } from "../shared";
@@ -143,6 +143,42 @@ export const hardeningDef: PartDef<HardeningDraft> = {
   // As the server: SMB1 shares its key with features_services, and NetBIOS has one key for every adapter (16.14).
   conflictKeys: (d) => HARDENING.filter((h) => d[h.key]).map((h) => (h.key === "smb1_off" ? "feature:smb1protocol" : h.key === "netbios_off" ? "hardening:netbios" : `hardening:${h.key}`)),
   Fields: HardeningFields,
+};
+
+// ---------------------------------------------------------------- background activity
+
+export type BackgroundDraft = Record<string, string>;
+
+function BackgroundFields({ draft: d, set, problems }: PartFieldsProps<BackgroundDraft>) {
+  return (
+    <div className="space-y-4">
+      <p className="text-[13px] text-ink-600">
+        Windows works without each of these. The agent checks every hour that they are still off, because Windows updates can turn them back on.
+      </p>
+      <RowList>
+        {BACKGROUND.map((b) => (
+          <SettingRow key={b.key} label={b.label} help={b.help}
+            note={d[b.key] === "false" ? "Stays as it is on the device, even if a configuration lower in the order turns it off." : d[b.key] === "true" && b.risk ? <Risk>{b.risk}</Risk> : undefined}>
+            <LeaveSelect ariaLabel={b.label} className="w-36" value={d[b.key] ?? ""} onChange={(v) => set((x) => ({ ...x, [b.key]: v }))} choices={YES_NO} />
+          </SettingRow>
+        ))}
+      </RowList>
+      <p className="text-[12.5px] text-ink-500">
+        Any other service can be turned off by its name under Features and services. How much diagnostic data Windows sends is under Restrictions and privacy.
+      </p>
+      {problems.empty && <p className="text-[13px] text-red-600">{problems.empty}</p>}
+    </div>
+  );
+}
+
+export const backgroundDef: PartDef<BackgroundDraft> = {
+  blank: () => ({ compatibility_appraiser_off: "true", error_reporting_off: "true" }),
+  draftOf: (s) => Object.fromEntries(BACKGROUND.map((b) => [b.key, boolText(s[b.key])])),
+  settingsOf: (d) => Object.fromEntries(BACKGROUND.filter((b) => d[b.key]).map((b) => [b.key, textBool(d[b.key]!)])),
+  labelOf: () => "Background activity",
+  problemsOf: (d): Problems => (BACKGROUND.some((b) => d[b.key]) ? {} : { empty: EMPTY }),
+  conflictKeys: (d) => BACKGROUND.filter((b) => d[b.key]).flatMap(backgroundKeys),
+  Fields: BackgroundFields,
 };
 
 // ---------------------------------------------------------------- restrictions and privacy

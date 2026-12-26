@@ -164,6 +164,7 @@ const UNDO_NOTE: Partial<Record<ConfigType, string>> = {
   onedrive: ". Folders already moved to OneDrive stay there.",
   remote_desktop: ", and each firewall rule goes back to how it was.",
   firewall_profiles: ", and the firewall is off again where it was off before.",
+  background_activity: ", and services that were running before are started again.",
 };
 /** Types whose removal changes nothing on devices, with what stays. */
 const NO_UNDO: Partial<Record<ConfigType, string>> = {

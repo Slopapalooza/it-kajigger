@@ -19,6 +19,8 @@ mod firefox;
 pub use firefox::*;
 mod firewall_profiles;
 pub use firewall_profiles::*;
+mod background_activity;
+pub use background_activity::*;
 pub mod x509;
 
 /// The capability for the whole feature, and one per type.
@@ -154,6 +156,7 @@ pub enum ConfigBody {
     Office(OfficeSettings),
     Firefox(FirefoxSettings),
     FirewallProfiles(FirewallProfilesSettings),
+    BackgroundActivity(BackgroundActivitySettings),
 }
 
 impl ConfigBody {
@@ -188,6 +191,7 @@ impl ConfigBody {
             ConfigBody::Office(_) => "office",
             ConfigBody::Firefox(_) => "firefox",
             ConfigBody::FirewallProfiles(_) => "firewall_profiles",
+            ConfigBody::BackgroundActivity(_) => "background_activity",
         }
     }
 
@@ -241,6 +245,7 @@ impl ConfigBody {
             ConfigBody::Office(o) => o.keys(),
             ConfigBody::Firefox(f) => f.keys(),
             ConfigBody::FirewallProfiles(f) => f.keys(),
+            ConfigBody::BackgroundActivity(b) => b.keys(),
         }
     }
 }
@@ -789,6 +794,9 @@ fn parse_item(id: i64, revision: i64, obj: &Map<String, Value>) -> ConfigItem {
             "firefox" => ConfigBody::Firefox(firefox::parse_firefox(settings)?),
             "firewall_profiles" => {
                 ConfigBody::FirewallProfiles(firewall_profiles::parse_firewall_profiles(settings)?)
+            }
+            "background_activity" => {
+                ConfigBody::BackgroundActivity(background_activity::parse_background_activity(settings)?)
             }
             other => return Err(format!("unsupported type \"{}\"", short(other))),
         };

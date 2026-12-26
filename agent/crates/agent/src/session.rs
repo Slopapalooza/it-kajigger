@@ -1071,7 +1071,7 @@ INJECTED","x":1}"#;
                 assert_eq!(h.policy_version, 0);
                 assert!(!h.isolation_actual);
                 assert_eq!(h.os_family, platform::os_family());
-                assert_eq!(h.capabilities.len(), 54);
+                assert_eq!(h.capabilities.len(), 55);
                 assert!(h.capabilities.iter().any(|c| c == "script_fields"));
                 assert!(h.capabilities.iter().any(|c| c == "config.admin_password"));
                 assert!(h.capabilities.iter().any(|c| c == "file_library"));

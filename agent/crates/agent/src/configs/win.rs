@@ -455,10 +455,13 @@ impl System for Windows {
     }
 
     fn place_write(&self, place: &Place, value: &Value) -> io::Result<bool> {
-        // The never-managed lists hold here too, whatever the engine asks for (16.17).
+        // The never-managed lists hold here too, whatever the engine asks for (16.17), and so does the list of tasks (16.41).
         let refused = match place {
             Place::Service { name } => kajigger_common::configs::service_refused(name),
             Place::Feature { name } => kajigger_common::configs::feature_refused(name),
+            Place::Task { path } if !kajigger_common::configs::background_task(path) => {
+                Some("this scheduled task is never managed here".into())
+            }
             _ => None,
         };
         if let Some(why) = refused {

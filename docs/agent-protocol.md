@@ -2918,7 +2918,8 @@ and revision. The agent applies items, keeps them applied, undoes them when they
 Capabilities (agent 0.1.44 and later): `configurations` (the policy section, the inventory section, the events, the
 secret messages, and `configurations_retry`), and one per type: `config.wifi`, `config.browser`, `config.taskbar`. The
 server sends the section only to an agent that announced `configurations`, and an item only when the agent announced
-its type; while the device is offline it goes by the last reported agent version (0.1.44 supports all three).
+its type; while the device is offline it goes by the last reported agent version (0.1.44 supports all three; `background_activity`,
+16.41, needs 0.1.48).
 
 ### 16.1 Policy section `configurations`
 
@@ -3667,11 +3668,11 @@ absent (left alone). `wdigest_off` takes only `true`: turning it off would only 
   belong to this type (it sets them through the service manager, not as registry values), so a `registry` part may
   not name them (16.7); the `time` type keeps `W32Time` and `tzautoupdate`.
 - Conflict keys: `feature:<name in lowercase>` and `service:<name in lowercase>`. `feature:smb1protocol` is shared
-  with `hardening.smb1_off` (16.14).
+  with `hardening.smb1_off` (16.14), and `service:<name>` with the services `background_activity` turns off (16.41).
 
 ### 16.18 Stage 3 types: common rules
 
-Sections 16.18 to 16.31, 16.36, and 16.37 are the stage 3 contract. The common rules of 16.5 hold for them too (settings, unknown
+Sections 16.18 to 16.31, 16.36, 16.37, and 16.41 are the stage 3 contract. The common rules of 16.5 hold for them too (settings, unknown
 fields refused, machine values enforced, user values as `taskbar`, typed places, Group Policy); this section adds
 what is new.
 
@@ -3692,6 +3693,7 @@ what is new.
 | `office` | 16.31 | `config.office` | `user` when a user setting is set, else `machine` | no |
 | `firefox` | 16.36 | `config.firefox` | machine | no |
 | `firewall_profiles` | 16.37 | `config.firewall_profiles` | machine | no |
+| `background_activity` | 16.41 | `config.background_activity` | machine | no |
 
 - **Capabilities.** As in stages 1 and 2, the server sends a part only to an agent that announced its type. An
   enterprise Wi-Fi part (16.26) also needs `config.wifi_enterprise`: earlier agents read `security` strictly and
@@ -4794,3 +4796,54 @@ recovery key first. It needs the capability `bitlocker_enable`, not `configurati
 A drive that is encrypted while its protection is suspended is resumed with the job `bitlocker_resume` (section 3.3),
 once the device has restarted since the server first saw it suspended and a day has passed, so a firmware update that
 suspended BitLocker on purpose is not disturbed. Removing the part never decrypts anything.
+
+### 16.41 Type `background_activity`: Microsoft's background services and tasks turned off (machine)
+
+```json
+{ "compatibility_appraiser_off": true, "error_reporting_off": true, "search_indexing_off": false }
+```
+
+Capability `config.background_activity` (agent 0.1.48 and later); one part per bundle. Each switch stands for services,
+scheduled tasks, and Windows policies that Windows works without and that are known to keep the disk or the processor busy.
+A part names switches only: what each one touches is fixed in the agent, and the server holds the same list for the
+conflict keys. At least one switch; unknown fields are refused.
+
+| Switch | Services | Scheduled tasks (below `\Microsoft\Windows\` unless said) | Policies (`HKLM\SOFTWARE\Policies\Microsoft\`, `REG_DWORD`) |
+|---|---|---|---|
+| `compatibility_appraiser_off` | `InventorySvc` | `Application Experience\`: `Microsoft Compatibility Appraiser`, `Microsoft Compatibility Appraiser Exp`, `ProgramDataUpdater`, `MareBackup` | `Windows\AppCompat`: `AITEnable` 0, `DisableInventory` 1 |
+| `error_reporting_off` | `WerSvc` | `Windows Error Reporting\QueueReporting` | `Windows\Windows Error Reporting`: `Disabled` 1 |
+| `telemetry_service_off` | `DiagTrack` | | |
+| `customer_experience_off` | | `Customer Experience Improvement Program\`: `Consolidator`, `UsbCeip`; `Device Information\`: `Device`, `Device User`; `DiskDiagnostic\Microsoft-Windows-DiskDiagnosticDataCollector`; `Feedback\Siuf\`: `DmClient`, `DmClientOnScenarioDownload` | `SQMClient\Windows`: `CEIPEnable` 0 |
+| `compatibility_assistant_off` | `PcaSvc` | `Application Experience\PcaPatchDbTask` | `Windows\AppCompat`: `DisablePCA` 1 |
+| `sysmain_off` | `SysMain` | | |
+| `media_sharing_off` | `WMPNetworkSvc` | | |
+| `search_indexing_off` | `WSearch` | | |
+| `update_sharing_off` | | | `Windows\DeliveryOptimization`: `DODownloadMode` 0 |
+| `offline_maps_off` | `MapsBroker` | `Maps\`: `MapsToastTask`, `MapsUpdateTask` | `Windows\Maps`: `AutoDownloadAndUpdateMapData` 0 |
+| `xbox_off` | `XblGameSave`, `XblAuthManager`, `XboxGipSvc`, `XboxNetApiSvc` | `\Microsoft\XblGameSave\XblGameSaveTask` | `Windows\GameDVR`: `AllowGameDVR` 0 |
+| `widgets_off` | | | `Dsh`: `AllowNewsAndInterests` 0; `Windows\Windows Feeds`: `EnableFeeds` 0 |
+
+- **`true`** sets the policies, turns the tasks off and ends a run already under way, and disables and stops the services,
+  in the order of the table, so a service stops before the ones it needs. A service another running service needs is
+  `failed` until that one stops, as in 16.17.
+- **`false`** changes nothing on the device. It holds the switch's keys, so a weaker configuration does not turn it off
+  there, and what one turned off before is undone. Its keys are `applied`.
+- **What this Windows does not have** is `applied` without a detail: versions differ in their services and tasks, and one
+  that is not there does not run.
+- **Delivery Optimization's service** is never disabled, because Windows Update downloads through it. The policy stops
+  only the sharing with other devices.
+- **Tasks** are read and changed with `schtasks.exe` from System32 (`/Query /TN <path> /XML`, where a missing `Enabled`
+  under `Settings` means on; `/Change /ENABLE` or `/DISABLE`; `/End`). `schtasks` ends the same way for a
+  missing task and an unreadable one, so a task without its file below `System32\Tasks` counts as missing; nothing else is
+  taken from that file, and the scheduler's registry list is not used, because it keeps entries of tasks Windows has
+  removed. The agent refuses to change any task not in the table.
+- **Checks** hourly. Windows updates turn some of these back on; that is drift, and is corrected and counted as such.
+- **Undo:** policies and tasks go back to what they were, a service to its earlier start type, and it is started again if
+  it was running before. Places are undone in reverse order, so a service is back before the ones that need it.
+- **Conflict keys:** `background:<switch>` for a switch's tasks together; `service:<name>`, shared with
+  `features_services` (16.17); and `registry:hklm:<path>|<name>` for each policy, shared with `registry` and
+  `group_policy` (16.7, 16.39). So a stronger part of any of these types takes only what it sets itself. The policies are
+  not typed places (16.5): a `registry` or `group_policy` part may keep setting them.
+- **Lab items:** every task turned off and on again as SYSTEM on Windows 10, 11, and Server; `SysMain` off across a
+  restart, that `BootId` (16.5) still rises; a feature update on a device with `compatibility_appraiser_off`; what a crash
+  still leaves in the event log with `error_reporting_off`; a cumulative update that turns services or tasks back on.
