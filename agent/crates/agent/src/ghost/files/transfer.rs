@@ -87,6 +87,7 @@ fn end(t: Transfer) {
 
 /// Drops transfers that waited too long. Streams and uploads in progress time out on their own.
 pub fn purge() {
+    super::win::scan::purge();
     let now = Instant::now();
     let mut map = transfers();
     let old: Vec<String> = map
@@ -105,9 +106,11 @@ pub fn purge() {
     }
 }
 
-/// Ends every transfer of a workspace (it closed, expired, or was replaced), and cancels its running jobs.
+/// Ends every transfer of a workspace (it closed, expired, or was replaced), cancels its running jobs, and forgets its
+/// disk space scan.
 pub fn end_workspace(workspace_id: i64) {
     super::jobs::end_workspace(workspace_id);
+    super::win::scan::end_workspace(workspace_id);
     let ended: Vec<Transfer> = {
         let mut map = transfers();
         let ids: Vec<String> = map

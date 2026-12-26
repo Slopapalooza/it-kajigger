@@ -23,7 +23,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use windows_sys::Win32::Foundation::{GetLastError, LocalFree, ERROR_DIR_NOT_EMPTY, ERROR_NO_MORE_FILES, HANDLE};
+use windows_sys::Win32::Foundation::{
+    GetLastError, LocalFree, ERROR_DIR_NOT_EMPTY, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, ERROR_OPERATION_ABORTED,
+    HANDLE,
+};
 use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
 use windows_sys::Win32::Security::{OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -40,7 +43,7 @@ use windows_sys::Win32::System::IO::DeviceIoControl;
 use super::path::{self, LocalPath};
 use super::pe::{self, ReadAt};
 use super::{
-    actual_json, attribute_names, cloud_only, exact_time, local_path, not_kept, not_protected, protected, Entry, Expect,
+    actual_json, attribute_names, cloud_folder, cloud_only, exact_time, local_path, not_kept, not_protected, protected, Entry, Expect,
     Facts, ListParams, Problem, MAX_ENTRIES, MAX_TRANSFER_BYTES,
 };
 use crate::ghost::winutil::{sid_to_account, wide};
@@ -48,11 +51,22 @@ use crate::ghost::winutil::{sid_to_account, wide};
 #[path = "tree.rs"]
 mod tree;
 pub use tree::{copy, delete_tree, move_item, summary};
+#[path = "scan.rs"]
+pub mod scan;
+#[path = "empty.rs"]
+mod empty;
+pub use empty::empty;
+#[path = "profile.rs"]
+mod profile;
+pub use profile::remove as remove_profile;
+#[path = "watch.rs"]
+mod watch;
 
 // ------------------------------------------------------------------- native opens
 
 const STATUS_OPLOCK_BREAK_IN_PROGRESS: i32 = 0x108;
 const STATUS_SHARING_VIOLATION: i32 = 0xC000_0043_u32 as i32;
+const STATUS_OBJECT_NAME_INVALID: i32 = 0xC000_0033_u32 as i32;
 const STATUS_OBJECT_NAME_NOT_FOUND: i32 = 0xC000_0034_u32 as i32;
 const STATUS_OBJECT_PATH_NOT_FOUND: i32 = 0xC000_003A_u32 as i32;
 const STATUS_OBJECT_NAME_COLLISION: i32 = 0xC000_0035_u32 as i32;
@@ -70,6 +84,8 @@ const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
 const FILE_NON_DIRECTORY_FILE: u32 = 0x40;
 const FILE_COMPLETE_IF_OPLOCKED: u32 = 0x100;
 const FILE_OPEN_BY_FILE_ID: u32 = 0x2000;
+/// Lets the backup and restore privileges count, where the thread has them on.
+const FILE_OPEN_FOR_BACKUP_INTENT: u32 = 0x4000;
 const FILE_OPEN_REPARSE_POINT: u32 = 0x20_0000;
 const OBJ_CASE_INSENSITIVE: u32 = 0x40;
 
@@ -88,6 +104,7 @@ const SHARE_WRITE: u32 = 0x2;
 const SHARE_DELETE: u32 = 0x4;
 const SHARE_ALL: u32 = SHARE_READ | SHARE_WRITE | SHARE_DELETE;
 
+const ATTRIBUTE_READ_ONLY: u32 = 0x1;
 const ATTRIBUTE_DIRECTORY: u32 = 0x10;
 const ATTRIBUTE_NORMAL: u32 = 0x80;
 const ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
@@ -101,6 +118,14 @@ const NAME_SURROGATE: u32 = 0x2000_0000;
 
 const FILE_RENAME_INFORMATION: u32 = 10;
 const FILE_HARD_LINK_INFORMATION: u32 = 46;
+
+/// How long deleting an item may wait for a program that was asked to let go of it.
+const DELETE_WITHIN: Duration = Duration::from_secs(15);
+/// The same for all items of a folder together.
+const DELETE_ALL_WITHIN: Duration = Duration::from_secs(5 * 60);
+
+/// How long renaming a folder may wait for whoever has something in it open.
+const RENAME_WITHIN: Duration = Duration::from_secs(5);
 
 /// How long an open waits for a cooperating holder (the search indexer, a scanner) to let go.
 const PATIENCE: Duration = Duration::from_secs(2);
@@ -180,6 +205,18 @@ fn utf16(s: &str) -> Vec<u16> {
 /// opportunistic lock (a user may take one on any file they can read and never let go); an open that has to is
 /// retried, as is one that conflicts with someone's sharing, until [`PATIENCE`] runs out. Errors are NT statuses.
 fn nt_create(root: Option<&File>, name: &[u16], how: How) -> Result<File, i32> {
+    nt_create_within(root, name, how, PATIENCE)
+}
+
+/// [`nt_create`] with its own patience: none at all where items in use are simply left.
+///
+/// Below a folder, `name` is one name. Windows makes none with a separator in it, but another system may have written
+/// one to the drive, and it would lead elsewhere, through links on the way as well: such an item is not opened.
+fn nt_create_within(root: Option<&File>, name: &[u16], how: How, patience: Duration) -> Result<File, i32> {
+    let separator = |c: &u16| [u16::from(b'\\'), u16::from(b'/'), u16::from(b':')].contains(c);
+    if root.is_some() && how.options & FILE_OPEN_BY_FILE_ID == 0 && name.iter().any(separator) {
+        return Err(STATUS_OBJECT_NAME_INVALID);
+    }
     if name.len() * 2 > usize::from(u16::MAX) {
         return Err(STATUS_OBJECT_NAME_NOT_FOUND);
     }
@@ -196,7 +233,7 @@ fn nt_create(root: Option<&File>, name: &[u16], how: How) -> Result<File, i32> {
         security_descriptor: null(),
         security_quality_of_service: null(),
     };
-    let deadline = Instant::now() + PATIENCE;
+    let deadline = Instant::now() + patience;
     loop {
         let mut handle: HANDLE = null_mut();
         let mut status_block = IoStatusBlock {
@@ -242,6 +279,7 @@ fn nt_create(root: Option<&File>, name: &[u16], how: How) -> Result<File, i32> {
 fn status_text(status: i32) -> String {
     match status {
         STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND => "not found".into(),
+        STATUS_OBJECT_NAME_INVALID => "its name is not one that Windows makes".into(),
         STATUS_ACCESS_DENIED => "access is denied".into(),
         STATUS_SHARING_VIOLATION => "in use: another program has it open and does not share it".into(),
         STATUS_OPLOCK_BREAK_IN_PROGRESS => "another program holds a lock on it and does not let go".into(),
@@ -283,6 +321,9 @@ pub struct Info {
     pub created: i64,
     pub modified: i64,
     pub accessed: i64,
+    /// When anything about it last changed, its name and its folder included; programs cannot set it as they can the
+    /// other times. 0 where the file system has no such time.
+    pub changed: i64,
 }
 
 impl Info {
@@ -341,6 +382,7 @@ pub fn info_of(f: &File) -> io::Result<Info> {
         created: basic.CreationTime,
         modified: basic.LastWriteTime,
         accessed: basic.LastAccessTime,
+        changed: basic.ChangeTime,
     })
 }
 
@@ -352,6 +394,11 @@ fn file_id(f: &File) -> io::Result<(u64, [u8; 16])> {
 /// The full name of an open file, on its drive letter, with long names (`C:\Windows\System32\config\SAM` also when it
 /// was opened as `C:\WINDOWS\SYSTEM~1\config\SAM`).
 fn final_path(f: &File) -> Option<LocalPath> {
+    LocalPath::parse(&final_text(f)?).ok()
+}
+
+/// The same as text, also for a name that [`LocalPath::parse`] does not take.
+fn final_text(f: &File) -> Option<String> {
     let mut buf = vec![0u16; 1024];
     loop {
         // SAFETY: the buffer has the length passed; the handle is valid while `f` lives.
@@ -374,8 +421,7 @@ fn final_path(f: &File) -> Option<LocalPath> {
             continue;
         }
         let text = String::from_utf16_lossy(&buf[..n]);
-        let plain = text.strip_prefix(r"\\?\")?;
-        return LocalPath::parse(plain).ok();
+        return text.strip_prefix(r"\\?\").map(str::to_string);
     }
 }
 
@@ -516,6 +562,39 @@ fn open_root(letter: char, access: u32) -> Result<File, Problem> {
     .map_err(|s| fail(&LocalPath::root(letter), s))
 }
 
+/// The label and the file system of the volume an open item is on.
+fn volume_names(f: &File) -> Option<(String, String)> {
+    let mut label = vec![0u16; 261];
+    let mut fs = vec![0u16; 64];
+    // SAFETY: the buffers have the lengths passed; the handle is valid while `f` lives.
+    let ok = unsafe {
+        GetVolumeInformationByHandleW(
+            f.as_raw_handle() as HANDLE,
+            label.as_mut_ptr(),
+            label.len() as u32,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            fs.as_mut_ptr(),
+            fs.len() as u32,
+        )
+    } != 0;
+    let text = |b: &[u16]| {
+        let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+        String::from_utf16_lossy(&b[..end])
+    };
+    ok.then(|| (text(&label), text(&fs)))
+}
+
+/// The size of a local drive and what is free on it.
+fn drive_space(letter: char) -> Option<(u64, u64)> {
+    let root = wide(format!("{letter}:\\"));
+    let (mut free, mut total) = (0u64, 0u64);
+    // SAFETY: NUL-terminated root path; the outputs are locals.
+    let ok = unsafe { GetDiskFreeSpaceExW(root.as_ptr(), &mut free, &mut total, null_mut()) } != 0;
+    ok.then_some((total, free))
+}
+
 fn drive_json(letter: char) -> Value {
     let name = format!("{letter}:\\");
     let root_w = wide(&name);
@@ -534,37 +613,17 @@ fn drive_json(letter: char) -> Value {
         }
         Err(Problem::Stale(_)) => return json!({ "name": name, "path": name, "kind": kind, "ready": false }),
     };
-    let mut label = vec![0u16; 261];
-    let mut fs = vec![0u16; 64];
-    // SAFETY: the buffers have the lengths passed; the handle is valid while `root` lives.
-    let ok = unsafe {
-        GetVolumeInformationByHandleW(
-            root.as_raw_handle() as HANDLE,
-            label.as_mut_ptr(),
-            label.len() as u32,
-            null_mut(),
-            null_mut(),
-            null_mut(),
-            fs.as_mut_ptr(),
-            fs.len() as u32,
-        )
-    } != 0;
-    let text = |b: &[u16]| {
-        let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
-        String::from_utf16_lossy(&b[..end])
-    };
-    let (mut free, mut total) = (0u64, 0u64);
-    // SAFETY: NUL-terminated root path; the outputs are locals.
-    let sized = unsafe { GetDiskFreeSpaceExW(root_w.as_ptr(), &mut free, &mut total, null_mut()) } != 0;
+    let (label, fs) = volume_names(&root).unzip();
+    let (total, free) = drive_space(letter).unzip();
     json!({
         "name": name,
         "path": name,
         "kind": kind,
         "ready": true,
-        "label": ok.then(|| text(&label)).filter(|l| !l.is_empty()),
-        "file_system": ok.then(|| text(&fs)).filter(|l| !l.is_empty()),
-        "size": sized.then_some(total),
-        "free": sized.then_some(free),
+        "label": label.filter(|l| !l.is_empty()),
+        "file_system": fs.filter(|l| !l.is_empty()),
+        "size": total,
+        "free": free,
     })
 }
 
@@ -595,17 +654,25 @@ pub fn drives() -> Result<Value, Problem> {
 /// A folder in a path, opened as itself relative to the one before it. A link is refused with its target. Folders on
 /// the way are only passed through; `list` opens one to read its entries.
 fn open_folder_in(parent: &File, name: &str, at: &LocalPath, list: bool) -> Result<File, Problem> {
-    let f = nt_create(
-        Some(parent),
-        &utf16(name),
-        How {
-            access: if list { FILE_LIST_DIRECTORY } else { 0 } | FILE_TRAVERSE | FILE_READ_ATTRIBUTES,
-            share: SHARE_ALL,
-            options: FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT,
-            disposition: FILE_OPEN,
-        },
-    )
-    .map_err(|s| fail(at, s))?;
+    open_folder_with(parent, &utf16(name), at, list, 0, PATIENCE)
+}
+
+/// [`open_folder_in`] by the name the disk has, with further `options` and its own patience.
+fn open_folder_with(
+    parent: &File,
+    name: &[u16],
+    at: &LocalPath,
+    list: bool,
+    options: u32,
+    patience: Duration,
+) -> Result<File, Problem> {
+    let how = How {
+        access: if list { FILE_LIST_DIRECTORY } else { 0 } | FILE_TRAVERSE | FILE_READ_ATTRIBUTES,
+        share: SHARE_ALL,
+        options: FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | options,
+        disposition: FILE_OPEN,
+    };
+    let f = nt_create_within(Some(parent), name, how, patience).map_err(|s| fail(at, s))?;
     let info = info_of(&f).map_err(|e| io_fail(at, e))?;
     if info.link() {
         return Err(link_refusal(&f, at));
@@ -615,29 +682,42 @@ fn open_folder_in(parent: &File, name: &str, at: &LocalPath, list: bool) -> Resu
 
 /// The folder that holds the last component of `p` (the root itself for a drive), each folder opened as itself.
 fn open_parent(p: &LocalPath) -> Result<File, Problem> {
+    open_parent_within(p, PATIENCE)
+}
+
+fn open_parent_within(p: &LocalPath, patience: Duration) -> Result<File, Problem> {
     let mut dir = open_root(p.drive, 0)?;
     let mut at = LocalPath::root(p.drive);
     for name in p.parts.iter().take(p.parts.len().saturating_sub(1)) {
-        at = at.child(name);
-        dir = open_folder_in(&dir, name, &at, false)?;
+        at.parts.push(name.clone());
+        dir = open_folder_with(&dir, &utf16(name), &at, false, 0, patience)?;
     }
     Ok(dir)
 }
 
 /// The folder `p`, for listing.
 fn open_folder(p: &LocalPath) -> Result<File, Problem> {
-    let parent = open_parent(p)?;
+    open_folder_within(p, PATIENCE)
+}
+
+/// [`open_folder`] with its own patience for each folder on the way.
+fn open_folder_within(p: &LocalPath, patience: Duration) -> Result<File, Problem> {
+    let parent = open_parent_within(p, patience)?;
     match p.name() {
         None => Ok(parent),
-        Some(name) => open_folder_in(&parent, name, p, true),
+        Some(name) => open_folder_with(&parent, &utf16(name), p, true, 0, patience),
     }
 }
 
 /// An item as itself (a link is the link), for its attributes and owner.
 fn open_item_in(parent: &File, name: &str, p: &LocalPath, access: u32) -> Result<File, Problem> {
+    open_entry_in(parent, &utf16(name), p, access)
+}
+
+fn open_entry_in(parent: &File, name: &[u16], p: &LocalPath, access: u32) -> Result<File, Problem> {
     nt_create(
         Some(parent),
-        &utf16(name),
+        name,
         How {
             access: access | FILE_READ_ATTRIBUTES,
             share: SHARE_ALL,
@@ -869,21 +949,36 @@ fn link_refusal(f: &File, at: &LocalPath) -> Problem {
 
 // --------------------------------------------------------------------------- listing
 
+/// The entries of a folder, and whether there were more than [`MAX_ENTRIES`].
 fn enumerate(dir: &File) -> io::Result<(Vec<Entry>, bool)> {
+    let mut out = Vec::new();
+    let whole = each_entry(dir, |e| {
+        if out.len() >= MAX_ENTRIES {
+            return false;
+        }
+        out.push(e);
+        true
+    })?;
+    Ok((out, !whole))
+}
+
+/// Hands every entry of a folder to `take` until it answers false. Whether the folder was read to its end.
+fn each_entry(dir: &File, mut take: impl FnMut(Entry) -> bool) -> io::Result<bool> {
     let h = dir.as_raw_handle() as HANDLE;
     let mut buf = vec![0u64; 64 * 1024 / 8];
     // Some room past what is handed to Windows, so the fixed part of the last entry can always be copied.
     let usable = (buf.len() * 8 - 128) as u32;
-    let mut out = Vec::new();
     let mut class = FileIdBothDirectoryRestartInfo;
     loop {
+        let first = class == FileIdBothDirectoryRestartInfo;
         // SAFETY: the buffer is at least `usable` bytes; the handle is valid while `dir` lives.
         let ok = unsafe { GetFileInformationByHandleEx(h, class, buf.as_mut_ptr() as *mut c_void, usable) };
         class = FileIdBothDirectoryInfo;
         if ok == 0 {
             // SAFETY: reads the thread's last error.
             let e = unsafe { GetLastError() };
-            if e == ERROR_NO_MORE_FILES {
+            // An empty drive with FAT or exFAT has no entries at all, not even `.`, and says so this way.
+            if e == ERROR_NO_MORE_FILES || (first && e == ERROR_FILE_NOT_FOUND) {
                 break;
             }
             return Err(io::Error::from_raw_os_error(e as i32));
@@ -902,23 +997,30 @@ fn enumerate(dir: &File) -> io::Result<(Vec<Entry>, bool)> {
             let name_units: Vec<u16> = (0..units)
                 .map(|i| unsafe { std::ptr::read_unaligned(base.add(name_at + i * 2) as *const u16) })
                 .collect();
-            let name = String::from_utf16_lossy(&name_units);
+            let (name, raw) = match String::from_utf16(&name_units) {
+                Ok(name) => (name, None),
+                Err(_) => (String::from_utf16_lossy(&name_units), Some(name_units.into_boxed_slice())),
+            };
             if name != "." && name != ".." {
-                if out.len() >= MAX_ENTRIES {
-                    return Ok((out, true));
-                }
                 let reparse = info.FileAttributes & ATTRIBUTE_REPARSE_POINT != 0;
                 let tag = if reparse { info.EaSize } else { 0 };
-                out.push(Entry {
+                let more = take(Entry {
                     name,
+                    raw,
                     folder: info.FileAttributes & ATTRIBUTE_DIRECTORY != 0,
                     link: reparse && tag & NAME_SURROGATE != 0,
                     size: info.EndOfFile.max(0) as u64,
+                    allocated: info.AllocationSize.max(0) as u64,
+                    id: info.FileId,
                     modified: info.LastWriteTime,
                     created: info.CreationTime,
+                    changed: info.ChangeTime,
                     attributes: info.FileAttributes,
                     tag,
                 });
+                if !more {
+                    return Ok(false);
+                }
             }
             if info.NextEntryOffset == 0 {
                 break;
@@ -926,7 +1028,7 @@ fn enumerate(dir: &File) -> io::Result<(Vec<Entry>, bool)> {
             offset += info.NextEntryOffset as usize;
         }
     }
-    Ok((out, false))
+    Ok(true)
 }
 
 fn entry_json(dir: &File, folder: &LocalPath, e: &Entry) -> Value {
@@ -940,12 +1042,12 @@ fn entry_json(dir: &File, folder: &LocalPath, e: &Entry) -> Value {
         "modified": exact_time(e.modified),
         "created": exact_time(e.created),
         "attributes": attribute_names(e.attributes),
-        "cloud_only": cloud_only(e.attributes),
+        "cloud_only": if e.folder { cloud_folder(e.attributes) } else { cloud_only(e.attributes) },
         "protected": protected(&path),
         "link": null,
     });
     if e.link {
-        v["link"] = match open_item_in(dir, &e.name, &path, 0) {
+        v["link"] = match open_entry_in(dir, &e.units(), &path, 0) {
             Ok(f) => link_of(&f, &path),
             Err(Problem::Failed(why) | Problem::Refused(why) | Problem::Partial(why, _)) => {
                 json!({ "type": "other", "target": null, "follow": null, "why_not": why })
@@ -962,7 +1064,8 @@ pub fn list(p: &ListParams) -> Result<Value, Problem> {
     let dir = open_folder(&path)?;
     let (entries, truncated) = enumerate(&dir).map_err(|e| io_fail(&path, e))?;
     let (page, total) = super::page(entries, p);
-    let items: Vec<Value> = page.iter().map(|e| entry_json(&dir, &path, e)).collect();
+    let mut items: Vec<Value> = page.iter().map(|e| entry_json(&dir, &path, e)).collect();
+    profile::mark(&dir, &path, &mut items);
     Ok(json!({
         "path": path.display(),
         "parent": path.parent().map(|p| p.display()),
@@ -1132,13 +1235,22 @@ pub fn open_for_download(path: &LocalPath) -> Result<(File, Facts, String), Prob
 /// The item a change acts on, as itself, held so nobody else writes to it, renames it, or deletes it meanwhile.
 /// `Ok(None)` when nothing has that name.
 fn open_for_change(parent: &File, name: &str, p: &LocalPath) -> Result<Option<(File, Info)>, Problem> {
+    open_for_change_with(parent, name, p, 0)
+}
+
+fn open_for_change_with(
+    parent: &File,
+    name: &str,
+    p: &LocalPath,
+    options: u32,
+) -> Result<Option<(File, Info)>, Problem> {
     let f = match nt_create(
         Some(parent),
         &utf16(name),
         How {
             access: DELETE | FILE_READ_ATTRIBUTES,
             share: SHARE_READ,
-            options: FILE_OPEN_REPARSE_POINT,
+            options: FILE_OPEN_REPARSE_POINT | options,
             disposition: FILE_OPEN,
         },
     ) {
@@ -1223,8 +1335,105 @@ fn rename_handle_in(f: &File, into: Option<&File>, new_name: &str) -> io::Result
     Ok(())
 }
 
+/// Whether an item was not renamed because it, or something in it, is open: with a lock, which its holder is asked to
+/// give up, the call waits and is given up.
+fn is_open(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(5 | 32)) || e.raw_os_error() == Some(ERROR_OPERATION_ABORTED as i32)
+}
+
+/// [`rename_handle_in`], again and again within `limit` while something in the folder is open, unless it is to `stop`.
+/// Windows renames no folder then, and a scan of ours may be what is reading it.
+fn rename_in_time(
+    held: &File,
+    into: Option<&File>,
+    to: &str,
+    limit: Duration,
+    stop: impl Fn() -> bool,
+) -> io::Result<()> {
+    let until = Instant::now() + limit;
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        // One attempt may wait as well, and nothing but its end lets this look at `stop`.
+        match watch::within(left.min(Duration::from_secs(1)), || rename_handle_in(held, into, to)) {
+            Err(e) if is_open(&e) && !left.is_zero() && !stop() => std::thread::sleep(Duration::from_millis(100)),
+            other => return other,
+        }
+    }
+}
+
+/// Why an item was not renamed or moved. For a folder, Windows says no more than that access is denied.
+fn not_renamed(p: &LocalPath, folder: bool, e: io::Error) -> Problem {
+    if folder && is_open(&e) {
+        Problem::Failed(format!(
+            "something in {} is open, so nothing was changed: a program uses it, or a scan is reading it",
+            p.display()
+        ))
+    } else {
+        io_fail(p, e)
+    }
+}
+
 /// Deletes the file (or empty folder, or link itself) of a handle opened with delete access.
 fn delete_handle(f: &File) -> io::Result<()> {
+    delete_handle_within(f, DELETE_WITHIN)
+}
+
+/// How long deleting the items of a folder may wait for programs that have them open: for each, and in all. When the
+/// time is used up, an item that a program does not let go of at once is left.
+#[derive(Debug, Clone, Copy)]
+struct Waits {
+    each: Duration,
+    left: Duration,
+}
+
+impl Default for Waits {
+    fn default() -> Waits {
+        Waits {
+            each: DELETE_WITHIN,
+            left: DELETE_ALL_WITHIN,
+        }
+    }
+}
+
+impl Waits {
+    /// Deleting takes this long also when nobody has the item open, so it neither counts nor is it cut short.
+    const AT_ONCE: Duration = Duration::from_millis(50);
+
+    fn limit(&self) -> Duration {
+        self.each.min(self.left).max(Waits::AT_ONCE)
+    }
+
+    fn took(&mut self, time: Duration) {
+        if time >= Waits::AT_ONCE {
+            self.left = self.left.saturating_sub(time);
+        }
+    }
+
+    /// How long opening an item may wait, which comes out of the same time.
+    fn patience(&self) -> Duration {
+        PATIENCE.min(self.left)
+    }
+
+    fn delete(&mut self, f: &File) -> io::Result<()> {
+        let began = Instant::now();
+        let done = delete_handle_within(f, self.limit());
+        self.took(began.elapsed());
+        done
+    }
+}
+
+fn delete_handle_within(f: &File, limit: Duration) -> io::Result<()> {
+    // A program that has the file open can be asked to let go, and nothing makes it answer.
+    watch::within(limit, || mark_deleted(f)).map_err(|e| {
+        if e.raw_os_error() == Some(ERROR_OPERATION_ABORTED as i32) {
+            io::Error::other("in use: another program has it open and does not let go")
+        } else {
+            e
+        }
+    })
+}
+
+fn mark_deleted(f: &File) -> io::Result<()> {
     let h = f.as_raw_handle() as HANDLE;
     let ex = FILE_DISPOSITION_INFO_EX {
         Flags: FILE_DISPOSITION_FLAG_DELETE
@@ -1244,24 +1453,78 @@ fn delete_handle(f: &File) -> io::Result<()> {
         return Ok(());
     }
     let e = io::Error::last_os_error();
-    // File systems without the newer call (FAT on a USB stick) take the older one.
+    // Windows before 10 1809, and file systems without the newer call (FAT on a USB stick), take the older one.
     if matches!(e.raw_os_error(), Some(1 | 50 | 87)) {
-        let old = FILE_DISPOSITION_INFO { DeleteFile: 1 };
-        // SAFETY: plain struct of the size passed.
-        let ok = unsafe {
-            SetFileInformationByHandle(
-                h,
-                FileDispositionInfo,
-                &old as *const _ as *const c_void,
-                std::mem::size_of_val(&old) as u32,
-            )
-        };
-        if ok != 0 {
-            return Ok(());
-        }
-        return Err(io::Error::last_os_error());
+        return mark_deleted_as_before(f);
     }
     Err(e)
+}
+
+/// [`mark_deleted`] with the call that every Windows and file system knows. It refuses what is read-only, as the
+/// Desktop, Documents, and other such folders of every profile are, so that attribute is taken off first.
+fn mark_deleted_as_before(f: &File) -> io::Result<()> {
+    let info = query::<FILE_BASIC_INFO>(f, FileBasicInfo);
+    let (was, changed) = info.map_or((0, 0), |i| (i.FileAttributes, i.ChangeTime));
+    let names = query::<FILE_STANDARD_INFO>(f, FileStandardInfo).map_or(1, |s| s.NumberOfLinks);
+    let writable = (was & ATTRIBUTE_READ_ONLY != 0)
+        .then(|| {
+            let how = How {
+                access: FILE_WRITE_ATTRIBUTES,
+                share: SHARE_ALL,
+                options: FILE_OPEN_REPARSE_POINT | FILE_OPEN_FOR_BACKUP_INTENT,
+                disposition: FILE_OPEN,
+            };
+            // No name below the item itself: this is the item again.
+            let again = nt_create_within(Some(f), &[], how, Duration::ZERO).ok()?;
+            set_attributes(&again, was & !ATTRIBUTE_READ_ONLY, 0).ok()?;
+            Some(again)
+        })
+        .flatten();
+    let old = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    // SAFETY: plain struct of the size passed.
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            f.as_raw_handle() as HANDLE,
+            FileDispositionInfo,
+            &old as *const _ as *const c_void,
+            std::mem::size_of_val(&old) as u32,
+        )
+    };
+    let done = if ok != 0 { Ok(()) } else { Err(io::Error::last_os_error()) };
+    // It stays, or the file stays under another name: then as it was, also in when it changed, which says whether it was
+    // moved in lately (`empty.rs`).
+    if let Some(again) = writable.filter(|_| done.is_err() || names > 1) {
+        if let Err(e) = set_attributes(&again, was, changed) {
+            log::warn!(target: "ghost", "an item that was not deleted is no longer read-only: {e}");
+        }
+    }
+    done
+}
+
+/// Sets an item's attributes, and when it changed: with 0, Windows notes the time of this change.
+fn set_attributes(f: &File, attributes: u32, changed: i64) -> io::Result<()> {
+    let info = FILE_BASIC_INFO {
+        // Zero leaves a time as it is, and would leave the attributes as well.
+        CreationTime: 0,
+        LastAccessTime: 0,
+        LastWriteTime: 0,
+        ChangeTime: changed,
+        FileAttributes: if attributes == 0 { ATTRIBUTE_NORMAL } else { attributes },
+    };
+    // SAFETY: plain struct of the size passed.
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            f.as_raw_handle() as HANDLE,
+            FileBasicInfo,
+            &info as *const _ as *const c_void,
+            std::mem::size_of_val(&info) as u32,
+        )
+    };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 fn already_exists(e: &io::Error) -> bool {
@@ -1285,11 +1548,11 @@ pub fn rename(path: &LocalPath, new_name: &str, expect: &Expect) -> Result<Value
     };
     check_names(&item, &info, path)?;
     check_expect(&parent, name, path, Some(&info), expect)?;
-    rename_handle(&item, new_name).map_err(|e| {
+    rename_in_time(&item, None, new_name, RENAME_WITHIN, || false).map_err(|e| {
         if already_exists(&e) {
             Problem::Failed(format!("an item named {new_name} already exists in that folder; nothing was changed"))
         } else {
-            io_fail(path, e)
+            not_renamed(path, info.directory && !info.link(), e)
         }
     })?;
     Ok(json!({ "path": dest.display(), "old_path": path.display(), "kind": info.facts().kind }))
@@ -1446,4 +1709,66 @@ pub fn facts_of(path: &LocalPath) -> Result<Facts, Problem> {
     let parent = open_parent(path)?;
     let item = open_item_in(&parent, path.name().unwrap_or(""), path, 0)?;
     Ok(info_of(&item).map_err(|e| io_fail(path, e))?.facts())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_with_a_separator_is_not_opened_below_a_folder() {
+        let windows = open_folder(&super::super::windows_folder()).unwrap();
+        let how = How {
+            access: FILE_READ_ATTRIBUTES,
+            share: SHARE_ALL,
+            options: FILE_OPEN_REPARSE_POINT,
+            disposition: FILE_OPEN,
+        };
+        let open = |name: &str| nt_create(Some(&windows), &utf16(name), how).map(|_| ());
+        assert_eq!(open("System32"), Ok(()));
+        for name in [r"System32\drivers", "System32/drivers", "explorer.exe::$DATA", r"\"] {
+            assert_eq!(open(name), Err(STATUS_OBJECT_NAME_INVALID), "{name}");
+        }
+        // The item itself, by no name.
+        assert_eq!(open(""), Ok(()));
+    }
+
+    #[test]
+    fn the_older_call_deletes_what_is_read_only_too() {
+        let dir = std::env::temp_dir().join(format!("itkj-old-delete-{}", uuid::Uuid::new_v4().simple()));
+        let root = LocalPath::parse(dir.to_str().unwrap()).unwrap();
+        std::fs::create_dir_all(dir.join(r"Documents\sub")).unwrap();
+        for name in ["file", "two"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        std::fs::hard_link(dir.join("two"), dir.join("names")).unwrap();
+        let read_only = |name: &str| std::fs::metadata(dir.join(name)).unwrap().permissions().readonly();
+        for name in ["Documents", "file", "two"] {
+            let mut p = std::fs::metadata(dir.join(name)).unwrap().permissions();
+            p.set_readonly(true);
+            std::fs::set_permissions(dir.join(name), p).unwrap();
+        }
+        let parent = open_folder(&root).unwrap();
+        let mark = |name: &str| {
+            let (f, _) = open_for_change(&parent, name, &root.child(name)).unwrap().unwrap();
+            mark_deleted_as_before(&f)
+        };
+        let changed = || {
+            let (f, _) = open_for_change(&parent, "Documents", &root.child("Documents")).unwrap().unwrap();
+            query::<FILE_BASIC_INFO>(&f, FileBasicInfo).unwrap().ChangeTime
+        };
+        let before = changed();
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(mark("Documents").is_err() && read_only("Documents"), "not empty: it stays as it was");
+        assert_eq!(changed(), before);
+        std::fs::remove_dir(dir.join(r"Documents\sub")).unwrap();
+        for name in ["Documents", "file", "two"] {
+            mark(name).unwrap();
+            assert!(!dir.join(name).exists(), "{name}");
+        }
+        assert!(read_only("names"), "the file's other name keeps what it had");
+        mark("names").unwrap();
+        drop(parent);
+        std::fs::remove_dir(&dir).unwrap();
+    }
 }

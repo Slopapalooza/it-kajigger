@@ -4,8 +4,8 @@
 // together, copied or cut and pasted elsewhere on the device, and text files open in an editor.
 import { useQueryClient } from "@tanstack/react-query";
 import {
-  ArrowDown, ArrowUp, ChevronDown, ChevronRight, ClipboardPaste, Cloud, Copy, Download, File as FileIcon, FileText, Fingerprint, Folder, FolderUp,
-  HardDrive, Info, Link2, Lock, Pencil, RefreshCcw, Ruler, Scissors, ShieldCheck, Trash2, TriangleAlert, Upload, X,
+  ArrowDown, ArrowUp, ChartPie, ChevronDown, ChevronRight, ClipboardPaste, Cloud, Copy, Download, File as FileIcon, FileText, Fingerprint, Folder, FolderUp,
+  HardDrive, Info, Link2, Lock, Pencil, RefreshCcw, Ruler, Scissors, ShieldCheck, Trash2, TriangleAlert, Upload, UserX, X,
 } from "lucide-react";
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { useSearchParams } from "react-router";
@@ -18,16 +18,17 @@ import { ghostCall, useGhostRead, type Workspace } from "./api";
 import { ReadOnlyBadge } from "./parts";
 import { ChangeDialog, outcomeMessage, type ChangeRequest } from "./ChangeDialog";
 import { setClip, useClip, type Clip } from "./files/clipboard";
-import { counted, downloadFile, expectOf, linkWords, MAX_BYTES, seen, uploadFile, type FileItem, type FileLink, type Summary } from "./files/common";
+import {
+  counted, downloadFile, driveFacts, driveName, expectOf, linkWords, MAX_BYTES, seen, uploadFile, type Drives, type FileItem, type FileLink, type Summary,
+} from "./files/common";
 import { DeleteDialog } from "./files/DeleteDialog";
 import { JobsStrip, useFileJobs } from "./files/jobs";
 import { PasteDialog } from "./files/PasteDialog";
+import { ProfileLine, RemoveProfileDialog } from "./files/profiles";
 import { isTextName } from "./files/text";
 import { MAX_TEXT_BYTES, TextEditor } from "./files/TextEditor";
 
 type Listing = { path: string; parent: string | null; protected: string | null; items: FileItem[]; total: number; offset: number; truncated: boolean };
-type Drive = { name: string; path: string; kind: string; ready: boolean; label?: string | null; file_system?: string | null; size?: number | null; free?: number | null; error?: string };
-type Drives = { drives: Drive[]; refused: { name: string; why: string }[] };
 type Version = {
   file_version?: string; product_version?: string; company?: string; description?: string; product?: string; original_name?: string; copyright?: string;
   file_version_text?: string; product_version_text?: string;
@@ -63,6 +64,7 @@ export default function FilesPanel({ ws }: { ws: Workspace }) {
   const [sp, setSp] = useSearchParams();
   const path = sp.get("path") || null;
   const go = (p: string | null) => setSp(p ? { panel: "files", path: p } : { panel: "files" });
+  const space = ws.files_scan_supported === false ? undefined : (p: string) => setSp({ panel: "space", path: p });
   const canChange = ws.write.includes("files");
   // Copies, moves, whole-folder deletes, and folder sizes need an agent with them (ghost_files_tree).
   const tree = ws.files_tree_supported !== false;
@@ -74,6 +76,7 @@ export default function FilesPanel({ ws }: { ws: Workspace }) {
   const [uploading, setUploading] = useState(false);
   const [editing, setEditing] = useState<FileItem | null>(null);
   const [deleting, setDeleting] = useState<FileItem[] | null>(null);
+  const [removing, setRemoving] = useState<FileItem | null>(null);
   const [pasting, setPasting] = useState(false);
   const [working, setWorking] = useState(0);
   const [selected, setSelected] = useState<Selection>(new Map());
@@ -82,7 +85,7 @@ export default function FilesPanel({ ws }: { ws: Workspace }) {
   const { toast } = useFeedback();
   useEffect(() => setSelected(new Map()), [path]);
 
-  if (ws.files_supported === false) {
+  if (ws.files_supported === false && ws.online) {
     return (
       <div>
         <h2 className="mb-3.5 text-xl font-semibold">Files</h2>
@@ -135,6 +138,7 @@ export default function FilesPanel({ ws }: { ws: Workspace }) {
     ...(canChange ? [
       { label: tree ? "Cut" : `Cut${newer}`, icon: Scissors, disabled: !tree || !!it.protected, onSelect: () => toClipboard("cut", [it]) },
       { label: "Rename", icon: Pencil, disabled: !!it.protected, onSelect: () => setRenaming(it) },
+      it.profile ? { label: "Remove profile…", icon: UserX, danger: !it.profile.why, disabled: !!it.profile.why, onSelect: () => setRemoving(it) } :
       { label: it.link ? "Delete the link" : it.folder ? (tree ? "Delete the folder…" : "Delete the empty folder") : "Delete", icon: Trash2, danger: true, disabled: !!it.protected, onSelect: () => remove([it]) },
     ] : []),
   ];
@@ -158,8 +162,8 @@ export default function FilesPanel({ ws }: { ws: Workspace }) {
       <Card pad={false} className="overflow-hidden">
         <PathBar path={path} onGo={go} />
         {path ? (
-          <FolderView ws={ws} path={path} onGo={go} onOpen={open} actions={actions} onUpload={canChange ? () => setUploading(true) : undefined}
-            selected={selected} onSelected={setSelected} clip={tree ? clip : null} canChange={canChange} onPaste={() => setPasting(true)}
+          <FolderView ws={ws} path={path} onGo={go} onOpen={open} actions={actions} onUpload={canChange ? () => setUploading(true) : undefined} onSpace={space}
+            onRemoveProfile={canChange ? setRemoving : undefined} selected={selected} onSelected={setSelected} clip={tree ? clip : null} canChange={canChange} onPaste={() => setPasting(true)}
             selectionBar={items.length > 0 && (
               <div className="flex min-h-[53px] flex-wrap items-center gap-2 border-b border-brand-100 bg-brand-50/60 px-3 py-2.5 text-[13px]">
                 <span className="font-medium text-ink-800">{counted(items.length, "item")} selected</span>
@@ -172,7 +176,7 @@ export default function FilesPanel({ ws }: { ws: Workspace }) {
               </div>
             )} />
         ) : (
-          <DrivesView ws={ws} onGo={go} />
+          <DrivesView ws={ws} onGo={go} onSpace={space} />
         )}
         <JobsStrip workspaceId={ws.id} jobs={jobs.data ?? []} />
         {transfers.length > 0 && <Transfers list={transfers} onClear={() => setTransfers((all) => all.filter((t) => t.state === "running"))} />}
@@ -182,6 +186,7 @@ export default function FilesPanel({ ws }: { ws: Workspace }) {
       {uploading && path && <UploadDialog ws={ws} folder={path} onClose={() => setUploading(false)} />}
       {editing && <TextEditor ws={ws} item={editing} canEdit={canChange} onClose={() => setEditing(null)} onDownload={download} />}
       {deleting && <DeleteDialog ws={ws} items={deleting} jobs={jobs.data ?? []} onWorking={onWorking} onClose={() => { setDeleting(null); setSelected(new Map()); }} />}
+      {removing && <RemoveProfileDialog ws={ws} it={removing} jobs={jobs.data ?? []} onWorking={onWorking} onClose={() => setRemoving(null)} />}
       {pasting && clip && path && <PasteDialog ws={ws} clip={clip} folder={path} jobs={jobs.data ?? []} onWorking={onWorking} onClose={() => setPasting(false)} />}
       <ChangeDialog workspace={ws} request={change} onClose={() => setChange(null)} onDone={() => setSelected(new Map())} />
     </div>
@@ -238,7 +243,7 @@ function PathBar({ path, onGo }: { path: string | null; onGo: (p: string | null)
   );
 }
 
-function DrivesView({ ws, onGo }: { ws: Workspace; onGo: (p: string) => void }) {
+function DrivesView({ ws, onGo, onSpace }: { ws: Workspace; onGo: (p: string) => void; onSpace?: (p: string) => void }) {
   const q = useGhostRead<Drives>(ws.id, "files.drives");
   if (q.isLoading) return <Loading label="Reading the device's drives" />;
   if (q.error) return <ErrorNote error={q.error} className="m-3" />;
@@ -249,22 +254,25 @@ function DrivesView({ ws, onGo }: { ws: Workspace; onGo: (p: string) => void }) 
         {drives.map((d) => {
           const used = d.size ? ((d.size - (d.free ?? 0)) / d.size) * 100 : 0;
           return (
-            <button key={d.path} type="button" disabled={!d.ready} onClick={() => onGo(d.path)}
-              className="flex items-start gap-3 rounded-lg border border-ink-200 px-3.5 py-3 text-left hover:border-brand-300 hover:bg-brand-50/40 disabled:cursor-default disabled:opacity-60 disabled:hover:border-ink-200 disabled:hover:bg-transparent">
-              <HardDrive className="mt-0.5 size-5 shrink-0 text-ink-500" />
-              <div className="min-w-0 flex-1">
-                <div className="truncate font-semibold text-ink-900">{d.label ? `${d.label} (${d.name.replace(/\\$/, "")})` : d.name}</div>
-                <div className="text-xs text-ink-500">{[d.kind === "fixed" ? "Local disk" : d.kind === "removable" ? "Removable" : d.kind === "cdrom" ? "Optical drive" : d.kind, d.file_system].filter(Boolean).join(" · ")}</div>
-                {d.ready && d.size ? (
-                  <>
-                    <Meter value={used} className="mt-2" />
-                    <div className="mt-1 text-xs text-ink-600">{fmtBytes(d.free)} free of {fmtBytes(d.size)}</div>
-                  </>
-                ) : (
-                  <div className="mt-1 text-xs text-ink-500">{d.error ?? (d.ready ? "" : "Not ready")}</div>
-                )}
-              </div>
-            </button>
+            <div key={d.path} className="flex flex-col">
+              <button type="button" disabled={!d.ready} onClick={() => onGo(d.path)}
+                className="flex flex-1 items-start gap-3 rounded-lg border border-ink-200 px-3.5 py-3 text-left hover:border-brand-300 hover:bg-brand-50/40 disabled:cursor-default disabled:opacity-60 disabled:hover:border-ink-200 disabled:hover:bg-transparent">
+                <HardDrive className="mt-0.5 size-5 shrink-0 text-ink-500" />
+                <div className="min-w-0 flex-1">
+                  <div className="truncate font-semibold text-ink-900">{driveName(d)}</div>
+                  <div className="text-xs text-ink-500">{driveFacts(d)}</div>
+                  {d.ready && d.size ? (
+                    <>
+                      <Meter value={used} className="mt-2" />
+                      <div className="mt-1 text-xs text-ink-600">{fmtBytes(d.free)} free of {fmtBytes(d.size)}</div>
+                    </>
+                  ) : (
+                    <div className="mt-1 text-xs text-ink-500">{d.error ?? (d.ready ? "" : "Not ready")}</div>
+                  )}
+                </div>
+              </button>
+              {onSpace && d.ready && <Button size="sm" variant="ghost" icon={ChartPie} className="mt-1 self-start" aria-label={`Disk space of ${d.name}`} onClick={() => onSpace(d.path)}>Disk space</Button>}
+            </div>
           );
         })}
       </div>
@@ -281,9 +289,9 @@ function DrivesView({ ws, onGo }: { ws: Workspace; onGo: (p: string) => void }) 
   );
 }
 
-function FolderView({ ws, path, onGo, onOpen, actions, onUpload, selected, onSelected, clip, canChange, onPaste, selectionBar }: {
-  ws: Workspace; path: string; onGo: (p: string | null) => void; onOpen: (it: FileItem) => void; actions: (it: FileItem) => MenuItem[]; onUpload?: () => void;
-  selected: Selection; onSelected: (s: Selection) => void; clip: Clip | null; canChange: boolean; onPaste: () => void; selectionBar: ReactNode;
+function FolderView({ ws, path, onGo, onOpen, actions, onUpload, onSpace, onRemoveProfile, selected, onSelected, clip, canChange, onPaste, selectionBar }: {
+  ws: Workspace; path: string; onGo: (p: string | null) => void; onOpen: (it: FileItem) => void; actions: (it: FileItem) => MenuItem[]; onUpload?: () => void; onSpace?: (p: string) => void;
+  onRemoveProfile?: (it: FileItem) => void; selected: Selection; onSelected: (s: Selection) => void; clip: Clip | null; canChange: boolean; onPaste: () => void; selectionBar: ReactNode;
 }) {
   const [sort, setSort] = useState<Sort>("name");
   const [desc, setDesc] = useState(false);
@@ -343,6 +351,7 @@ function FolderView({ ws, path, onGo, onOpen, actions, onUpload, selected, onSel
         <SearchInput value={filter} onChange={setFilter} placeholder="Find in this folder" />
         <Button size="sm" icon={RefreshCcw} loading={list.isFetching} onClick={() => void list.refetch()}>Refresh</Button>
         {onUpload && <Button size="sm" icon={Upload} disabled={!data || !!data.protected} onClick={onUpload}>Upload</Button>}
+        {onSpace && <Button size="sm" icon={ChartPie} disabled={!data} onClick={() => onSpace(path)}>What uses the space here</Button>}
         {clip && canChange && (
           <Tooltip content={`${counted(clip.items.length, "item")} ${clip.mode === "copy" ? "copied" : "cut"} from ${clip.from}`}>
             <Button size="sm" icon={ClipboardPaste} disabled={!data || !!data.protected} onClick={onPaste}>Paste {clip.items.length > 1 ? `${clip.items.length} items` : clip.items[0]?.name}</Button>
@@ -380,7 +389,7 @@ function FolderView({ ws, path, onGo, onOpen, actions, onUpload, selected, onSel
             </thead>
             <tbody>
               {page.map((it, i) => (
-                <Row key={it.path} it={it} onOpen={onOpen} actions={actions(it)} selected={selected.has(it.path)} dim={!!cut?.has(it.path.toLowerCase())}
+                <Row key={it.path} it={it} onOpen={onOpen} onRemoveProfile={onRemoveProfile} actions={actions(it)} selected={selected.has(it.path)} dim={!!cut?.has(it.path.toLowerCase())}
                   onToggle={(shift) => toggle(i, shift)} />
               ))}
             </tbody>
@@ -398,8 +407,8 @@ function FolderView({ ws, path, onGo, onOpen, actions, onUpload, selected, onSel
   );
 }
 
-function Row({ it, onOpen, actions, selected, dim: cutAway, onToggle }: {
-  it: FileItem; onOpen: (it: FileItem) => void; actions: MenuItem[]; selected: boolean; dim: boolean; onToggle: (shift: boolean) => void;
+function Row({ it, onOpen, onRemoveProfile, actions, selected, dim: cutAway, onToggle }: {
+  it: FileItem; onOpen: (it: FileItem) => void; onRemoveProfile?: (it: FileItem) => void; actions: MenuItem[]; selected: boolean; dim: boolean; onToggle: (shift: boolean) => void;
 }) {
   const Icon = it.link ? Link2 : it.folder ? Folder : isTextName(it.name) ? FileText : FileIcon;
   const dim = it.attributes.includes("hidden") || it.attributes.includes("system");
@@ -423,6 +432,7 @@ function Row({ it, onOpen, actions, selected, dim: cutAway, onToggle }: {
           {it.protected && <Tooltip content={`${it.protected}: listed, never read or changed`}><Lock className="mt-0.5 size-3.5 shrink-0 text-amber-600" /></Tooltip>}
           {it.cloud_only && <Tooltip content="Only in the cloud: reading it would download it to the device"><Cloud className="mt-0.5 size-3.5 shrink-0 text-sky-600" /></Tooltip>}
         </button>
+        <ProfileLine it={it} onRemove={onRemoveProfile && (() => onRemoveProfile(it))} />
       </td>
       <td className="hidden px-3 py-1.5 whitespace-nowrap text-ink-600 md:table-cell">{fmtDateTime(it.modified)}</td>
       <td className="hidden px-3 py-1.5 text-ink-600 lg:table-cell">{typeOf(it)}</td>

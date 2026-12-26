@@ -10,7 +10,8 @@
 //!   complete, never over an existing item. A canceled copy is removed again.
 //! - A move within a drive is a rename. Across drives it is a copy, after which only what was copied, and is still as
 //!   it was copied, is deleted from the original.
-//! - Walks keep an explicit stack (paths may be thousands of folders deep) and check for cancellation between items.
+//! - Walks keep an explicit stack and check for cancellation between items. Counting and deleting keep one path for all
+//!   levels of the stack: folders may be nested thousands deep, and a path for each level would take gigabytes then.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -26,7 +27,9 @@ const MAX_ITEMS: u64 = 1_000_000;
 /// How long counting may take: the server waits about five minutes for a read.
 const COUNT_TIME: Duration = Duration::from_secs(240);
 /// Items named in a result; the counts cover the rest.
-const NAMED: usize = 50;
+pub(super) const NAMED: usize = 50;
+/// Most text in them together: paths can be very long, and a frame has room for 4 MiB.
+const NAMED_BYTES: usize = 256 * 1024;
 /// What a copy keeps free on the drive it writes to, besides one percent of what it copies.
 const SPARE_BYTES: u64 = 64 * 1024 * 1024;
 const ERROR_NOT_SAME_DEVICE: i32 = 17;
@@ -48,15 +51,15 @@ pub struct Tally {
 }
 
 impl Tally {
-    fn items(&self) -> u64 {
+    pub(super) fn items(&self) -> u64 {
         self.files + self.folders + self.links
     }
 
-    fn json(&self) -> Value {
+    pub(super) fn json(&self) -> Value {
         json!({ "files": self.files, "folders": self.folders, "links": self.links, "bytes": self.bytes })
     }
 
-    fn add(&mut self, info: &Info) {
+    pub(super) fn add(&mut self, info: &Info) {
         if info.link() {
             self.links += 1;
         } else if info.directory {
@@ -66,29 +69,41 @@ impl Tally {
             self.bytes += info.size;
         }
     }
+
+    pub(super) fn add_all(&mut self, other: &Tally) {
+        self.files += other.files;
+        self.folders += other.folders;
+        self.links += other.links;
+        self.bytes += other.bytes;
+    }
 }
 
 /// Items named in a result, with why, and how many there were in all.
 #[derive(Debug, Default)]
-struct Named {
+pub(super) struct Named {
     items: Vec<(String, String)>,
-    count: u64,
+    bytes: usize,
+    pub(super) count: u64,
 }
 
 impl Named {
-    fn note(&mut self, path: &LocalPath, why: impl Into<String>) {
+    pub(super) fn note(&mut self, path: &LocalPath, why: impl Into<String>) {
         self.count += 1;
-        if self.items.len() < NAMED {
-            self.items.push((path.display(), why.into()));
+        if self.items.len() < NAMED && self.bytes < NAMED_BYTES {
+            let (path, why) = (path.display(), why.into());
+            self.bytes += path.len() + why.len();
+            if self.bytes <= NAMED_BYTES {
+                self.items.push((path, why));
+            }
         }
     }
 
-    fn json(&self) -> Value {
+    pub(super) fn json(&self) -> Value {
         Value::Array(self.items.iter().map(|(p, w)| json!({ "path": p, "why": w })).collect())
     }
 
     /// The first one, as `path (why)`, and how many more there are.
-    fn first(&self) -> String {
+    pub(super) fn first(&self) -> String {
         match self.items.first() {
             None => String::new(),
             Some((p, w)) if self.count > 1 => format!("{p} ({w}) and {} more", self.count - 1),
@@ -114,16 +129,24 @@ fn canceled() -> Problem {
     Problem::Failed(CANCELED.into())
 }
 
+/// How long a finished copy waits to get its name while something in it is open, before it is given up: it took long to
+/// make, and canceling ends the wait.
+const NAME_COPY_WITHIN: Duration = Duration::from_secs(5 * 60);
+
 /// Counts what the folder `root` (at `at`) holds, not the folder itself, without following any link.
 fn count(root: File, at: &LocalPath, job: &Job) -> Result<Count, Problem> {
-    enum Next {
-        Read(File, LocalPath),
-        Open(Arc<File>, String, LocalPath),
+    /// A folder that was read, and its subfolders that are still to be.
+    struct Level {
+        dir: File,
+        folders: std::vec::IntoIter<Entry>,
     }
     let deadline = Instant::now() + COUNT_TIME;
     let mut c = Count::default();
-    let mut stack = vec![Next::Read(root, at.clone())];
-    while let Some(next) = stack.pop() {
+    let mut levels: Vec<Level> = Vec::new();
+    // Where the folder being read is.
+    let mut path = at.clone();
+    let mut next = Some(root);
+    loop {
         if job.canceled() {
             return Err(canceled());
         }
@@ -131,18 +154,28 @@ fn count(root: File, at: &LocalPath, job: &Job) -> Result<Count, Problem> {
             c.truncated = Some("counting took longer than four minutes".into());
             break;
         }
-        let (dir, path) = match next {
-            Next::Read(f, p) => (Arc::new(f), p),
-            Next::Open(parent, name, p) => match open_folder_in(&parent, &name, &p, true) {
-                Ok(f) => (Arc::new(f), p),
+        let Some(dir) = next.take() else {
+            let Some(top) = levels.last_mut() else { break };
+            let Some(e) = top.folders.next() else {
+                levels.pop();
+                if !levels.is_empty() {
+                    path.parts.pop();
+                }
+                continue;
+            };
+            let units = e.units();
+            path.parts.push(e.name);
+            match open_folder_with(&top.dir, &units, &path, true, 0, PATIENCE) {
+                Ok(f) => next = Some(f),
                 // It became a link meanwhile: a link is counted, never entered.
                 Err(Problem::Refused(_)) => {
                     c.tally.folders -= 1;
                     c.tally.links += 1;
-                    continue;
+                    path.parts.pop();
                 }
                 Err(e) => return Err(e),
-            },
+            }
+            continue;
         };
         job.at(path.display());
         let (entries, cut) = enumerate(&dir).map_err(|e| io_fail(&path, e))?;
@@ -150,6 +183,7 @@ fn count(root: File, at: &LocalPath, job: &Job) -> Result<Count, Problem> {
             c.truncated = Some(format!("{} holds more than {MAX_ENTRIES} items", path.display()));
             break;
         }
+        let mut folders = Vec::new();
         for e in entries {
             let p = path.child(&e.name);
             if let Some(why) = protected(&p) {
@@ -162,7 +196,7 @@ fn count(root: File, at: &LocalPath, job: &Job) -> Result<Count, Problem> {
                     c.kept.note(&p, why);
                 }
                 c.tally.folders += 1;
-                stack.push(Next::Open(dir.clone(), e.name, p));
+                folders.push(e);
             } else {
                 c.tally.files += 1;
                 c.tally.bytes += e.size;
@@ -175,6 +209,10 @@ fn count(root: File, at: &LocalPath, job: &Job) -> Result<Count, Problem> {
             c.truncated = Some(format!("it holds more than {MAX_ITEMS} items"));
             break;
         }
+        levels.push(Level {
+            dir,
+            folders: folders.into_iter(),
+        });
     }
     Ok(c)
 }
@@ -208,15 +246,21 @@ pub fn summary(path: &LocalPath) -> Result<Value, Problem> {
 
 /// What deleting found and did.
 #[derive(Debug, Default)]
-struct Removal {
-    tally: Tally,
-    failed: Named,
-    left: Named,
+pub(super) struct Removal {
+    pub(super) tally: Tally,
+    pub(super) failed: Named,
+    pub(super) left: Named,
+    /// A folder held more than one list of [`MAX_ENTRIES`], so there is more to delete.
+    pub(super) more: bool,
+    /// Set by the caller to use the backup and restore privileges, which the thread has to have on: Windows then does
+    /// not go by the permissions of the items.
+    pub(super) backup: bool,
+    pub(super) waits: Waits,
 }
 
 /// Deletes what the folder `root` (at `at`) holds, deepest first; the folder itself stays for the caller. `may` says
 /// why an item is left, if it is. Whether it was canceled.
-fn delete_inside(
+pub(super) fn delete_inside(
     root: File,
     at: &LocalPath,
     job: &Job,
@@ -225,21 +269,25 @@ fn delete_inside(
 ) -> bool {
     struct Frame {
         dir: File,
-        path: LocalPath,
         entries: std::vec::IntoIter<Entry>,
     }
     let entries = match enumerate(&root) {
-        Ok((entries, _)) => entries,
+        Ok((entries, cut)) => {
+            r.more |= cut;
+            entries
+        }
         Err(e) => {
             r.failed.note(at, e.to_string());
             return false;
         }
     };
+    let options = FILE_OPEN_REPARSE_POINT | if r.backup { FILE_OPEN_FOR_BACKUP_INTENT } else { 0 };
     let mut stack = vec![Frame {
         dir: root,
-        path: at.clone(),
         entries: entries.into_iter(),
     }];
+    // Where the folder on top of the stack is.
+    let mut path = at.clone();
     while let Some(top) = stack.last_mut() {
         if job.canceled() {
             return true;
@@ -249,31 +297,31 @@ fn delete_inside(
             if stack.is_empty() {
                 break; // the folder itself: the caller's
             }
-            match delete_handle(&frame.dir) {
+            match r.waits.delete(&frame.dir) {
                 Ok(()) => {
                     r.tally.folders += 1;
                     job.item_done();
                 }
                 Err(e) if e.raw_os_error() == Some(ERROR_DIR_NOT_EMPTY as i32) => {
-                    r.left.note(&frame.path, "not empty: something in it was left");
+                    r.left.note(&path, "not empty: something in it was left");
                 }
-                Err(e) => r.failed.note(&frame.path, e.to_string()),
+                Err(e) => r.failed.note(&path, e.to_string()),
             }
+            path.parts.pop();
             continue;
         };
-        let p = top.path.child(&e.name);
+        let p = path.child(&e.name);
         job.at(p.display());
         let folder = e.folder && !e.link;
-        let opened = nt_create(
-            Some(&top.dir),
-            &utf16(&e.name),
-            How {
-                access: DELETE | FILE_READ_ATTRIBUTES | if folder { FILE_LIST_DIRECTORY | FILE_TRAVERSE } else { 0 },
-                share: if folder { SHARE_READ | SHARE_WRITE } else { SHARE_ALL },
-                options: FILE_OPEN_REPARSE_POINT,
-                disposition: FILE_OPEN,
-            },
-        );
+        let how = How {
+            access: DELETE | FILE_READ_ATTRIBUTES | if folder { FILE_LIST_DIRECTORY | FILE_TRAVERSE } else { 0 },
+            share: if folder { SHARE_READ | SHARE_WRITE } else { SHARE_ALL },
+            options,
+            disposition: FILE_OPEN,
+        };
+        let began = Instant::now();
+        let opened = nt_create_within(Some(&top.dir), &e.units(), how, r.waits.patience());
+        r.waits.took(began.elapsed());
         let f = match opened {
             Ok(f) => f,
             Err(s) if not_found(s) => continue, // gone already
@@ -295,17 +343,20 @@ fn delete_inside(
         }
         if info.directory && !info.link() {
             match enumerate(&f) {
-                Ok((entries, _)) => stack.push(Frame {
-                    dir: f,
-                    path: p,
-                    entries: entries.into_iter(),
-                }),
+                Ok((entries, cut)) => {
+                    r.more |= cut;
+                    path = p;
+                    stack.push(Frame {
+                        dir: f,
+                        entries: entries.into_iter(),
+                    });
+                }
                 Err(err) => r.failed.note(&p, err.to_string()),
             }
             continue;
         }
         // A file, or a link itself (never what it points to).
-        match delete_handle(&f) {
+        match r.waits.delete(&f) {
             Ok(()) => {
                 r.tally.add(&info);
                 job.item_done();
@@ -320,7 +371,7 @@ fn delete_inside(
 }
 
 /// What keeps an item inside a folder that is being deleted: a credential store, or a folder kept where it is.
-fn never_deleted(p: &LocalPath, info: &Info) -> Option<String> {
+pub(super) fn never_deleted(p: &LocalPath, info: &Info) -> Option<String> {
     if let Some(why) = protected(p) {
         return Some(format!("protected: {why}"));
     }
@@ -761,7 +812,8 @@ fn copy_file_to(
     let placed = (|| -> Result<(), Problem> {
         copy_data(&data, &tmp, src, job)?;
         copy_times(&tmp, &info);
-        rename_handle(&tmp, name).map_err(|e| if already_exists(&e) { name_taken(name, to, verb) } else { io_fail(&to.child(name), e) })
+        rename_in_time(&tmp, None, name, RENAME_WITHIN, || job.canceled())
+            .map_err(|e| if already_exists(&e) { name_taken(name, to, verb) } else { io_fail(&to.child(name), e) })
     })();
     if let Err(p) = placed {
         let _ = delete_handle(&tmp);
@@ -826,9 +878,22 @@ fn copy_folder_to(
             "canceled; nothing was {verb} (what had been copied was removed again)"
         )));
     }
-    if let Err(e) = rename_handle(&root, name) {
+    if let Err(e) = rename_in_time(&root, None, name, NAME_COPY_WITHIN, || job.canceled()) {
+        job.phase("cleaning up");
         remove_partial(dst_dir, &part_name, &part_path, &root);
-        return Err(if already_exists(&e) { name_taken(name, to, verb) } else { io_fail(&to.child(name), e) });
+        return Err(if already_exists(&e) {
+            name_taken(name, to, verb)
+        } else if job.canceled() {
+            Problem::Failed(format!(
+                "canceled; nothing was {verb} (what had been copied was removed again)"
+            ))
+        } else if is_open(&e) {
+            Problem::Failed(format!(
+                "nothing was {verb}: something in the finished copy stayed open, in a program or a scan, so it could not get its name and was removed again"
+            ))
+        } else {
+            io_fail(&to.child(name), e)
+        });
     }
     out.tally.folders += 1;
     job.item_done();
@@ -924,7 +989,7 @@ pub fn move_item(src: &LocalPath, to: &LocalPath, name: &str, expect: &Expect, t
     let dst_dir = open_folder(to)?;
     job.phase("moving");
     job.at(src.display());
-    match rename_handle_in(&held, Some(&dst_dir), name) {
+    match rename_in_time(&held, Some(&dst_dir), name, RENAME_WITHIN, || job.canceled()) {
         Ok(()) => {
             return Ok(json!({
                 "path": dest.display(),
@@ -936,7 +1001,7 @@ pub fn move_item(src: &LocalPath, to: &LocalPath, name: &str, expect: &Expect, t
         }
         Err(e) if already_exists(&e) => return Err(name_taken(name, to, "moved")),
         Err(e) if e.raw_os_error() == Some(ERROR_NOT_SAME_DEVICE) => {}
-        Err(e) => return Err(io_fail(src, e)),
+        Err(e) => return Err(not_renamed(src, folder, e)),
     }
 
     // Another drive: copy, then delete the original.
@@ -1018,4 +1083,45 @@ pub fn move_item(src: &LocalPath, to: &LocalPath, name: &str, expect: &Expect, t
         ));
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_result_names_items_within_its_room() {
+        let mut n = Named::default();
+        let p = LocalPath::parse(r"C:\Data\file").unwrap();
+        (0..NAMED + 5).for_each(|_| n.note(&p, "in use"));
+        assert_eq!((n.json().as_array().unwrap().len(), n.count), (NAMED, NAMED as u64 + 5));
+        assert_eq!(n.first(), format!(r"C:\Data\file (in use) and {} more", NAMED + 4));
+        let mut n = Named::default();
+        let long = LocalPath {
+            drive: 'C',
+            parts: vec!["\u{6f22}".repeat(255); 120],
+        };
+        (0..NAMED).for_each(|_| n.note(&long, "in use"));
+        let v = n.json();
+        assert!(!v.as_array().unwrap().is_empty() && v.to_string().len() < 2 * NAMED_BYTES);
+        assert_eq!(n.count, NAMED as u64);
+    }
+
+    #[test]
+    fn waiting_for_programs_to_let_go_has_an_end() {
+        let s = Duration::from_secs;
+        let mut w = Waits { each: s(1), left: s(3) };
+        assert_eq!(w.limit(), s(1));
+        w.took(Duration::from_millis(1)); // as long as deleting takes
+        assert_eq!(w.left, s(3));
+        w.took(s(1));
+        w.took(s(1));
+        w.took(Duration::from_millis(600));
+        assert_eq!(w.limit(), Duration::from_millis(400));
+        w.took(s(1));
+        assert_eq!((w.left, w.limit()), (Duration::ZERO, Waits::AT_ONCE));
+        assert_eq!(w.patience(), Duration::ZERO, "opening an item no longer waits either");
+        assert_eq!(Waits::default().limit(), DELETE_WITHIN);
+        assert_eq!(Waits::default().patience(), PATIENCE);
+    }
 }

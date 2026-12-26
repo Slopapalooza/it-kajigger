@@ -18,6 +18,19 @@ export type WhatsNewRelease = { version: string; items: WhatsNewItem[] };
 
 export const WHATS_NEW: WhatsNewRelease[] = [
   {
+    version: "0.1.27",
+    items: [
+      {
+        title: "See what uses the space on a drive",
+        body: "Disk space in a device's Ghost Shell measures a drive or a folder and shows the largest folders and files, which you can delete there. It also empties temporary folders and the recycle bin. Needs agent 0.1.48.",
+      },
+      {
+        title: "Remove old user profiles",
+        body: "The folders in C:\\Users show whose they are and when they were last used, in Files and in Disk space. Remove profile deletes a profile that nobody needs anymore, with everything in it; the account stays. Needs agent 0.1.48.",
+      },
+    ],
+  },
+  {
     version: "0.1.26",
     items: [
       {

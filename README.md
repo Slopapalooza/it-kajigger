@@ -102,9 +102,10 @@ a scheduled task. Jobs stream their output live. Software is deployed and kept c
 curated package catalog.
 
 **Ghost Shell.** Background administration that never touches the user's screen, keyboard, or session: event logs
-(with filters and custom views), services, printers and print queues, processes, and a SYSTEM terminal, all in the
-browser. Workspaces are time-limited, can require an authenticator code, check that nothing changed since the
-technician looked before applying a change, and are recorded in the audit log.
+(with filters and custom views), services, printers and print queues, processes, files, disk space (what uses it, and
+how to free it), the registry, and a SYSTEM terminal, all in the browser. Workspaces are time-limited, can require an
+authenticator code, check that nothing changed since the technician looked before applying a change, and are recorded
+in the audit log.
 
 **Backup monitoring.** Track backup jobs by email, webhook, SNMP trap, agent script, or API, with schedules that flag
 missed runs. An agent on the client's network can relay SNMP traps from the backup server over its existing

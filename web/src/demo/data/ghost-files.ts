@@ -5,33 +5,34 @@
 // are counted, copied, moved, and deleted with progress the panel can follow and cancel, like on a device.
 
 import type { DemoDevice } from "./base";
-import { hostFor, type Outcome } from "./ghost-host";
+import { hostFor, sidOf, type Outcome } from "./ghost-host";
+import { settleFree } from "./ghost-disk";
 import { diskOf, type Disk, type Entry } from "./ghost-shell";
 import { DemoError } from "../server";
 
 const MAX_BYTES = 256 * 1024 * 1024;
 const PAGE_MAX = 1000;
-export const FILES_CHANGES = ["files.rename", "files.delete", "files.upload", "files.copy", "files.move"];
-const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+export const FILES_CHANGES = ["files.rename", "files.delete", "files.upload", "files.copy", "files.move", "files.empty", "files.remove_profile"];
+export const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-const ok = (result: unknown): Outcome => ({ status: "ok", error: null, result });
-const failed = (error: string): Outcome => ({ status: "failed", error, result: null });
-const refused = (error: string): Outcome => ({ status: "refused", error, result: null });
+export const ok = (result: unknown): Outcome => ({ status: "ok", error: null, result });
+export const failed = (error: string): Outcome => ({ status: "failed", error, result: null });
+export const refused = (error: string): Outcome => ({ status: "refused", error, result: null });
 
 /** Times as the agent sends them: UTC with all seven decimal places Windows keeps. */
-const exact = (ms: number) => new Date(ms).toISOString().replace(/\.(\d{3})Z$/, ".$10000Z");
+export const exact = (ms: number) => new Date(ms).toISOString().replace(/\.(\d{3})Z$/, ".$10000Z");
 
 // ---------------------------------------------------------------- paths
 
 const NETWORK = "network and device paths are not opened: the Files panel works on the device's local drives";
 
-type Path = { drive: string; parts: string[] };
-const show = (p: Path) => `${p.drive}:\\${p.parts.join("\\")}`;
-const keyOf = (p: Path) => show(p).toLowerCase();
-const parentOf = (p: Path): Path | null => (p.parts.length ? { drive: p.drive, parts: p.parts.slice(0, -1) } : null);
+export type Path = { drive: string; parts: string[] };
+export const show = (p: Path) => `${p.drive}:\\${p.parts.join("\\")}`;
+export const keyOf = (p: Path) => show(p).toLowerCase();
+export const parentOf = (p: Path): Path | null => (p.parts.length ? { drive: p.drive, parts: p.parts.slice(0, -1) } : null);
 
 /** Parses a path the way the agent does, or says why it is refused. */
-function parse(text: unknown): Path | string {
+export function parse(text: unknown): Path | string {
   const s = String(text ?? "").replace(/\//g, "\\");
   if (s.startsWith("\\\\") || s.startsWith("\\??\\")) return NETWORK;
   const m = /^([A-Za-z]):(\\(.*))?$/.exec(s);
@@ -63,9 +64,9 @@ export function protectedWhy(p: Path): string | null {
 
 const WINDOWS: Path = { drive: "C", parts: ["Windows"] };
 const AGENT_PROGRAM: Path = { drive: "C", parts: ["Program Files", "ITKJ", "Endpoint Agent"] };
-const isWithin = (p: Path, f: Path) => p.drive === f.drive && p.parts.length >= f.parts.length && f.parts.every((x, i) => x.toLowerCase() === p.parts[i]!.toLowerCase());
+export const isWithin = (p: Path, f: Path) => p.drive === f.drive && p.parts.length >= f.parts.length && f.parts.every((x, i) => x.toLowerCase() === p.parts[i]!.toLowerCase());
 const samePath = (a: Path, b: Path) => a.parts.length === b.parts.length && isWithin(a, b);
-const child = (p: Path, name: string): Path => ({ drive: p.drive, parts: [...p.parts, name] });
+export const child = (p: Path, name: string): Path => ({ drive: p.drive, parts: [...p.parts, name] });
 
 /** Folders never deleted, moved, or renamed (agent path.rs `kept`). */
 export function keptWhy(p: Path): string | null {
@@ -97,14 +98,14 @@ export function systemWhy(p: Path): string | null {
 
 // ---------------------------------------------------------------- the disk
 
-type Ctx = { d: DemoDevice; disk: Disk };
-const ctxOf = (d: DemoDevice): Ctx => ({ d, disk: diskOf(hostFor(d)) });
-const volumes = (d: DemoDevice) => d.metrics?.volumes ?? [];
+export type Ctx = { d: DemoDevice; disk: Disk };
+export const ctxOf = (d: DemoDevice): Ctx => ({ d, disk: diskOf(hostFor(d)) });
+export const volumes = (d: DemoDevice) => d.metrics?.volumes ?? [];
 const kindOf = (e: Entry) => (e.link ? "link" : e.dir ? "folder" : "file") as "link" | "folder" | "file";
 const facts = (e: Entry) => ({ kind: kindOf(e), size: kindOf(e) === "file" ? e.size ?? 0 : 0, modified: exact(e.at ?? 0) });
 
 /** The folder a path names, walking from the drive's root without passing through a link. */
-function folder(c: Ctx, p: Path): { path: string; entries: Entry[] } | Outcome {
+export function folder(c: Ctx, p: Path): { path: string; entries: Entry[] } | Outcome {
   if (!volumes(c.d).some((v) => v.name.toUpperCase() === `${p.drive}:`)) return failed(`${p.drive}:\\ is not a drive on this device`);
   let at: Path = { drive: p.drive, parts: [] };
   for (const part of p.parts) {
@@ -114,13 +115,14 @@ function folder(c: Ctx, p: Path): { path: string; entries: Entry[] } | Outcome {
     if (!e) return failed(`${show(here)}: not found`);
     if (e.link) return refused(`${show(here)} is a link, and links are not followed; open its target, ${e.link.target}, instead`);
     if (!e.dir) return failed(`${show(here)}: not a folder`);
+    if (e.denied) return failed(`${show(here)}: access is denied`);
     at = here;
   }
   const key = keyOf(at);
   if (!c.disk.has(key)) c.disk.set(key, { path: show(at), entries: [] });
   return c.disk.get(key)!;
 }
-const isOutcome = (x: unknown): x is Outcome => !!x && typeof x === "object" && "status" in x;
+export const isOutcome = (x: unknown): x is Outcome => !!x && typeof x === "object" && "status" in x;
 
 /** The item a path names, in its folder. */
 function item(c: Ctx, p: Path): { dir: { path: string; entries: Entry[] }; e: Entry | null; path: Path } | Outcome {
@@ -137,7 +139,7 @@ function linkJson(e: Entry) {
   return { type: e.link.type, target: e.link.target, follow: e.link.target, why_not: null };
 }
 
-function entryJson(p: Path, e: Entry) {
+export function entryJson(p: Path, e: Entry) {
   const at = e.at ?? 0;
   return {
     name: e.name, path: show(p), kind: kindOf(e), folder: !!e.dir, size: kindOf(e) === "file" ? e.size ?? 0 : null, modified: exact(at),
@@ -149,6 +151,27 @@ function entryJson(p: Path, e: Entry) {
 // ---------------------------------------------------------------- content
 
 /** A file's bytes: its own (seeded text, an upload, a save), or a stand-in of the right size. */
+/** What an earlier removal left: `sam.removed-1a2b3c4d`. */
+const REMOVED = /.\.removed-[0-9a-f]{8}$/i;
+
+/** Whose a folder in C:\Users is, if it is a user's profile (agent profile.rs `look`). Its registry file's time stands in for the last use. */
+export function profileOf(c: Ctx, p: Path, e: Entry) {
+  if (p.drive !== "C" || p.parts.length !== 2 || p.parts[0]!.toLowerCase() !== "users" || !e.dir || e.link || /^(public|default)$/i.test(e.name)) return null;
+  const inside = c.disk.get(keyOf(p))?.entries ?? [];
+  const hive = inside.find((x) => x.name === "NTUSER.DAT");
+  if (REMOVED.test(e.name) || !hive) {
+    const looks = REMOVED.test(e.name) || inside.some((x) => x.name === "AppData");
+    return looks ? { sid: null, account: null, last_used: null, leftover: true, why: null } : null;
+  }
+  const h = hostFor(c.d);
+  const local = e.name === "Administrator";
+  const user = e.name.replace(new RegExp(`\\.${h.code}$`, "i"), "");
+  return {
+    sid: local ? `${sidOf(c.d.hostname, "").replace(/\d+$/, "")}500` : sidOf(h.code, user), account: `${local ? c.d.hostname : h.code}\\${user}`, last_used: exact(hive.at ?? 0), leftover: false,
+    why: e.name.toLowerCase() === (h.user ?? "Administrator").toLowerCase() ? "the user is signed in, or something runs as them" : null,
+  };
+}
+
 function contentOf(_c: Ctx, p: Path, e: Entry): Uint8Array {
   if (e.data) return e.data;
   const size = e.size ?? 0;
@@ -257,7 +280,11 @@ export async function filesRead(d: DemoDevice, op: string, params: Record<string
     const parent = parentOf(p);
     return ok({
       path: show(p), parent: parent ? show(parent) : null, protected: protectedWhy(p),
-      items: items.slice(offset, offset + limit).map((e) => entryJson({ drive: p.drive, parts: [...p.parts, e.name] }, e)), total: items.length, offset, truncated: false,
+      items: items.slice(offset, offset + limit).map((e) => {
+        const at = child(p, e.name);
+        const profile = profileOf(c, at, e);
+        return { ...entryJson(at, e), ...(profile ? { profile } : {}) };
+      }), total: items.length, offset, truncated: false,
     });
   }
   if (op === "files.summary") {
@@ -290,7 +317,7 @@ export async function filesRead(d: DemoDevice, op: string, params: Record<string
 }
 
 /** What the server itself checks (ghost_files.go `checkLocalPath`); the rest is the agent's to refuse. */
-function serverPathCheck(path: unknown) {
+export function serverPathCheck(path: unknown) {
   const s = String(path ?? "").replace(/\//g, "\\");
   if (!s.trim()) throw new DemoError(400, "a path is needed");
   if (s.startsWith("\\\\") || s.startsWith("\\??\\")) throw new DemoError(400, NETWORK, "PathRefused");
@@ -312,6 +339,7 @@ export function filesRefusal(op: string, params: Record<string, any>) {
     if (!validName(params.name)) throw new DemoError(400, "a name is needed, without \\, /, or :");
   }
   serverPathCheck(params.path);
+  if (op === "files.remove_profile" && params.sid != null && !/^S-1(-\d{1,15}){1,16}$/.test(String(params.sid))) throw new DemoError(400, "sid is the user's SID as the folder's profile shows it, or null");
   if (op === "files.rename" && !validName(params.new_name)) throw new DemoError(400, "a new name is needed, without \\, /, or :");
 }
 
@@ -342,13 +370,14 @@ function moveTree(disk: Disk, from: string, to: string) {
   }
 }
 
+export const IN_USE = "in use: another program has it open and does not share it";
 type Staged = { ws: number; path: string; bytes: Uint8Array; sha256: string; at: number };
 const staged = new Map<string, Staged>();
 
 // ---------------------------------------------------------------- whole folders, jobs
 
-type Tally = { files: number; folders: number; links: number; bytes: number };
-type Named = { path: string; why: string }[];
+export type Tally = { files: number; folders: number; links: number; bytes: number };
+export type Named = { path: string; why: string }[];
 type Count = { tally: Tally; cloud: number; protectedItems: Named; protectedCount: number; keptItems: Named; keptCount: number };
 
 /** What a folder holds, without entering links (agent tree.rs `count`). */
@@ -378,11 +407,11 @@ function countTree(c: Ctx, p: Path): Count {
 const items = (t: Tally) => t.files + t.folders + t.links;
 const first = (list: Named, count: number) => list[0] ? `${list[0].path} (${list[0].why})${count > 1 ? ` and ${count - 1} more` : ""}` : "";
 
-type Job = {
+export type Job = {
   ws: number; op_id: string; operation: string; path: string; phase: string; current: string; total_items: number; done_items: number;
   total_bytes: number; done_bytes: number; started: number; cancel: boolean;
 };
-const jobs = new Map<string, Job>();
+export const jobs = new Map<string, Job>();
 function jobsOf(ws: number) {
   return [...jobs.values()].filter((j) => j.ws === ws).map(({ ws: _ws, started, cancel, ...rest }) => ({ ...rest, seconds: Math.floor((Date.now() - started) / 1000), canceling: cancel }));
 }
@@ -441,10 +470,17 @@ const sizeText = (n: number) => {
   return u === 0 ? `${n} bytes` : `${v.toFixed(1)} ${units[u]}`;
 };
 
-type Run = { wsId: number; opId: string };
+export type Run = { wsId: number; opId: string };
 
-/** files.* changes on the pretend disk, after the check that it is still as the technician saw it. */
+/** files.* changes on the pretend disk. The space they free or take shows in the drive's free space. */
 export async function filesChange(d: DemoDevice, op: string, params: Record<string, any>, expect: Record<string, any> | null, run?: Run): Promise<Outcome> {
+  const res = await changeFiles(d, op, params, expect, run);
+  settleFree(d, ctxOf(d).disk);
+  return res;
+}
+
+/** The change itself, after the check that the disk is still as the technician saw it. */
+async function changeFiles(d: DemoDevice, op: string, params: Record<string, any>, expect: Record<string, any> | null, run?: Run): Promise<Outcome> {
   const c = ctxOf(d);
   const p = parse(params.path);
   if (typeof p === "string") return refused(p);
@@ -471,7 +507,7 @@ export async function filesChange(d: DemoDevice, op: string, params: Record<stri
   if (!e) return staleness(expect, null) ?? failed(`${show(p)}: not found`);
   const kept = keptWhy(found.path);
   const notKept = () => refused(`${show(found.path)} is ${kept}: it is never deleted, moved, or renamed`);
-  const job: Job | null = run && (op === "files.copy" || op === "files.move" || (op === "files.delete" && params.recursive))
+  const job: Job | null = run && (op === "files.copy" || op === "files.move" || op === "files.remove_profile" || (op === "files.delete" && params.recursive))
     ? { ws: run.wsId, op_id: run.opId, operation: op, path: show(found.path), phase: "counting", current: show(found.path), total_items: 0, done_items: 0, total_bytes: 0, done_bytes: 0, started: Date.now(), cancel: false }
     : null;
   if (job) jobs.set(job.op_id, job);
@@ -496,6 +532,34 @@ export async function filesChange(d: DemoDevice, op: string, params: Record<stri
       dropTree(c.disk, found.path);
       return ok({ path: show(found.path), kind: "folder", deleted: { ...t, folders: t.folders + 1 }, failed: [], failed_count: 0, left: [], left_count: 0, complete: true, canceled: false });
     }
+    if (op === "files.remove_profile") {
+      const prof = profileOf(c, found.path, e);
+      if (!prof) return refused(`${show(found.path)} is not a user's profile`);
+      if (prof.why) return refused(`${show(found.path)} is not removed: ${prof.why}`);
+      if (prof.sid !== (params.sid ?? null) || prof.last_used !== (params.last_used ?? null)) {
+        return { status: "stale", error: null, result: { actual: { exists: true, kind: "folder", profile: prof } } };
+      }
+      const t = countTree(c, found.path).tally;
+      if (job) job.phase = "removing the profile";
+      await wait(900);
+      const result = {
+        path: show(found.path), sid: prof.sid, account: prof.account, deleted: { ...t, folders: t.folders + 1 }, failed: [], failed_count: 0, left: [], left_count: 0,
+        left_behind: null as string | null, canceled: false,
+      };
+      if (await progress(job, "deleting", t, Math.max(1600, deleteTime(t)))) {
+        const name = REMOVED.test(e.name) ? e.name : `${e.name}.removed-${Math.random().toString(16).slice(2, 10).padEnd(8, "0")}`;
+        const rest = child(parentOf(found.path)!, name);
+        moveTree(c.disk, show(found.path), show(rest));
+        e.name = name;
+        return {
+          status: "failed", error: `the profile is removed from Windows, but deleting its files was canceled; what is left is in ${show(rest)}`,
+          result: { ...result, deleted: { files: 0, folders: 0, links: 0, bytes: 0 }, left_behind: show(rest), canceled: true },
+        };
+      }
+      dir.entries.splice(dir.entries.indexOf(e), 1);
+      dropTree(c.disk, found.path);
+      return ok(result);
+    }
     const stale = staleness(expect, e);
     if (stale) return stale;
     if (op === "files.rename") {
@@ -510,6 +574,7 @@ export async function filesChange(d: DemoDevice, op: string, params: Record<stri
     }
     if (op === "files.delete") {
       if (kept) return notKept();
+      if (e.busy) return failed(`${show(found.path)}: ${IN_USE}`);
       if (e.dir && !e.link && (c.disk.get(keyOf(found.path))?.entries.length ?? 0) > 0) return failed(`${show(found.path)} is not empty; only empty folders are deleted, so nothing was changed`);
       dir.entries.splice(dir.entries.indexOf(e), 1);
       if (e.dir && !e.link) c.disk.delete(keyOf(found.path));
@@ -593,6 +658,8 @@ export function describeFiles(op: string, params: Record<string, any>, expect: R
     case "files.copy":
     case "files.move":
       return `${op === "files.move" ? "Move" : "Copy"}${expect?.kind === "folder" ? " folder" : ""} ${path} to ${String(params.to ?? "").replace(/\\$/, "")}\\${params.name}`;
+    case "files.remove_profile":
+      return params.sid ? `Remove the user profile ${path} (${params.sid}) and everything in it` : `Remove the leftover profile folder ${path} and everything in it`;
     case "files.upload": return `Upload ${name} to ${/^[A-Za-z]:$/.test(parent) ? `${parent}\\` : parent} (${params.size} bytes, SHA-256 ${params.sha256})`;
     default: return op;
   }

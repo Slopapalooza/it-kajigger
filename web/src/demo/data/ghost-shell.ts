@@ -8,6 +8,7 @@ import {
   controlService, deleteSpoolFiles, eventsOf, findService, jobControl, killProcess, lobOf, printerJobs, readPrinters, readProcesses, setStartup,
   spoolerOf, type Host,
 } from "./ghost-host";
+import { fillDisk } from "./ghost-disk";
 
 export type TermState = "starting" | "open" | "exited" | "failed" | "closed";
 type Shell = "powershell" | "cmd";
@@ -608,6 +609,10 @@ export type Entry = {
   link?: { type: "junction" | "symlink" | "mount"; target: string };
   attrs?: string[];
   cloud?: boolean;
+  /** For the Disk space view: a folder that cannot be read, a file some program has open, and another name of a file that is counted elsewhere. */
+  denied?: boolean;
+  busy?: boolean;
+  twin?: boolean;
   /** An uploaded file's bytes; any other file's content is made up from its name and size. */
   data?: Uint8Array;
 };
@@ -620,8 +625,12 @@ const disks = new Map<number, Disk>();
  */
 export function diskOf(h: Host): Disk {
   const fresh = seedDisk(h);
-  const disk = disks.get(h.d.id) ?? fresh;
-  disks.set(h.d.id, disk);
+  let disk = disks.get(h.d.id);
+  if (!disk) {
+    disk = fresh;
+    fillDisk(h, disk);
+    disks.set(h.d.id, disk);
+  }
   const spool = "c:\\windows\\system32\\spool\\printers";
   disk.set(spool, fresh.get(spool)!);
   return disk;

@@ -2,9 +2,9 @@
 // account the work runs as; below it, IT-Kajigger's own panels and the terminal.
 import { useQuery } from "@tanstack/react-query";
 import {
-  Activity, ChevronLeft, Clock, Cpu, FileStack, FolderTree, Ghost, Printer, ScrollText, ShieldCheck, SlidersHorizontal, SquareTerminal, Ticket, TriangleAlert, type LucideIcon,
+  Activity, ChartPie, ChevronLeft, Clock, Cpu, FileStack, FolderTree, Ghost, Printer, ScrollText, ShieldCheck, SlidersHorizontal, SquareTerminal, Ticket, TriangleAlert, type LucideIcon,
 } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { Fragment, useState, type ReactNode } from "react";
 import { Link, useParams, useSearchParams } from "react-router";
 import { Button, cx, EmptyState, ErrorNote, Loading, useFeedback } from "@/components/ui";
 import { api, errorMessage } from "@/lib/api";
@@ -17,10 +17,12 @@ import PrintersPanel from "./PrintersPanel";
 import ProcessesPanel from "./ProcessesPanel";
 import RegistryPanel from "./RegistryPanel";
 import ServicesPanel from "./ServicesPanel";
+import SpacePanel from "./SpacePanel";
 import TerminalPanel from "./TerminalPanel";
 
 const PANEL_ICON: Record<Panel, LucideIcon> = { events: ScrollText, services: SlidersHorizontal, printers: Printer, processes: Cpu, registry: FolderTree, files: FileStack };
-type View = Panel | "terminal" | "changes";
+/** Disk space is part of what the Files panel's permission allows, so it is a view of its own and no panel of a policy. */
+type View = Panel | "space" | "terminal" | "changes";
 
 export default function GhostWorkspace() {
   const { id: idParam } = useParams();
@@ -59,7 +61,7 @@ function WorkspaceView({ ws, onClosed }: { ws: Workspace; onClosed: (w: Workspac
   const invalidate = useInvalidate();
   const { toast, confirm } = useFeedback();
   const [sp, setSp] = useSearchParams();
-  const views: View[] = [...ws.read, ...(ws.terminal ? ["terminal" as const] : []), "changes"];
+  const views: View[] = [...ws.read, ...(ws.read.includes("files") ? ["space" as const] : []), ...(ws.terminal ? ["terminal" as const] : []), "changes"];
   const view = (views as string[]).includes(sp.get("panel") ?? "") ? (sp.get("panel") as View) : views[0]!;
   const ops = useOperations(ws.id);
   const closed = !!ws.closed_at || ws.state === "closed" || ws.state === "failed";
@@ -89,7 +91,7 @@ function WorkspaceView({ ws, onClosed }: { ws: Workspace; onClosed: (w: Workspac
   const panel: Record<View, ReactNode> = {
     events: <EventsPanel ws={ws} />, services: <ServicesPanel ws={ws} />, printers: <PrintersPanel ws={ws} />, processes: <ProcessesPanel ws={ws} />,
     registry: <RegistryPanel ws={ws} />,
-    files: <FilesPanel ws={ws} />,
+    files: <FilesPanel ws={ws} />, space: <SpacePanel ws={ws} />,
     terminal: <TerminalPanel ws={ws} />, changes: <ChangesPanel ws={ws} />,
   };
 
@@ -140,7 +142,10 @@ function WorkspaceView({ ws, onClosed }: { ws: Workspace; onClosed: (w: Workspac
             <NavHeading>Host tools</NavHeading>
             {/* Events has nothing to change, so it is never marked read only. */}
             {ws.read.map((p) => (
-              <NavItem key={p} icon={PANEL_ICON[p]} active={view === p} onClick={() => setSp({ panel: p })} hint={p === "events" || ws.write.includes(p) ? undefined : "read only"}>{PANEL_LABEL[p]}</NavItem>
+              <Fragment key={p}>
+                <NavItem icon={PANEL_ICON[p]} active={view === p} onClick={() => setSp({ panel: p })} hint={p === "events" || ws.write.includes(p) ? undefined : "read only"}>{PANEL_LABEL[p]}</NavItem>
+                {p === "files" && <NavItem icon={ChartPie} active={view === "space"} onClick={() => setSp({ panel: "space" })} hint={ws.write.includes("files") ? undefined : "read only"}>Disk space</NavItem>}
+              </Fragment>
             ))}
             {ws.terminal && (
               <>

@@ -260,7 +260,7 @@ connection started ends with it.
 { "type": "hello", "agent_version": "0.1.0", "os_family": "windows", "hostname": "BLUE-APP01",
   "policy_version": 7, "isolation_actual": false, "safe_mode": false, "server_url": "https://rmm.example.com",
   "capabilities": ["script", "choco", "windows_update", "defender", "lockdown", "tray", "run_as_user", "remote", "ghost",
-                   "ghost_user_context", "ghost_files", "ghost_files_tree", "snmp_relay", "bitlocker_enable",
+                   "ghost_user_context", "ghost_files", "ghost_files_tree", "ghost_files_scan", "snmp_relay", "bitlocker_enable",
                    "software_icons", "desktop_preview", "server_address", "software_replace", "choco_business",
                    "file_library", "script_fields", "jit", "configurations", "config.wifi", "config.browser", "config.taskbar"] }
 ```
@@ -285,6 +285,10 @@ the `ghost_file` transfers (section 11.4). The server offers the panel only on a
 `files.delete` with `recursive`, `files.copy`, `files.move`, `files.jobs`, and `files.cancel`. The server refuses
 those (409 `AgentTooOld`) for an agent that did not announce it: an older one would refuse them, and would read a
 recursive delete as a plain one.
+`ghost_files_scan` (the release after 0.1.47) adds the disk space scan, emptying temporary folders and the recycle
+bin, and removing user profiles: `files.scan`, `files.scan_status`, `files.scan_list`, `files.scan_largest`,
+`files.scan_places`, `files.scan_cancel`, `files.empty`, and `files.remove_profile`. The server refuses those the same
+way for an agent that did not announce it.
 `software_replace` (agent 0.1.34 and later) means the agent runs the `software_replace` job (section 3); the server
 creates that job only for an agent that announced it, or, while the device is offline, whose last reported version is
 0.1.34 or later. `choco_business` (agent 0.1.35 and later) means the agent applies the `chocolatey` settings that
@@ -1990,7 +1994,8 @@ Changes carry an operation ID and are journaled.
   expired, whose panel is not in `read` (or, for a change, not in `write`), or, in safe mode, any change.
   `request_id` and `op_id` are chosen by the server, at most 64 characters of `[A-Za-z0-9_-]` each.
 - **Reads** have no `op_id`. The answer is sent once and is lost if the connection drops; the server waits 30
-  seconds. Results are bounded (each operation below states its limit) so a frame stays well under 4 MiB.
+  seconds, and 60 for `files.scan_list` and `files.scan_largest`, which look at many items on the disk. Results are
+  bounded (each operation below states its limit) so a frame stays well under 4 MiB.
 - **Changes** have an `op_id`. Before running one, the agent writes a record to `ghost-ops\op-<op_id in hex>.json` in
   its data directory (one file per ID: Windows file names ignore case); after it, the outcome. The answer to a change
   is durable. A call with an `op_id` the agent has
@@ -2028,6 +2033,14 @@ Changes carry an operation ID and are journaled.
 | `files.move` | yes | `{ path, to, name }` | as `files.copy` | `{ path, from, kind, across_drives, complete, left_behind?, ... }`. Within a drive a rename into `to`; across drives a copy, then the original is deleted item by item where unchanged. |
 | `files.jobs` | | `{}` | | `{ jobs: [{ op_id, operation, path, phase, current, total_items, done_items, total_bytes, done_bytes, seconds, canceling }] }`: the workspace's copies, moves, and whole-folder deletes that are running. |
 | `files.cancel` | | `{ op_id }` | | `{ op_id, canceled }`. Asks one of the workspace's jobs to stop after the current item. |
+| `files.scan` | | `{ path }` | | `{ scan }` (section 11.4). Starts measuring what takes up the space in a folder or on a whole drive, and answers at once. It replaces the workspace's previous scan. |
+| `files.scan_status` | | `{ }` | | `{ scan }`: the workspace's scan as it is now, or `{ scan: null }`. |
+| `files.scan_list` | | `{ scan_id, path?, offset?, limit?, sort? ("allocated"\|"size"\|"files"\|"modified"\|"name"), desc? }` | | `{ scan_id, path, parent, protected, kept, system, usage, items: [item], total, offset, truncated }`: one folder of the scan (the scan's own when `path` is left out), largest first unless `sort` says otherwise. An `item` is one of `files.list` plus `usage`, `counted_elsewhere`, `kept`, and `system`. `limit` is 200 by default, at most 1,000. |
+| `files.scan_largest` | | `{ scan_id, path?, limit? }` | | `{ scan_id, path, items: [item], truncated }`: the largest files in `path` and below, by the space they take up. `limit` is 100 by default, at most 500. `truncated` says that the agent stopped before it had that many (section 11.4). |
+| `files.scan_places` | | `{ scan_id }` | | `{ scan_id, seen_at, places: [{ path, kind ("windows_temp"\|"user_temp"\|"recycle_bin"), user, usage, min_hours }] }`: the folders of the scan that `files.empty` takes and that hold anything, largest first. `user` is the profile's folder name for `user_temp`, otherwise `null`. |
+| `files.scan_cancel` | | `{ scan_id }` | | `{ canceled }`: whether that scan was running. What it measured so far stays. |
+| `files.empty` | yes | `{ path, older_than_hours, seen_at }` | `{ kind: "folder" }` | `{ path, place, deleted: { files, folders, links, bytes }, newer_count, failed[], failed_count, left[], left_count, canceled }`. Deletes what is in a temporary folder or the recycle bin and keeps the folder itself (section 11.4). |
+| `files.remove_profile` | yes | `{ path, sid, last_used }`, the last two as the item's `profile` has them | `{ kind: "folder" }` | `{ path, sid, account, deleted: { files, folders, links, bytes }, failed[], failed_count, left[], left_count, left_behind, canceled }`. Removes a user's profile from Windows with its folder and everything in it (section 11.4). The user's account stays. |
 | `registry.list` | | `{ root ("HKLM"\|"HKU"\|"HKCR"\|"HKCC"), path, view? ("64"\|"32"), offset?, limit? }` | | `{ root, path, view, real, key: { subkeys, values, stamp, modified }, subkeys: [{ name, subkeys?, denied?, blocked?, link?, user?, classes?, signed_in? }], subkeys_total, more, values: [value], values_more }`, or `{ root, path, exists: false }` or `{ root, path, denied: true }` when the key is missing or Windows will not open it. Subkeys are sorted by name, `limit` (default 1,000, at most 5,000) from `offset`; at most 2,000 values (section 11.5). |
 | `registry.value` | | `{ root, path, view?, name }` | | One `value` with `exists: true`, its data read up to 256 KiB of text or 64 KiB of bytes, or `{ exists: false }`. |
 | `registry.search` | | `{ root, path, view?, query, keys?, values?, data?, max_results?, max_seconds?, search_id }` | | `{ matches: [{ path, kind ("key"\|"value"\|"data"), value?, type?, data? }], keys_scanned, denied, stopped (null\|"limit"\|"time"\|"canceled"), seconds }` |
@@ -2194,12 +2207,15 @@ stored on the server. Files larger than 256 MiB are refused both ways.
 - `ghost_file_out` frames are not stored, and the agent ignores `ghost_file` while approval is pending.
 
 **Whole folders, copies, and moves.** Every item is opened as above (one component at a time, never through a
-link), and the walks check for cancellation between items.
+link), and the walks check for cancellation between items. An item whose name holds a backslash, a slash, or a colon is
+never opened: Windows makes no such names, but another system may have written one to a drive, and it would lead
+elsewhere.
 
 - **Kept folders** are never deleted, moved, or renamed, by any change: a drive's root, the Windows folder (from
   `SystemRoot`) and its `Temp` folder, `Program Files`, `Program Files (x86)`, `ProgramData`, `Users` and every
   folder directly in it (the user profiles, `Public`, `Default`), `System Volume Information`, `$Recycle.Bin`,
-  `Recovery`, `Boot`, `EFI`, and the folder of the agent's own program. `files.summary` names them in `kept`.
+  `Recovery`, `Boot`, `EFI`, and the folder of the agent's own program. `files.summary` names them in `kept`. A user's
+  profile goes only through `files.remove_profile`.
 - **System trees:** whole folders inside the Windows folder (except inside its `Temp` folder) and inside the agent's
   program folder are never deleted with what they hold, or moved. Single files and empty folders there are left to
   Windows' own permissions. `files.summary` names this in `system`.
@@ -2217,6 +2233,11 @@ link), and the walks check for cancellation between items.
   (`failed`). A canceled copy is removed again. A copy keeps the original's last-write time and its read-only,
   hidden, system, and archive attributes; its permissions come from the folder it lands in, as when copying in
   Windows. Alternate data streams are not copied.
+- **A folder with something open in it** is not renamed or moved by Windows, and a running scan keeps the folder it
+  reads open. The agent tries again for 5 seconds and then answers `failed`. A finished folder copy waits for its name
+  for up to 5 minutes, or until it is canceled, before it is removed again.
+- **Items in use** hold up a delete for a moment only: up to 2 seconds to open one, up to 15 for a program to let go of
+  it, and 5 minutes for all of them together. Then the rest that is in use is left at once.
 - **Moving** within a drive renames the item into `to` (the same handle that was checked against `expect`). Across
   drives a link is `refused`; anything else is copied as above, and then only what was copied and is still as it was
   copied is deleted from the original. Anything else stays, and the answer is `failed` with `left_behind`. A move
@@ -2226,6 +2247,111 @@ link), and the walks check for cancellation between items.
   counters. `files.cancel` stops one after the current item. The close, replacement, or expiry of the workspace
   cancels its jobs. A change runs as long as it needs: the server answers the browser `running` after its wait and
   stores the outcome when it arrives (section 11.2).
+
+**Disk space.** Agents that list `ghost_files_scan` measure what takes up the space in a folder or on a whole drive.
+The scan runs on the device in the background, one folder after another with short pauses, and only its results travel.
+
+```json
+{ "scan": { "scan_id": "s-4c1e...", "path": "C:\\", "state": "running | done | canceled | failed", "error": null,
+  "started_at": "2026-12-26T14:02:11.0412345Z", "finished_at": null, "seconds": 12, "current": "C:\\Users\\sam",
+  "drive": { "size": 510770802688, "free": 9663676416, "file_system": "NTFS" },
+  "usage": { "allocated": 213909504000, "size": 220117073920, "files": 412233, "folders": 88120, "links": 61 },
+  "hard_links": { "files": 91022, "allocated": 7516192768 }, "cloud_only": { "files": 1204, "folders": 0, "size": 9126805504 },
+  "unreadable": [{ "path": "C:\\...", "why": "access is denied" }], "unreadable_count": 1, "truncated": null,
+  "settling": false } }
+```
+
+- **What is measured.** `allocated` is the space on the disk, which is what deleting frees; `size` is the length of the
+  files. They differ for compressed and sparse files and for files only in the cloud, whose content takes up nothing
+  here (`cloud_only` counts them). A folder that is only in the cloud is counted there and not entered: that would
+  download its list. A file with several names (hard links, common in the Windows folder) is counted once, under the
+  name the scan met first, and under another one when that goes; `hard_links` counts the other names, and an item that
+  is one of them has `counted_elsewhere: true` (its own `usage` still says what the file takes up). The agent
+  recognizes them on NTFS, for every file in the Windows folder and for files of 1 MiB and more elsewhere. Links are
+  counted and never followed. A folder that cannot be read, or whose path is too long for Windows to open, is named in
+  `unreadable` (up to 50 of them) and measured as far as the agent got.
+- **`usage`** is `{ allocated, size, files, folders, links }`: for a folder what it holds with everything below it, for
+  a file its own numbers. It is `null` for a folder the scan has no numbers for: one it has not reached (yet), one it
+  could not open, one that is only in the cloud, one made since, or one that was met after the scan already kept 500,000 folders apart (its content
+  still counts in the folders above it).
+- **`drive`** is read anew for every answer, so `free` is what the drive has free now, not when the scan began. It is
+  `null` when Windows does not say.
+- **Results while it runs.** `files.scan_list`, `files.scan_largest`, and `files.scan_places` answer from the first
+  second, with what has been measured so far. The folder itself is read anew for every `files.scan_list`, so its items
+  are the ones that are there now, in the form `files.delete` and the other changes expect. `kept` and `system` say why
+  an item may not be deleted whole, as in `files.summary`.
+- **Long paths.** An answer holds about 2 MB of items. When their paths are very long, `items` is shorter than `limit`,
+  `total` still counts them all, and the next page starts at `offset` plus the number of items that came.
+- **Largest files.** A scan remembers its 5,000 largest files. Each is looked at again for the answer, and the ones that
+  are gone since are left out. After 20 seconds, or when the answer is full, the agent stops there: `truncated` is
+  then `true`, and `items` has the largest ones it got to.
+- **Changes** made through the Files panel's operations are taken into the numbers before their answer is sent (when
+  the scan is still running, before it is done): the folders they concern are read again, and what `hard_links`,
+  `cloud_only`, and `unreadable` say follows. When many files with several names were deleted, counting them under
+  their other names goes on after the answer: `settling` is `true` until that is done, and `usage` a little too low.
+  What others change on the device shows after the next scan.
+- **How long it lives.** A workspace has one scan, in the agent's memory only. It goes away when the workspace closes,
+  expires, or is replaced, when another one starts, or after 30 minutes in which nobody asked for it and no change of
+  the workspace ran. A `scan_id` the
+  agent no longer holds is answered `failed` with `result: { "gone": true }`. The agent holds at most three scans; one
+  more is `refused`, as is a scan for a workspace that was replaced meanwhile. A scan stops after two hours
+  (`truncated` says so).
+
+**Emptying temporary folders and the recycle bin** (`files.empty`). The agent takes only these folders, `refused` for
+any other:
+
+| place | folder | `min_hours` |
+|---|---|---|
+| `windows_temp` | `Temp` in the Windows folder | 24 |
+| `user_temp` | `AppData\Local\Temp` of a folder in `Users` on the Windows drive | 24 |
+| `recycle_bin` | `$Recycle.Bin` on any local drive: what every user deleted there | 0 |
+
+- An item stays (`newer_count`) when it was created, last written, or last changed in any other way (renamed or moved,
+  for example) less than `older_than_hours` ago, or after `seen_at`: the time, from `files.scan_places`, at which the
+  technician saw the numbers. A folder that was moved in or renamed since then stays with everything in it; any other
+  folder is gone through whatever its age. When something was made or deleted directly in a folder after it was moved
+  in, Windows no longer tells the two apart: it is gone through, and its items go by their own times. Fewer hours than the place's `min_hours` are `refused`, because a program that is
+  installing or updating may still need what it unpacked; more than 8,760 (a year) are `failed`.
+- In the recycle bin the time is when the item was deleted, which its record (`$I...`) says. A record goes only when
+  its item (`$R...`) is gone. An item without a record goes by when it was moved there; on a drive that does not keep
+  that time (FAT, exFAT) it stays (`left`), as does anything Windows did not put into the recycle bin.
+- Folders go once they are empty and as old as that themselves. The place itself stays, and so do the recycle bin's
+  folder for each user and the folders with a number for a name directly in a user's temporary folder, which Windows
+  makes for their remote sessions.
+- Items that a program has open are left without waiting for them (`failed`), as is everything the other changes never
+  delete: links are deleted as links, and credential stores, kept folders, and the agent's own files stay (`left`).
+- While a folder is gone through, nobody can move or delete it, so what is deleted is always inside the place.
+- Items that stay are normal here, so the answer is `ok`. It is `failed` only when the change was canceled, with the
+  same details in `result`. It is a job like a whole-folder delete: `files.jobs` shows it and `files.cancel` stops it.
+
+**User profiles** (`files.remove_profile`). In the folder Windows keeps the profiles in (`ProfilesDirectory`, normally
+`C:\Users`), an item of `files.list` and `files.scan_list` that is a profile has `profile`; every other item has none:
+
+```json
+{ "profile": { "sid": "S-1-5-21-...-1104", "account": "CONTOSO\\sam", "last_used": "2024-03-01T08:00:00.1234567Z",
+  "leftover": false, "why": null } }
+```
+
+- Whose a folder is goes by Windows' own record (`ProfileList`), never by its name. `account` is `null` when Windows
+  has no name for the SID (a deleted account, or a domain that cannot be reached within three seconds). `last_used` is
+  when the profile was last loaded or unloaded, `null` when Windows did not note it.
+- A folder Windows has no record of is a `leftover` (with `sid`, `account`, and `last_used` `null`) when it holds an
+  `NTUSER.DAT` or an `AppData` folder, or has the name of what an earlier removal left behind.
+- `why` says why a profile cannot be removed, and `files.remove_profile` is `refused` with it: the user is signed in or
+  something runs as them, it belongs to Windows or a service or to a temporary administrator account, or more than one
+  account uses the folder. A leftover also has one while Windows has a user's record whose folder cannot be made out,
+  as that may be this one (not when its name says that a removal left it behind). `Public`, `Default`, links, and the folder that holds the agent are never removed.
+- `sid` and `last_used` have to be what they were when the technician looked: a profile that was used since is `stale`,
+  with `actual.profile`.
+- The folder is first renamed to `<name>.removed-<8 hex digits>`, which Windows refuses while anything in it is open:
+  the change is then `failed` and nothing was changed. After that Windows removes its record of the profile; when it
+  does not, or the user signed in meanwhile, or the change is canceled before this step, the folder gets its name back
+  and nothing was changed. Only then is everything in the folder deleted, credential stores included,
+  as they are that user's, and files whose permissions leave Windows itself out. Links are deleted as links.
+- The change is `failed` with `left_behind` when some items could not be deleted or it was canceled after Windows
+  removed the profile. The rest is then in the renamed folder, a `leftover` that can be removed again.
+- Removing a profile is a job like a whole-folder delete, with the phases `removing the profile` and `deleting`.
+- The account is not touched, locally or in the domain. When the user signs in again, Windows makes a new profile.
 
 ### 11.5 Registry
 

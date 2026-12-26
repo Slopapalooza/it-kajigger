@@ -8,17 +8,21 @@ import { Badge, Button, Loading, Modal, Spinner, useFeedback } from "@/component
 import { errorMessage } from "@/lib/api";
 import { fmtBytes } from "@/lib/format";
 import { ghostCall, type CallResult, type Workspace } from "../api";
-import { counted, expectOf, finalResult, treeExpect, type FileItem, type FileJob, type Summary } from "./common";
+import { counted, expectOf, finalResult, inTurn, patiently, treeExpect, type FileItem, type FileJob, type Summary } from "./common";
 import { HoldButton, JobProgress } from "./jobs";
 
 type State = "counting" | "ready" | "blocked" | "deleting" | "done" | "failed" | "stale" | "skipped";
-type Plan = { it: FileItem; summary: Summary | null; state: State; note: string | null };
+type Plan = {
+  it: FileItem; summary: Summary | null; state: State; note: string | null;
+  /** The count itself failed, so it can be tried again. */
+  uncounted?: boolean;
+};
 
 /** Why an item is never deleted, if it is not. */
 function blocker(it: FileItem, s: Summary | null): string | null {
   if (it.protected) return `It is protected (${it.protected}).`;
   if (!s) return null;
-  if (s.kept) return `It is ${s.kept}, which is never deleted.`;
+  if (s.kept) return it.profile ? "It is a user's profile, which goes only with Remove profile." : `It is ${s.kept}, which is never deleted.`;
   if (s.system) return `It is ${s.system}: whole folders there are not deleted.`;
   if (s.protected_count) return `It holds ${counted(s.protected_count, "protected item")}, such as ${s.protected[0]?.path} (${s.protected[0]?.why}).`;
   if (s.kept_inside_count) return `It holds ${s.kept_inside[0]?.path}, which is ${s.kept_inside[0]?.why} and is never deleted.`;
@@ -26,8 +30,10 @@ function blocker(it: FileItem, s: Summary | null): string | null {
   return null;
 }
 
-export function DeleteDialog({ ws, items, jobs, onClose, onWorking }: {
+export function DeleteDialog({ ws, items, jobs, onClose, onWorking, freed }: {
   ws: Workspace; items: FileItem[]; jobs: FileJob[]; onClose: () => void; onWorking: (working: boolean) => void;
+  /** The disk space the deletion freed, asked for once it is through (the Disk space view knows it from its scan). */
+  freed?: () => Promise<number>;
 }) {
   const qc = useQueryClient();
   const { toast } = useFeedback();
@@ -43,17 +49,18 @@ export function DeleteDialog({ ws, items, jobs, onClose, onWorking }: {
   const update = (i: number, p: Partial<Plan>) => setPlans((all) => all.map((x, j) => (j === i ? { ...x, ...p } : x)));
 
   const count = async (i: number, it: FileItem) => {
-    update(i, { state: "counting", note: null });
+    update(i, { state: "counting", note: null, uncounted: false });
     try {
-      const res = await ghostCall<Summary>(ws.id, "files.summary", { path: it.path });
+      const res = await inTurn(`${ws.id}-count`, async () => (closed.current ? null : await patiently(() => ghostCall<Summary>(ws.id, "files.summary", { path: it.path }))));
+      if (!res) return;
       if (res.status !== "ok" || !res.result) {
-        update(i, { state: "blocked", note: res.error ?? `The device answered ${res.status}.` });
+        update(i, { state: "blocked", note: res.error ?? `The device answered ${res.status}.`, uncounted: true });
         return;
       }
       const why = blocker(it, res.result);
       update(i, { summary: res.result, state: why ? "blocked" : "ready", note: why });
     } catch (e) {
-      update(i, { state: "blocked", note: errorMessage(e) });
+      update(i, { state: "blocked", note: errorMessage(e), uncounted: true });
     }
   };
   useEffect(() => {
@@ -123,7 +130,10 @@ export function DeleteDialog({ ws, items, jobs, onClose, onWorking }: {
     setPhase("finished");
     void qc.invalidateQueries({ queryKey: ["ghost", ws.id] });
     void qc.invalidateQueries({ queryKey: ["ghost-operations", ws.id] });
-    if (!closed.current) toast(other ? `${ok} deleted, ${other} not` : ok === 1 ? `${plans.find((p) => p.state !== "blocked")?.it.name} deleted` : `${ok} items deleted`, other ? "info" : "success");
+    if (closed.current) return;
+    const space = (await freed?.().catch(() => 0)) ?? 0;
+    const text = other ? `${ok} deleted, ${other} not` : ok === 1 ? `${plans.find((p) => p.state !== "blocked")?.it.name} deleted` : `${ok} items deleted`;
+    toast(space > 0 ? `${text}. ${fmtBytes(space)} freed.` : text, other ? "info" : "success");
   };
 
   const recount = (i: number) => void count(i, plans[i]!.it);
@@ -185,7 +195,7 @@ export function DeleteDialog({ ws, items, jobs, onClose, onWorking }: {
                     : p.state === "blocked" ? <Badge tone="red"><Lock className="mr-1 inline size-3" />Not deleted</Badge>
                     : p.state === "failed" ? <Badge tone="red"><X className="mr-1 inline size-3" />Not deleted</Badge>
                     : p.state === "stale" ? <Badge tone="yellow">Changed</Badge> : phase === "confirm" ? <Check className="size-4 text-ink-300" /> : null}
-                  {p.state === "stale" && phase === "finished" && p.it.kind === "folder" && (
+                  {((p.state === "stale" && phase === "finished" && p.it.kind === "folder") || (p.uncounted && phase === "confirm")) && (
                     <Button size="sm" icon={RefreshCcw} onClick={() => { setPhase("confirm"); recount(i); }}>Count again</Button>
                   )}
                 </div>
@@ -193,7 +203,7 @@ export function DeleteDialog({ ws, items, jobs, onClose, onWorking }: {
             );
           })}
         </ul>
-        {phase === "running" && <p className="text-xs text-ink-500">Deleting on the device, one item at a time. A large folder takes a while; you can cancel it in the Files panel.</p>}
+        {phase === "running" && <p className="text-xs text-ink-500">Deleting on the device, one item at a time. A large folder takes a while; Cancel stops it after the current item.</p>}
       </div>
     </Modal>
   );

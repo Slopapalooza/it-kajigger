@@ -87,6 +87,14 @@ var ghostOps = map[string]struct {
 	"files.cancel":             {"files", false},
 	"files.copy":               {"files", true},
 	"files.move":               {"files", true},
+	"files.scan":               {"files", false},
+	"files.scan_status":        {"files", false},
+	"files.scan_list":          {"files", false},
+	"files.scan_largest":       {"files", false},
+	"files.scan_places":        {"files", false},
+	"files.scan_cancel":        {"files", false},
+	"files.empty":              {"files", true},
+	"files.remove_profile":     {"files", true},
 }
 
 // ghostPanels are the Ghost Shell panels. A panel added here comes on in existing policies by itself
@@ -436,6 +444,8 @@ func (m *module) decorateWorkspace(row map[string]any, viewer *auth.User) {
 	// Whether the device's agent has the Files panel (0.1.32 and later).
 	row["files_supported"] = c != nil && c.caps[ghostFilesCap]
 	row["files_tree_supported"] = c != nil && c.caps[ghostFilesTreeCap]
+	// Whether it can measure disk space, empty temporary folders, and remove user profiles (after 0.1.47).
+	row["files_scan_supported"] = c != nil && c.caps[ghostFilesScanCap]
 	if uid, ok := row["user_id"].(int64); ok && viewer != nil {
 		row["is_mine"] = uid == viewer.ID
 	}
@@ -1166,9 +1176,10 @@ func (m *module) finishOperation(ctx context.Context, deviceID int64, res ghostR
 		s := string(res.Result)
 		result = &s
 	}
-	var summary, technician, before string
-	err := m.a.DB.QueryRow(ctx, `select o.summary, coalesce(u.name, 'a former user'), o.status from ghost_operations o
-		left join users u on u.id = o.user_id where o.op_id = $1 and o.device_id = $2`, res.OpID, deviceID).Scan(&summary, &technician, &before)
+	var operation, summary, technician, before string
+	err := m.a.DB.QueryRow(ctx, `select o.operation, o.summary, coalesce(u.name, 'a former user'), o.status from ghost_operations o
+		left join users u on u.id = o.user_id where o.op_id = $1 and o.device_id = $2`, res.OpID, deviceID).
+		Scan(&operation, &summary, &technician, &before)
 	if err != nil {
 		if !errors.Is(err, pgx.ErrNoRows) {
 			slog.Warn("read ghost change", "op", res.OpID, "err", err)
@@ -1192,6 +1203,9 @@ func (m *module) finishOperation(ctx context.Context, deviceID int64, res ghostR
 		msg := fmt.Sprintf("Ghost Shell: %s (%s): %s", summary, technician, words[status])
 		if res.Error != "" && status != "ok" {
 			msg += ". " + truncate(res.Error, 200)
+		}
+		if operation == "files.empty" && status == "ok" {
+			msg += emptyLeftText(res.Result)
 		}
 		m.a.LogActivity(ctx, app.Activity{DeviceID: deviceID, Kind: "ghost.change", Severity: severity[status], Message: msg,
 			Data: map[string]any{"op_id": res.OpID}})

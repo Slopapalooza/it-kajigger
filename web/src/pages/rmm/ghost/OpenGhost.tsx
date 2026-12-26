@@ -52,7 +52,11 @@ function Tags({ items, writable }: { items: string[]; writable?: boolean }) {
   );
 }
 
-function OpenGhostDialog({ info, onClose }: { info: Eligibility; onClose: () => void }) {
+/** The address of a workspace's view, such as Disk space with a folder open. */
+export const ghostView = (deviceId: number, view?: Record<string, string>) => `/devices/${deviceId}/ghost${view ? `?${new URLSearchParams(view)}` : ""}`;
+
+/** `view` is what the workspace opens with; without it, its first panel. */
+export function OpenGhostDialog({ info, view, onClose }: { info: Eligibility; view?: Record<string, string>; onClose: () => void }) {
   const scope = useScope();
   const navigate = useNavigate();
   const invalidate = useInvalidate();
@@ -78,7 +82,7 @@ function OpenGhostDialog({ info, onClose }: { info: Eligibility; onClose: () => 
         code: needCode ? code.trim() : undefined, ticket_id: ticket ? Number(ticket) : null, purpose,
       });
       invalidate("ghost-eligibility", "ghost-workspaces");
-      navigate(scope.forClient(ws.client_id, `/devices/${ws.device_id}/ghost`));
+      navigate(scope.forClient(ws.client_id, ghostView(ws.device_id, view)));
     } catch (e) {
       setError(e);
       if (e instanceof ApiError && e.code === "totp_invalid") setCode("");

@@ -53,6 +53,14 @@ pub const OPS: &[Op] = &[
     op("files.cancel", "files", false),
     op("files.copy", "files", true),
     op("files.move", "files", true),
+    op("files.scan", "files", false),
+    op("files.scan_status", "files", false),
+    op("files.scan_list", "files", false),
+    op("files.scan_largest", "files", false),
+    op("files.scan_places", "files", false),
+    op("files.scan_cancel", "files", false),
+    op("files.empty", "files", true),
+    op("files.remove_profile", "files", true),
 ];
 
 /// Panels a grant may name. Anything else in a grant is ignored.
@@ -169,6 +177,10 @@ mod tests {
         assert!(lookup("files.move").unwrap().change);
         assert!(!lookup("files.summary").unwrap().change);
         assert!(!lookup("files.cancel").unwrap().change);
+        assert!(!lookup("files.scan").unwrap().change);
+        assert!(!lookup("files.scan_cancel").unwrap().change);
+        assert!(lookup("files.empty").unwrap().change);
+        assert!(lookup("files.remove_profile").unwrap().change);
     }
 
     #[test]

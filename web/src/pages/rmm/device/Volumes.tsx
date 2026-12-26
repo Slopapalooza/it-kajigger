@@ -1,11 +1,14 @@
 // The Volumes card on the device page: free space per volume, and the control that takes one volume out of disk space
 // monitoring on this device (a USB backup disk, an archive volume that is full by design) or puts it back.
-import { Bell, BellOff } from "lucide-react";
+import { Bell, BellOff, ChartPie } from "lucide-react";
 import { useEffect, useState, type FormEvent } from "react";
+import { useNavigate } from "react-router";
 import { Button, Card, cx, ErrorNote, Field, Meter, Modal, Textarea, useFeedback } from "@/components/ui";
 import { api, errorMessage } from "@/lib/api";
 import { fmtBytes, plural } from "@/lib/format";
-import { useCanEdit, useInvalidate } from "@/lib/scope";
+import { useCan, useCanEdit, useInvalidate, useScope } from "@/lib/scope";
+import { useEligibility } from "../ghost/api";
+import { ghostView, OpenGhostDialog } from "../ghost/OpenGhost";
 import { Ago } from "../parts";
 import { deviceName, sameVolume, type Volume, type VolumeExclusion } from "../types";
 import { useDevice } from "./context";
@@ -70,6 +73,25 @@ export function StopMonitoringDialog({ volume, label, onClose }: { volume: strin
   );
 }
 
+/**
+ * Whether the technician can look into this device's volumes in Ghost Shell, and the way there: the workspace they have
+ * open, or the dialog that opens one. Nothing is asked for a device or a technician without Ghost Shell.
+ */
+function useSpaceView() {
+  const { device } = useDevice();
+  const scope = useScope();
+  const navigate = useNavigate();
+  const [asking, setAsking] = useState<string | null>(null);
+  const { data } = useEligibility(device.id, useCan("ghost.use") && device.os_family === "windows");
+  const open = data?.open;
+  const can = open ? open.read.includes("files") && open.files_scan_supported !== false : !!data?.available && data.policy.read.includes("files");
+  const view = (path: string) => ({ panel: "space", path });
+  return {
+    show: can ? (path: string) => (open ? void navigate(scope.forClient(data!.device.client_id, ghostView(device.id, view(path)))) : setAsking(path)) : null,
+    dialog: asking && data && <OpenGhostDialog info={data} view={view(asking)} onClose={() => setAsking(null)} />,
+  };
+}
+
 export default function VolumesCard() {
   const { device, refresh } = useDevice();
   const canManage = useCanEdit("devices.manage");
@@ -77,6 +99,7 @@ export default function VolumesCard() {
   const invalidate = useInvalidate();
   const [stopping, setStopping] = useState<Row | null>(null);
   const [resuming, setResuming] = useState<string | null>(null);
+  const space = useSpaceView();
 
   const exclusions = device.volume_exclusions ?? [];
   const reported = (device.metrics?.volumes ?? []).filter((v) => v.total > 0);
@@ -119,11 +142,16 @@ export default function VolumesCard() {
               <Meter value={used} tone={x ? "gray" : undefined} className="h-2" />
               <div className="mt-1 flex min-h-7 flex-wrap items-center justify-between gap-x-2 text-[12px] text-ink-500 tabular-nums">
                 <span>{v ? `${used.toFixed(0)}% used${v.fs ? ` · ${v.fs}` : ""}` : null}</span>
-                {canManage && (x ? (
-                  <Button size="sm" variant="ghost" icon={Bell} loading={resuming === r.name} onClick={() => void resume(r.name)}>Resume monitoring</Button>
-                ) : (
-                  <Button size="sm" variant="ghost" icon={BellOff} onClick={() => setStopping(r)}>Stop monitoring</Button>
-                ))}
+                <span className="-ml-2.5 flex flex-wrap items-center">
+                  {space.show && v && /^[a-z]:\\?$/i.test(r.name) && (
+                    <Button size="sm" variant="ghost" icon={ChartPie} onClick={() => space.show!(`${r.name.slice(0, 2).toUpperCase()}\\`)}>What uses the space?</Button>
+                  )}
+                  {canManage && (x ? (
+                    <Button size="sm" variant="ghost" icon={Bell} loading={resuming === r.name} onClick={() => void resume(r.name)}>Resume monitoring</Button>
+                  ) : (
+                    <Button size="sm" variant="ghost" icon={BellOff} onClick={() => setStopping(r)}>Stop monitoring</Button>
+                  ))}
+                </span>
               </div>
               {x && (
                 <div className="mt-1 flex items-start gap-2 rounded-md bg-ink-50 px-2.5 py-1.5 text-[12.5px] text-ink-600">
@@ -138,6 +166,7 @@ export default function VolumesCard() {
           );
         })}
       </div>
+      {space.dialog}
       <StopMonitoringDialog volume={stopping?.name ?? null} label={stopping?.label} onClose={() => setStopping(null)} />
     </Card>
   );

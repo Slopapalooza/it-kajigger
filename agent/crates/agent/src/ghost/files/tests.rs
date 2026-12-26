@@ -632,3 +632,454 @@ fn moves_within_a_drive_are_renames_into_the_other_folder() {
     let dest = win::facts_of(&s.local("dest")).unwrap();
     assert!(matches!(win::move_item(&s.local("dest"), &s.local(r"dest\a"), "dest", &expect_of(&dest), "m4", &job), Err(Problem::Refused(_))));
 }
+
+// ------------------------------------------------------------------ what uses the space
+
+/// The device holds only a few scans, so these tests take turns.
+static SCANNING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Workspaces of these tests; their scans go when a test ends, also when it fails.
+struct Scans(&'static [i64], #[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+impl Scans {
+    fn of(workspaces: &'static [i64]) -> Scans {
+        Scans(workspaces, SCANNING.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+impl Drop for Scans {
+    fn drop(&mut self) {
+        self.0.iter().for_each(|w| win::scan::end_workspace(*w));
+    }
+}
+
+/// Waits until the workspace's scan is through and returns it.
+fn scanned(workspace: i64) -> Value {
+    for _ in 0..3000 {
+        let scan = win::scan::status(workspace)["scan"].clone();
+        if scan["state"] != "running" {
+            return scan;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("the scan did not finish");
+}
+
+fn scan(workspace: i64, path: &LocalPath) -> Value {
+    win::scan::start(workspace, 1, path).unwrap();
+    scanned(workspace)
+}
+
+fn ask(scan: &Value, path: Option<&str>) -> super::ScanListParams {
+    super::ScanListParams {
+        scan_id: scan["scan_id"].as_str().unwrap().into(),
+        path: path.map(str::to_string),
+        offset: 0,
+        limit: None,
+        sort: None,
+        desc: None,
+    }
+}
+
+fn names(v: &Value) -> Vec<&str> {
+    v["items"].as_array().unwrap().iter().map(|i| i["name"].as_str().unwrap()).collect()
+}
+
+const MIB: usize = 1024 * 1024;
+
+#[test]
+fn a_scan_sums_folders_and_follows_the_changes() {
+    let _scans = Scans::of(&[7101]);
+    let s = Scratch::new("scan");
+    sample_tree(&s);
+    std::fs::write(s.path(r"a\b\big.bin"), vec![1u8; 3 * MIB]).unwrap();
+    std::fs::create_dir_all(s.path("z")).unwrap();
+    std::fs::write(s.path(r"z\mid.bin"), vec![2u8; 2 * MIB]).unwrap();
+    std::fs::hard_link(s.path(r"a\b\big.bin"), s.path(r"a\b\again.bin")).unwrap();
+
+    let v = scan(7101, &s.local(""));
+    assert_eq!((v["state"].as_str(), v["unreadable_count"].as_u64()), (Some("done"), Some(0)), "{v}");
+    assert!(v["finished_at"].is_string() && v["current"].is_null() && v["truncated"].is_null(), "{v}");
+    assert!(v["drive"]["size"].as_u64() > v["drive"]["free"].as_u64(), "{v}");
+    let u = &v["usage"];
+    // f1, f2, big (once, although it has two names), mid, and keep outside the junction, which is not followed.
+    assert_eq!((u["files"].as_u64(), u["folders"].as_u64(), u["links"].as_u64()), (Some(5), Some(5), Some(1)), "{v}");
+    assert_eq!(u["size"].as_u64(), Some((5 * MIB + 3 + 5 + 9) as u64), "{v}");
+    assert!(u["allocated"].as_u64().unwrap() >= (5 * MIB) as u64, "{v}");
+    assert_eq!(v["hard_links"]["files"], 1, "{v}");
+
+    // Largest first, folders and files alike; a folder has the sum of everything below it.
+    let root = win::scan::list(7101, &ask(&v, None)).unwrap();
+    assert_eq!(names(&root)[..2], ["a", "z"], "{root}");
+    assert!(root["parent"].is_null() && root["usage"] == *u, "{root}");
+    assert_eq!(item(&root, "a")["usage"]["files"], 3, "{root}");
+    assert_eq!(item(&root, "a")["kind"], "folder");
+    let a = win::scan::list(7101, &ask(&v, Some(&s.text("a")))).unwrap();
+    assert_eq!(a["parent"], s.text(""));
+    assert_eq!(item(&a, "j")["kind"], "link");
+    assert_eq!(item(&a, "j")["usage"]["allocated"], 0, "{a}");
+    assert_eq!(item(&a, "f1.txt")["usage"]["size"], 3, "{a}");
+    // In the same shape a change expects.
+    assert_eq!(item(&a, "f1.txt")["modified"], json!(win::facts_of(&s.local(r"a\f1.txt")).unwrap().modified));
+    let by_name = win::scan::list(7101, &super::ScanListParams { sort: Some("name".into()), limit: Some(2), offset: 1, ..ask(&v, None) }).unwrap();
+    assert_eq!((names(&by_name), by_name["total"].as_u64()), (vec!["outside", "z"], Some(3)), "{by_name}");
+
+    let l = win::scan::largest(7101, &ask(&v, None)).unwrap();
+    assert_eq!(l["items"].as_array().unwrap().len(), 5, "{l}");
+    assert_eq!(l["items"][1]["path"], s.text(r"z\mid.bin"), "{l}");
+    let l = win::scan::largest(7101, &ask(&v, Some(&s.text("z")))).unwrap();
+    assert_eq!(names(&l), ["mid.bin"], "{l}");
+
+    // A folder made since has no numbers until a change of ours, or a new scan, takes it in.
+    std::fs::create_dir_all(s.path("later")).unwrap();
+    std::fs::write(s.path(r"later\x.bin"), vec![3u8; MIB]).unwrap();
+    let root = win::scan::list(7101, &ask(&v, None)).unwrap();
+    assert!(item(&root, "later")["usage"].is_null(), "{root}");
+    assert_eq!(names(&root).last(), Some(&"later"), "{root}");
+
+    let mid = win::facts_of(&s.local(r"z\mid.bin")).unwrap();
+    win::delete(&s.local(r"z\mid.bin"), &expect_of(&mid)).unwrap();
+    win::scan::changed(&[], &s.local(r"z\mid.bin"));
+    let now = win::scan::status(7101)["scan"]["usage"].clone();
+    assert_eq!(now["size"].as_u64(), Some((3 * MIB + 17) as u64), "{now}");
+    let l = win::scan::largest(7101, &ask(&v, None)).unwrap();
+    assert!(!names(&l).contains(&"mid.bin"), "{l}");
+
+    // A whole folder: gone from the sums, and the folder made since is in them now.
+    let seen = win::summary(&s.local("a")).unwrap();
+    win::delete_tree(&s.local("a"), &tree_expect(&seen), &super::jobs::Job::detached("files.delete", "a")).unwrap();
+    win::scan::changed(&[&s.local("a")], &s.local("a"));
+    let now = win::scan::status(7101)["scan"]["usage"].clone();
+    assert_eq!((now["size"].as_u64(), now["files"].as_u64(), now["folders"].as_u64()), (Some((MIB + 9) as u64), Some(2), Some(3)), "{now}");
+    let again = scan(7101, &s.local(""));
+    assert_eq!(again["usage"], now, "a new scan says the same: {again}");
+    // The scan before is gone, and says so.
+    match win::scan::list(7101, &ask(&v, None)) {
+        Err(Problem::Partial(_, d)) => assert_eq!(d["gone"], true),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_scan_belongs_to_its_workspace_and_its_folder() {
+    let _scans = Scans::of(&[7201, 7202, 7203, 7204]);
+    let s = Scratch::new("scanown");
+    sample_tree(&s);
+    let v = scan(7201, &s.local("a"));
+    assert!(win::scan::status(7202)["scan"].is_null());
+    assert!(matches!(win::scan::list(7202, &ask(&v, None)), Err(Problem::Partial(_, d)) if d["gone"] == true));
+    assert!(matches!(win::scan::list(7201, &ask(&v, Some(&s.text("outside")))), Err(Problem::Failed(e)) if e.contains("not in this scan")));
+    assert!(matches!(win::scan::list(7201, &ask(&v, Some(r"\\server\share"))), Err(Problem::Refused(_))));
+    // A folder that cannot be scanned leaves the scan before it alone.
+    assert!(win::scan::start(7201, 1, &s.local(r"a\f1.txt")).is_err());
+    assert!(matches!(win::scan::start(7201, 1, &s.local(r"a\j")), Err(Problem::Refused(e)) if e.contains("link")));
+    assert_eq!(win::scan::status(7201)["scan"]["scan_id"], v["scan_id"]);
+    assert_eq!(win::scan::cancel(7201, v["scan_id"].as_str().unwrap()).unwrap()["canceled"], false, "it is through");
+    // One for each workspace, and only so many on the device.
+    scan(7202, &s.local("a"));
+    scan(7203, &s.local("a"));
+    assert!(matches!(win::scan::start(7204, 1, &s.local("a")), Err(Problem::Refused(e)) if e.contains("already holds")));
+    win::scan::start(7203, 1, &s.local("a")).unwrap();
+    win::scan::end_workspace(7202);
+    assert!(win::scan::status(7202)["scan"].is_null());
+    // A call for a grant that was replaced meanwhile starts nothing, and ends only what it started itself.
+    let newer = win::scan::start(7204, 5, &s.local("a")).unwrap();
+    assert!(matches!(win::scan::start(7204, 4, &s.local("a")), Err(Problem::Refused(e)) if e.contains("newer")));
+    super::end_scan(7204, &Value::Null);
+    super::end_scan(7204, &v);
+    super::end_scan(7201, &newer);
+    assert_eq!(win::scan::status(7204)["scan"]["scan_id"], newer["scan"]["scan_id"]);
+    super::end_scan(7204, &newer);
+    assert!(win::scan::status(7204)["scan"].is_null());
+}
+
+/// The same numbers as a scan made now.
+fn same_as_new(workspace: i64, s: &Scratch, what: &str) {
+    let kept = win::scan::status(workspace)["scan"].clone();
+    let new = scan(workspace + 1, &s.local(""));
+    assert_eq!(kept["settling"], false, "{what}");
+    for part in ["usage", "hard_links", "unreadable_count"] {
+        assert_eq!(kept[part], new[part], "{what}: {part}");
+    }
+    let largest = |w: i64, v: &Value| {
+        let l = win::scan::largest(w, &ask(v, None)).unwrap();
+        l["items"].as_array().unwrap().iter().map(|i| i["usage"]["allocated"].as_u64().unwrap()).collect::<Vec<_>>()
+    };
+    assert_eq!(largest(workspace, &kept), largest(workspace + 1, &new), "{what}");
+}
+
+#[test]
+fn a_scan_follows_what_moves_and_files_with_two_names() {
+    let _scans = Scans::of(&[7801, 7802]);
+    let s = Scratch::new("scanmove");
+    for (path, mib) in [(r"one\big.bin", 3), (r"one\sub\more.bin", 2), (r"two\own.bin", 1)] {
+        std::fs::create_dir_all(s.path(path).parent().unwrap()).unwrap();
+        std::fs::write(s.path(path), vec![1u8; mib * MIB]).unwrap();
+    }
+    std::fs::hard_link(s.path(r"one\big.bin"), s.path(r"two\big too.bin")).unwrap();
+    let v = scan(7801, &s.local(""));
+    assert_eq!(v["hard_links"]["files"], 1, "{v}");
+    same_as_new(7801, &s, "as it was");
+
+    // Whichever name counted, the file is still there under the other one.
+    std::fs::remove_file(s.path(r"one\big.bin")).unwrap();
+    win::scan::changed(&[], &s.local(r"one\big.bin"));
+    same_as_new(7801, &s, "without the first name");
+    std::fs::hard_link(s.path(r"two\big too.bin"), s.path(r"one\big.bin")).unwrap();
+    win::scan::changed(&[], &s.local(r"one\big.bin"));
+    same_as_new(7801, &s, "with it again");
+    std::fs::remove_file(s.path(r"two\big too.bin")).unwrap();
+    win::scan::changed(&[], &s.local(r"two\big too.bin"));
+    same_as_new(7801, &s, "without the second name");
+
+    // A folder gets another name, and moves into another one.
+    std::fs::rename(s.path("one"), s.path("three")).unwrap();
+    win::scan::changed(&[&s.local("one"), &s.local("three")], &s.local("one"));
+    same_as_new(7801, &s, "renamed");
+    let root = win::scan::list(7801, &ask(&v, None)).unwrap();
+    assert_eq!(names(&root), ["three", "two"], "{root}");
+    std::fs::rename(s.path("three"), s.path(r"two\three")).unwrap();
+    win::scan::changed(&[&s.local("three")], &s.local("three"));
+    win::scan::changed(&[&s.local(r"two\three")], &s.local(r"two\three"));
+    same_as_new(7801, &s, "moved");
+
+    // A change in a folder that was made since the scan.
+    std::fs::create_dir_all(s.path(r"new\er")).unwrap();
+    std::fs::write(s.path(r"new\er\x.bin"), vec![1u8; MIB]).unwrap();
+    win::scan::changed(&[], &s.local(r"new\er\x.bin"));
+    same_as_new(7801, &s, "in a new folder");
+
+    // The scan's own folder goes, with everything in it.
+    let inner = scan(7801, &s.local("two"));
+    assert_eq!(inner["usage"]["files"], 3, "{inner}");
+    std::fs::rename(s.path("two"), s.path("elsewhere")).unwrap();
+    win::scan::changed(&[&s.local("two")], &s.local("two"));
+    let now = win::scan::status(7801)["scan"].clone();
+    assert_eq!((now["usage"]["files"].as_u64(), now["usage"]["allocated"].as_u64()), (Some(0), Some(0)), "{now}");
+}
+
+#[test]
+fn a_folder_that_gets_the_name_of_another_brings_its_own_numbers() {
+    let _scans = Scans::of(&[7941, 7942]);
+    let s = Scratch::new("scannames");
+    for (path, mib) in [(r"Data\old.bin", 1), (r"Data.new\new.bin", 3), (r"Data.new\in\more.bin", 2), (r"Reports\r.bin", 1)] {
+        std::fs::create_dir_all(s.path(path).parent().unwrap()).unwrap();
+        std::fs::write(s.path(path), vec![1u8; mib * MIB]).unwrap();
+        std::fs::write(s.path(path).with_extension("txt"), b"small").unwrap();
+    }
+    scan(7941, &s.local(""));
+    let did = || Ok(Value::Null);
+    // Both renames are made before the first is taken in, as while a scan runs.
+    std::fs::rename(s.path("Data"), s.path("Data.old")).unwrap();
+    std::fs::rename(s.path("Data.new"), s.path("Data")).unwrap();
+    super::counted(&did(), &[&s.local("Data"), &s.local("Data.old")], &s.local("Data"));
+    super::counted(&did(), &[&s.local("Data.new"), &s.local("Data")], &s.local("Data.new"));
+    same_as_new(7941, &s, "two names changed");
+
+    // Somebody else deleted the folder whose name another one gets.
+    std::fs::remove_dir_all(s.path("Reports")).unwrap();
+    std::fs::rename(s.path("Data"), s.path("Reports")).unwrap();
+    super::counted(&did(), &[&s.local("Data"), &s.local("Reports")], &s.local("Data"));
+    same_as_new(7941, &s, "the name was free again");
+    let refused = Err(Problem::Refused("no".into()));
+    super::counted(&refused, &[&s.local("Reports")], &s.local("Reports"));
+    same_as_new(7941, &s, "nothing was changed");
+}
+
+#[test]
+fn a_folder_with_something_open_in_it_says_so_and_keeps_its_name() {
+    let s = Scratch::new("openinside");
+    std::fs::create_dir_all(s.path(r"a\b")).unwrap();
+    std::fs::create_dir_all(s.path("to")).unwrap();
+    std::fs::write(s.path(r"a\b\f.txt"), b"x").unwrap();
+    // As a scan opens it: shared with everyone.
+    let open = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).share_mode(7).custom_flags(0x0200_0000).open(s.path(r"a\b")).unwrap()
+    };
+    let expect = expect_of(&win::facts_of(&s.local("a")).unwrap());
+    let says = |r: Result<Value, Problem>| assert!(matches!(&r, Err(Problem::Failed(e)) if e.contains("a scan is reading it")), "{r:?}");
+    says(win::rename(&s.local("a"), "c", &expect));
+    let job = super::jobs::Job::detached("files.move", "a");
+    says(win::move_item(&s.local("a"), &s.local("to"), "a", &expect, "o1", &job));
+    assert!(s.path(r"a\b\f.txt").exists());
+    // It waits a moment for whoever lets go.
+    let later = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        drop(open);
+    });
+    win::rename(&s.local("a"), "c", &expect).unwrap();
+    later.join().unwrap();
+    assert!(s.path(r"c\b\f.txt").exists());
+}
+
+#[test]
+fn a_file_renamed_since_the_scan_is_not_counted_elsewhere() {
+    let _scans = Scans::of(&[7901]);
+    let s = Scratch::new("scanrenamed");
+    std::fs::create_dir_all(s.path("d")).unwrap();
+    std::fs::write(s.path(r"d\one.bin"), vec![1u8; 2 * MIB]).unwrap();
+    std::fs::write(s.path(r"d\two.bin"), vec![1u8; 2 * MIB]).unwrap();
+    std::fs::hard_link(s.path(r"d\two.bin"), s.path("two again.bin")).unwrap();
+    let v = scan(7901, &s.local(""));
+    std::fs::rename(s.path(r"d\one.bin"), s.path(r"d\other.bin")).unwrap();
+    let d = win::scan::list(7901, &ask(&v, Some(&s.text("d")))).unwrap();
+    let root = win::scan::list(7901, &ask(&v, None)).unwrap();
+    assert_eq!(item(&d, "other.bin")["counted_elsewhere"], false, "{d}");
+    let twice = [item(&d, "two.bin"), item(&root, "two again.bin")];
+    assert_eq!(twice.iter().filter(|i| i["counted_elsewhere"] == true).count(), 1, "{d} {root}");
+}
+
+#[test]
+fn a_folder_that_only_says_it_is_offline_is_read() {
+    let _scans = Scans::of(&[7911]);
+    let s = Scratch::new("scanoffline");
+    std::fs::create_dir_all(s.path("stash")).unwrap();
+    std::fs::write(s.path(r"stash\big.bin"), vec![1u8; MIB]).unwrap();
+    let out = std::process::Command::new("attrib").arg("+o").arg(s.path("stash")).output().unwrap();
+    assert!(out.status.success());
+    let v = scan(7911, &s.local(""));
+    assert_eq!((v["usage"]["files"].as_u64(), v["cloud_only"]["folders"].as_u64()), (Some(1), Some(0)), "{v}");
+    let root = win::scan::list(7911, &ask(&v, None)).unwrap();
+    assert_eq!(item(&root, "stash")["cloud_only"], false, "{root}");
+    assert!(super::cloud_folder(0x10 | 0x4_0000) && super::cloud_folder(0x10 | 0x40_0000) && !super::cloud_folder(0x1010));
+}
+
+#[test]
+fn folders_nested_very_deep_are_counted_and_deleted() {
+    let _scans = Scans::of(&[7921]);
+    let s = Scratch::new("deep");
+    // Two folders on every level, and a file at the end.
+    const LEVELS: usize = 1_500;
+    let mut at = format!(r"\\?\{}\d", s.text(""));
+    std::fs::create_dir(&at).unwrap();
+    for _ in 0..LEVELS {
+        std::fs::create_dir(format!(r"{at}\a")).unwrap();
+        at.push_str(r"\b");
+        std::fs::create_dir(&at).unwrap();
+    }
+    std::fs::write(format!(r"{at}\end.txt"), b"end").unwrap();
+    let v = scan(7921, &s.local(""));
+    let folders = 1 + 2 * LEVELS as u64;
+    assert_eq!((v["usage"]["files"].as_u64(), v["usage"]["folders"].as_u64()), (Some(1), Some(folders)), "{v}");
+    let l = win::scan::largest(7921, &ask(&v, None)).unwrap();
+    assert!(l["items"].as_array().unwrap().len() <= 1);
+    let seen = win::summary(&s.local("d")).unwrap();
+    assert_eq!((seen["files"].as_u64(), seen["folders"].as_u64()), (Some(1), Some(folders - 1)), "{seen}");
+    let r = win::delete_tree(&s.local("d"), &tree_expect(&seen), &super::jobs::Job::detached("files.delete", "d")).unwrap();
+    assert_eq!((r["complete"].as_bool(), s.path("d").exists()), (Some(true), false), "{r}");
+}
+
+#[test]
+fn names_that_are_not_valid_text_are_counted_and_deleted() {
+    use std::os::windows::ffi::OsStringExt;
+    let _scans = Scans::of(&[7931]);
+    let s = Scratch::new("names");
+    let odd = std::ffi::OsString::from_wide(&[0x63, 0xD83D]);
+    // Reads the same, and is another folder.
+    let twin = s.path("d").join(std::ffi::OsString::from_wide(&[0x63, 0xD83E]));
+    std::fs::create_dir_all(&twin).unwrap();
+    std::fs::write(twin.join("x"), b"12").unwrap();
+    let folder = s.path("d").join(&odd);
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join(&odd), b"1234").unwrap();
+    let v = scan(7931, &s.local(""));
+    assert_eq!((v["usage"]["files"].as_u64(), v["usage"]["size"].as_u64()), (Some(2), Some(6)), "{v}");
+    assert_eq!(v["unreadable_count"], 0, "{v}");
+    for _ in 0..2 {
+        win::scan::changed(&[], &s.local(r"d\gone.txt"));
+        assert_eq!(win::scan::status(7931)["scan"]["usage"], v["usage"]);
+    }
+    let seen = win::summary(&s.local("d")).unwrap();
+    assert_eq!((seen["files"].as_u64(), seen["folders"].as_u64()), (Some(2), Some(2)), "{seen}");
+    let r = win::delete_tree(&s.local("d"), &tree_expect(&seen), &super::jobs::Job::detached("files.delete", "d")).unwrap();
+    assert_eq!((r["complete"].as_bool(), s.path("d").exists()), (Some(true), false), "{r}");
+}
+
+#[test]
+fn a_stopped_scan_keeps_what_it_has() {
+    let _scans = Scans::of(&[7301]);
+    let started = win::scan::start(7301, 1, &LocalPath::parse(r"C:\Windows\WinSxS").unwrap()).unwrap()["scan"].clone();
+    assert_eq!(started["state"], "running", "{started}");
+    let id = started["scan_id"].as_str().unwrap();
+    assert_eq!(win::scan::cancel(7301, id).unwrap()["canceled"], true);
+    let v = scanned(7301);
+    assert_eq!(v["state"], "canceled", "{v}");
+    // The folder itself can still be looked at; what was not reached has no numbers.
+    let root = win::scan::list(7301, &ask(&v, None)).unwrap();
+    assert!(root["total"].as_u64().unwrap() > 0);
+    assert_eq!(root["system"], "inside the Windows folder", "{}", root["system"]);
+    assert!(root["items"].as_array().unwrap().iter().any(|i| i["kind"] == "folder" && i["usage"].is_null()));
+}
+
+#[test]
+fn files_that_windows_compressed_count_what_they_take_up() {
+    let _scans = Scans::of(&[7401]);
+    let s = Scratch::new("scanwof");
+    let text = b"The quick brown fox jumps over the lazy dog. ".repeat(100_000);
+    std::fs::write(s.path("plain.txt"), &text).unwrap();
+    std::fs::write(s.path("packed.txt"), &text).unwrap();
+    let out = std::process::Command::new("compact").args(["/c", "/exe:xpress4k"]).arg(s.path("packed.txt")).output().unwrap();
+    if !out.status.success() {
+        eprintln!("skipped: this Windows does not compress files that way");
+        return;
+    }
+    let v = scan(7401, &s.local(""));
+    let root = win::scan::list(7401, &ask(&v, None)).unwrap();
+    let size = text.len() as u64;
+    let of = |n: &str| item(&root, n)["usage"]["allocated"].as_u64().unwrap();
+    assert!(of("plain.txt") >= size, "{root}");
+    assert!(of("packed.txt") > 0 && of("packed.txt") < size / 2, "{root}");
+    assert_eq!(item(&root, "packed.txt")["usage"]["size"], size);
+}
+
+#[test]
+fn the_places_of_a_scan_are_named() {
+    let _scans = Scans::of(&[7501]);
+    // Only looked at: the user's own temporary folder, where the test's folder makes sure there is something.
+    let s = Scratch::new("places");
+    std::fs::write(s.path("x"), b"x").unwrap();
+    let temp = win::scan::start(7501, 1, &LocalPath::parse(std::env::temp_dir().to_str().unwrap()).unwrap()).unwrap();
+    let id = temp["scan"]["scan_id"].as_str().unwrap().to_string();
+    let path = LocalPath::parse(temp["scan"]["path"].as_str().unwrap()).unwrap();
+    if super::place(&path).is_none() {
+        eprintln!("skipped: the temporary folder {} is somewhere else", path.display());
+        return;
+    }
+    let mut v = win::scan::places(7501, &id).unwrap();
+    for _ in 0..500 {
+        if v["places"].as_array().is_some_and(|p| !p.is_empty()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        v = win::scan::places(7501, &id).unwrap();
+    }
+    let p = &v["places"][0];
+    assert_eq!((p["kind"].as_str(), p["min_hours"].as_u64()), (Some("user_temp"), Some(24)), "{v}");
+    assert_eq!(p["path"], temp["scan"]["path"], "{v}");
+    assert_eq!(p["user"], json!(path.parts[1]), "{v}");
+    assert_eq!(v["seen_at"], temp["scan"]["started_at"], "{v}");
+}
+
+/// How long a whole drive takes, and what it comes to: `cargo test -p kajigger-agent whole_drive -- --ignored --nocapture`.
+/// `ITKJ_SCAN` names a folder to scan instead, to compare with what other programs count there.
+#[test]
+#[ignore = "reads every folder of drive C:"]
+fn a_whole_drive_is_scanned() {
+    let _scans = Scans::of(&[7601]);
+    let began = std::time::Instant::now();
+    let path = std::env::var("ITKJ_SCAN").unwrap_or_else(|_| r"C:\".into());
+    win::scan::start(7601, 1, &LocalPath::parse(&path).unwrap()).unwrap();
+    let mut v = win::scan::status(7601)["scan"].clone();
+    let mut said = 0;
+    while v["state"] == "running" {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        v = win::scan::status(7601)["scan"].clone();
+        if began.elapsed().as_secs() / 10 > said {
+            said = began.elapsed().as_secs() / 10;
+            println!("{} s: {} {} {}", said * 10, v["usage"], v["hard_links"], v["current"]);
+        }
+    }
+    println!("{:.1?}: {:#}", began.elapsed(), v);
+    println!("{:#}", win::scan::places(7601, v["scan_id"].as_str().unwrap()).unwrap()["places"]);
+}
