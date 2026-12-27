@@ -5,22 +5,22 @@ import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { Button, Checkbox, cx, ErrorNote, Field, Input, Modal, Select, useFeedback } from "@/components/ui";
 import { api, errorMessage, type List } from "@/lib/api";
 import { fmtBytes, plural } from "@/lib/format";
-import { InfoNote, pilotRing, platformLabel, type AgentRelease, type Rollout } from "@/pages/rmm/agentUpdates";
+import { InfoNote, pilotRing, platformLabel, useAgentUpdateSettings, type AgentRelease, type Rollout } from "@/pages/rmm/agentUpdates";
 import { signedSuffix, type BuildFile, type Published } from "./BuildFiles";
 
 type Group = { id: number; name: string };
 export type { BuildFile };
 
 type RolloutForm = { stage: "pilot" | "all"; group: string; percent: string; maxFailures: string; autoPromote: boolean; hours: string };
-type RolloutValues = { stage: "pilot" | "all"; pilot_group_id?: number; pilot_percent?: number; max_failures: number; auto_promote_hours?: number };
+type RolloutValues = { stage: "pilot" | "all"; pilot_group_id?: number; pilot_percent?: number; max_failures?: number; auto_promote_hours?: number };
 
-const NEW_ROLLOUT: RolloutForm = { stage: "pilot", group: "", percent: "10", maxFailures: "2", autoPromote: false, hours: "24" };
+const NEW_ROLLOUT: RolloutForm = { stage: "pilot", group: "", percent: "10", maxFailures: "", autoPromote: false, hours: "24" };
 
 function formFrom(r: Rollout | null | undefined): RolloutForm {
   if (!r) return NEW_ROLLOUT;
   return {
     stage: r.stage, group: r.pilot_group_id ? String(r.pilot_group_id) : "", percent: r.pilot_percent > 0 ? String(r.pilot_percent) : "",
-    maxFailures: String(r.max_failures), autoPromote: r.auto_promote_hours != null, hours: String(r.auto_promote_hours ?? 24),
+    maxFailures: r.max_failures == null ? "" : String(r.max_failures), autoPromote: r.auto_promote_hours != null, hours: String(r.auto_promote_hours ?? 24),
   };
 }
 
@@ -28,13 +28,17 @@ const whole = (s: string) => (/^\d+$/.test(s.trim()) ? Number(s.trim()) : NaN);
 
 /** Checks the form the way the server does and returns the request fields. */
 function readRollout(f: RolloutForm): { error: string } | { values: RolloutValues } {
-  const maxFailures = whole(f.maxFailures);
-  if (!(maxFailures >= 1 && maxFailures <= 1000)) return { error: "The failure limit must be a whole number from 1 to 1000." };
-  if (f.stage === "all") return { values: { stage: "all", max_failures: maxFailures } };
+  // Left empty, the rollout follows Update settings.
+  const limit: { max_failures?: number } = {};
+  if (f.maxFailures.trim() !== "") {
+    limit.max_failures = whole(f.maxFailures);
+    if (!(limit.max_failures >= 1 && limit.max_failures <= 1000)) return { error: "The number of failed devices must be a whole number from 1 to 1000." };
+  }
+  if (f.stage === "all") return { values: { stage: "all", ...limit } };
   const percent = f.percent.trim() === "" ? 0 : whole(f.percent);
   if (!(percent >= 0 && percent <= 100)) return { error: "The pilot percentage must be a whole number from 0 to 100." };
   if (!f.group && percent === 0) return { error: "A pilot needs a device group, a percentage of devices, or both." };
-  const values: RolloutValues = { stage: "pilot", max_failures: maxFailures };
+  const values: RolloutValues = { stage: "pilot", ...limit };
   if (f.group) values.pilot_group_id = Number(f.group);
   if (percent > 0) values.pilot_percent = percent;
   if (f.autoPromote) {
@@ -71,6 +75,8 @@ function ChoiceCards<T extends string>({ label, value, onChange, options }: { la
 /** Pilot ring, failure limit, and automatic promotion. Shared by the rollout dialog and the upload dialog. */
 function RolloutFields({ form, set, groups, devices }: { form: RolloutForm; set: (patch: Partial<RolloutForm>) => void; groups: Group[] | undefined; devices: number | undefined }) {
   const percent = whole(form.percent);
+  const settings = useAgentUpdateSettings().data;
+  const pauses = settings?.pause_on_failures ?? true;
   const share = devices && percent > 0 && percent <= 100 ? Math.round((devices * percent) / 100) : null;
   return (
     <div className="space-y-3.5">
@@ -94,15 +100,19 @@ function RolloutFields({ form, set, groups, devices }: { form: RolloutForm; set:
               <div className="mt-2 flex flex-wrap items-center gap-2 pl-6 text-[13px] text-ink-700">
                 after
                 <span className="inline-block w-20"><Input type="number" min={1} max={720} aria-label="Hours before automatic promotion" value={form.hours} onChange={(e) => set({ hours: e.target.value })} /></span>
-                hours, if at least one pilot device updated and none failed
+                <span className="min-w-0 flex-1">hours, if at least one pilot device updated{pauses ? " and none failed to install it" : ""}</span>
               </div>
             )}
           </div>
         </>
       )}
-      <Field label="Failure limit" hint="The rollout halts itself, and raises an alert, once this many devices failed to update or rolled back, on at least two clients when it reaches more than one. Devices that already updated stay on the new version." className="max-w-xs">
-        <Input type="number" min={1} max={1000} value={form.maxFailures} onChange={(e) => set({ maxFailures: e.target.value })} />
-      </Field>
+      {pauses ? (
+        <Field label="Pause after this many failed devices" hint="Leave empty to follow Update settings. Devices that could not download the build do not count. Devices that already updated stay on the new version." className="max-w-xs">
+          <Input type="number" min={1} max={1000} value={form.maxFailures} placeholder={settings ? String(settings.max_failures) : undefined} onChange={(e) => set({ maxFailures: e.target.value })} />
+        </Field>
+      ) : (
+        <p className="text-[13px] text-ink-600">Failed devices do not pause this rollout. Update settings decide that for every rollout.</p>
+      )}
     </div>
   );
 }

@@ -138,6 +138,8 @@ function chocoEntry(body: Record<string, unknown>, target?: ChocoEntry): ChocoEn
 /** Update agents automatically (Agent updates); kept for the visit. Every demo build has its rollout already. */
 let autoRollout = "off";
 let keepBuilds = 3;
+let pauseOnFailures = true;
+let maxFailures = 2;
 
 /** Chocolatey for Business (Chocolatey packages); kept for the visit. A license file is read for what it says. */
 const chocoBusiness: { license: { id: string; name: string; type: string; expires: string | null } | null; license_unreadable: boolean; problem: string | null; sources: { name: string; url: string; priority: number; username: string; has_password: boolean }[]; community: boolean } = {
@@ -189,18 +191,25 @@ export function register() {
     chocoBusiness.license = null;
     return { ok: true };
   });
-  get("/rmm/agent-updates/settings", () => ({ auto_rollout: autoRollout, keep_builds: keepBuilds }));
+  get("/rmm/agent-updates/settings", () => ({ auto_rollout: autoRollout, keep_builds: keepBuilds, pause_on_failures: pauseOnFailures, max_failures: maxFailures }));
   on("PUT", "/rmm/agent-updates/settings", (c) => {
-    const body = (c.body ?? {}) as { auto_rollout?: string; keep_builds?: number };
-    if (body.auto_rollout === undefined && body.keep_builds === undefined) throw new DemoError(400, "nothing to change: send auto_rollout or keep_builds", "bad_request");
+    const body = (c.body ?? {}) as { auto_rollout?: string; keep_builds?: number; pause_on_failures?: boolean; max_failures?: number };
+    if (body.auto_rollout === undefined && body.keep_builds === undefined && body.pause_on_failures === undefined && body.max_failures === undefined) {
+      throw new DemoError(400, "nothing to change: send auto_rollout, keep_builds, pause_on_failures, or max_failures", "bad_request");
+    }
     if (body.auto_rollout !== undefined && !["off", "pilot", "all"].includes(body.auto_rollout)) throw new DemoError(400, "auto_rollout must be off, pilot, or all", "bad_request");
     if (body.keep_builds !== undefined && !(Number.isInteger(body.keep_builds) && body.keep_builds >= 0 && body.keep_builds <= 100)) {
       throw new DemoError(400, "keep_builds must be 0 (keep every build) or 1 to 100", "bad_request");
     }
+    if (body.max_failures !== undefined && !(Number.isInteger(body.max_failures) && body.max_failures >= 1 && body.max_failures <= 1000)) {
+      throw new DemoError(400, "the failure limit must be between 1 and 1000", "bad_request");
+    }
     if (body.auto_rollout !== undefined) autoRollout = body.auto_rollout;
+    if (body.pause_on_failures !== undefined) pauseOnFailures = body.pause_on_failures;
+    if (body.max_failures !== undefined) maxFailures = body.max_failures;
     if (body.keep_builds !== undefined) keepBuilds = body.keep_builds;
     // The demo has two builds, so a lower number deletes nothing.
-    return { auto_rollout: autoRollout, keep_builds: keepBuilds, started: [], deleted: [] };
+    return { auto_rollout: autoRollout, keep_builds: keepBuilds, pause_on_failures: pauseOnFailures, max_failures: maxFailures, started: [], deleted: [] };
   });
   get("/rmm/scripts", (c) => {
     const lang = c.query.get("language");

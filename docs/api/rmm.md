@@ -1604,11 +1604,36 @@ the last update is still watching the service, and a second update in that time 
 **Rollouts** offer one agent release (`version`, `os`, `arch`) automatically. `stage` is `pilot` (only the pilot ring:
 the devices matched by the device group `pilot_group_id`, a stable `pilot_percent` of all devices, or both) or `all`.
 A halted build is also no longer "the newest build": new installs and "update now" without a version skip it
-until its rollout is resumed or removed. `state` is `active`, `paused` (by a person), or `halted` (by itself: as many devices as `max_failures`, default 2,
-failed to update or rolled back, from at least two clients unless the rollout was offered to devices of one client only;
-devices enrolled after the rollout started do not count; `halted_reason` says so, an alert is raised, and devices that already updated stay
-on the new version). With `auto_promote_hours` a pilot becomes `all` by itself once that many hours have passed
-with at least one success and no failure.
+until its rollout is resumed or removed. `state` is `active`, `paused` (by a person), or `halted` (by itself: see
+Pausing after failures). With `auto_promote_hours` a pilot becomes `all` by itself once that many hours have passed
+with at least one success and no failed device that counts (see below; when failures do not pause rollouts: with at
+least one success).
+
+**Pausing after failures** protects the other devices from a bad agent build. The `agent_updates` setting says whether a
+rollout pauses itself (`pause_on_failures`, true unless changed) and after how many failed devices (`max_failures`, 2
+unless changed, 1 to 1000). A rollout's own `max_failures` goes before the setting's number; null, the default, follows
+the setting. When `pause_on_failures` is false, no rollout pauses itself, whatever its own number says.
+
+- A device counts while its last attempt from the rollout failed or was rolled back. It stops counting when the version
+  is offered to it again, and counts again if that attempt fails too.
+- A device that could not download the build does not count: nothing was installed on it. That is a download that could
+  not start (the device could not look up or reach the server), was interrupted, or was answered with an HTTP error,
+  for the agent or its tray helper. The attempt is `failed` with `never_downloaded` true, and has its retries and alert
+  like any other. It does not hold back a pilot's promotion either. When no device can download the build, the rollout
+  stays active and every device is listed as failed.
+- Every other failure counts: a new agent that was rolled back or did not come back, a file that arrived but was refused
+  (hash, signature, version) or could not be saved, and any reason the server does not recognize. A device that
+  downloaded the build and failed once still counts when a later try cannot download it, until the version is installed
+  or the rollout is resumed.
+- The failed devices must belong to at least two clients, unless the rollout was offered to devices of one client only.
+  Devices enrolled after the rollout started do not count, nor do failures from before it was last resumed.
+- The rollout becomes `halted`, `halted_reason` says why, and an alert is raised. Nobody is offered the version any
+  more, also not the devices that would have tried again. Devices that already updated stay on the new version.
+- A change of the setting counts for running rollouts from the next failed update on, together with the failures they
+  already have. A halted rollout stays halted, also when the number is raised or pausing is turned off, until someone
+  resumes it; it then counts from zero.
+- With pausing off, failed updates are recorded and listed as before, each device keeps its own tries and alert, and
+  the rollout goes on.
 
 | Method | Path | Notes |
 |---|---|---|
@@ -1621,14 +1646,14 @@ with at least one success and no failure.
 | POST | `/rmm/agent-rollouts/{id}/resume` | admin. paused or halted -> active; devices that failed are offered the version again without waiting out their backoff |
 | POST | `/rmm/agent-rollouts/{id}/promote` | admin. pilot -> all |
 | DELETE | `/rmm/agent-rollouts/{id}` | admin. Stop offering the version |
-| GET | `/rmm/agent-updates/settings` | `{auto_rollout: off|pilot|all, keep_builds}` |
-| PUT | `/rmm/agent-updates/settings` | admin. `{auto_rollout?, keep_builds?}` (at least one) -> `{auto_rollout, keep_builds, started: ["version"], deleted: ["version"]}`. See Updating agents automatically and Old builds |
+| GET | `/rmm/agent-updates/settings` | `{auto_rollout: off|pilot|all, keep_builds, pause_on_failures, max_failures}` |
+| PUT | `/rmm/agent-updates/settings` | admin. `{auto_rollout?, keep_builds?, pause_on_failures?, max_failures?}` (at least one; the rest stays as it is) -> the settings, with `started: ["version"], deleted: ["version"]`. See Pausing after failures, Updating agents automatically, and Old builds |
 
 **Updating agents automatically** (the `agent_updates` setting, off by default): with `auto_rollout` `pilot` or `all`,
 each platform's newest active agent build that has no rollout gets one, started by the server: when a server update
 registers its bundled builds, when an agent build is uploaded without a rollout (the upload's answer then lists it
 under `auto_rollout`), and when the setting is turned on (`started` lists it). `pilot` is 10% of devices with
-`auto_promote_hours` 24, `all` every device at once; the failure limit is the default 2. A build is started this way
+`auto_promote_hours` 24, `all` every device at once; failures pause it as the setting says. A build is started this way
 once, so a rollout someone stopped stays stopped. The audit log and activity feed say it was started automatically.
 While the setting is off, administrators see a banner when devices run an older agent than a build no rollout offers.
 
@@ -1651,9 +1676,10 @@ the versions). The audit log and the activity feed (`agent.builds_pruned`) name 
 Overview:
 
 - `releases` (agent builds, newest version first): `id, version, os, arch, sha256, size, active, created_at, has_tray,
-  devices_on` (approved devices running it), `offered, started, succeeded, failed, rolled_back` (attempt counts), and
+  devices_on` (approved devices running it), `offered, started, succeeded, failed, rolled_back` (attempt counts),
+  `never_downloaded` (how many of `failed` could not download the build), and
   `rollout` (null or `{id, version, os, arch, stage, state, pilot_group_id, pilot_group_name, pilot_percent,
-  max_failures, auto_promote_hours, halted_reason, started_at, promoted_at, created_by_name}`), and `superseded_by`
+  max_failures (null: as the setting says), auto_promote_hours, halted_reason, started_at, promoted_at, created_by_name}`), and `superseded_by`
   (null, or the newer version every device is offered instead; see Superseded builds).
 - `versions`: the version spread, `[{version, os, devices, online}]` (`unknown` when a device never reported one).
 - `attention`: the latest failed or rolled-back attempts (attempt rows, at most 50).
@@ -1661,8 +1687,9 @@ Overview:
 
 Attempt row: `id, device_id, device_name, client_id, client_name, online, agent_version` (what the device runs now),
 `version` (the target), `from_version, source (rollout|pin|manual), status (offered|started|succeeded|failed|rolled_back),
-reason, offers, failures, offered_at, started_at, finished_at, next_offer_at`. There is one row per device and target
-version; offering the same version again reuses it.
+reason, offers, failures, offered_at, started_at, finished_at, next_offer_at, never_downloaded` (it failed because the
+device could not download the build; see Pausing after failures). There is one row per device and target version; offering
+the same version again reuses it.
 
 `GET /rmm/devices/{id}` adds `agent_update`: `{current_version, newest_version, target_version, source, state, reason,
 requested, policy: {auto, pin_version, window}, last_attempt}`. `state` is `current` (nothing to do; `reason` may say

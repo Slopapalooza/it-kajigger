@@ -749,13 +749,25 @@ It counts a `started` update as failed when the device has not reported the new 
 it is offline or back online on its old version without having said why), and an offer that was repeated 36 times
 without the device ever starting on it as failed too.
 
+A device that could not download the build does not count toward the number of failed devices that pauses a rollout
+(`docs/api/rmm.md`, Pausing after failures). The server recognizes it by the `reason` of a `failed` event that no
+`started` came before. It begins with one of these, for the tray helper after `the tray helper could not be downloaded: `:
+
+- `the download could not be started`
+- `the download was interrupted`
+- `the download returned ` and the HTTP status
+
+Agents must keep these texts, and must report `started` only once everything is downloaded and verified. A failure with
+any other reason counts.
+
 Known limits of the update flow:
 
 - Pausing or halting a rollout stops new offers only. An agent that already has the offer still installs it, up to
   an hour later when it is waiting for running jobs. Offers to a stage `all` rollout go out a quarter of a second
   apart, so a large fleet can be fully offered before the first failure is known.
-- Failures with a local cause (jobs that never finish, a download that keeps failing) count toward a rollout's
-  `max_failures` like a build that was rolled back.
+- Failures with a local cause other than a failed download (jobs that never finish, a full disk) count toward the number
+  of failed devices that pauses a rollout, like a build that was rolled back. Administrators set that number, or turn
+  the pause off, under Agent updates.
 - A device that goes offline right after an offer and never returns is not counted as a failure.
 - The recovery task for a restart of the machine (step 7) is only registered by agents from 0.1.18 on, and only
   where the Task Scheduler accepts it. Without it, a restart while the helper is waiting leaves the new binary in
