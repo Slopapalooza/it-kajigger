@@ -251,6 +251,10 @@ func TestMissingAdminPasswordIsRequested(t *testing.T) {
 		{"the device's clock is three hours behind", "current", 10 * day, 10*day + 3*time.Hour, 3 * time.Hour, 0},
 		{"a report that took a day to arrive", "current", 10 * day, 10 * day, day, 0},
 		{"an older one, after the server was restored", "current", 10 * day, 2 * day, 0, 1},
+		{"the device's clock is two months ahead", "current", 10 * day, -50 * day, -60 * day, 0},
+		{"the device's clock is two months ahead, and an older one is held", "current", 10 * day, -58 * day, -60 * day, 1},
+		{"the device's clock is two months ahead, and none is held", "replaced", 0, -50 * day, -60 * day, 1},
+		{"the device's clock was two months ahead at the rotation", "current", 100 * day, -50 * day, 0, 1},
 		{"only a replaced one", "replaced", 0, 0, 0, 1},
 	} {
 		later(2 * time.Hour)

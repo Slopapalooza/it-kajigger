@@ -90,6 +90,8 @@ volumes taken out of disk space monitoring on this device, or null; see "Volumes
   the agent reports a laptop chassis (agent 0.1.37 and later; `tablet` for a tablet, agent 0.1.47 and later) or, when it reports none or cannot tell, when the model's name is a laptop line
   (Latitude, EliteBook, ThinkPad, MacBook, and the like), else `desktop`. The type never changes which policies apply; the role does.
 - `av_realtime` is null when it is not known: no report, or one that no longer counts (`av_report_overdue` below).
+- In `metrics` and `av`, and in the Antivirus page's rows, a value that the device reported with another type than listed is
+  left out, and so is an entry of a list without its name, texts, or sizes.
 - `metrics`: `{cpu_percent, mem_total, mem_used, uptime_seconds, volumes: [{name,label,fs,total,free}], net_rx_bps, net_tx_bps, logged_in_users[], last_user, reboot_pending, idle_seconds?}`. `idle_seconds` is how long nobody had used the device at the last heartbeat; it is missing when nobody is signed in, when the agent could not tell, and before agent 0.1.49
 - `patch_summary`: `{last_scan_at, software_scan_at, last_install_at, pending, approved, failed, rejected, scans?: {os: {state, error?}, software: {state, error?}}}`.
   `last_scan_at` and `software_scan_at` are the last searches for Windows and for third-party updates that every source answered.
@@ -1342,8 +1344,8 @@ A policy decides each Windows update by its category, in `patching.approvals`:
 
 Each value is `approve` (install in the next install window), `manual` (wait on the Patching page for a technician), or `reject`;
 a setting that is not set, and has nothing to follow, waits for a technician. Saving a policy refuses unknown settings and values.
-The built-in policies set every category explicitly. Every approval waits out `defer_days` after the update's release, whatever
-approved it, except definition updates: until then the update is `pending` with `auto_approve_at`, and the server approves it at
+The built-in policies set every category explicitly. Every approval waits out `defer_days` after the update's release, or after the device first listed it when the release
+date is not known, whatever approved it, except definition updates: until then the update is `pending` with `auto_approve_at`, and the server approves it at
 that time (deciding it again with the device's current policy and rules), so it makes the next install window after it. Approved patches install in the policy's install window, or now via the device action
 `patch_install`. A policy with `patching.enabled` false approves nothing itself and neither scans nor installs on a schedule, but
 approval rules still decide its devices' updates; what they approve installs when a technician runs `patch_install`.

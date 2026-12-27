@@ -244,6 +244,8 @@ Maximum frame size is 4 MiB. Unknown `type` values and unknown fields must be ig
 `type` that the agent cannot read (a field of the wrong type, a required field missing) is ignored too; the agent
 logs a warning naming the type, never the content. The agent sends nothing larger than 4 MiB, and a frame it cannot
 write within 30 seconds plus one second per 4 KiB ends the connection (it reconnects with the usual backoff).
+In a frame from the agent, and in the signed statement inside `jit_up`, the server reads a number of 1e30 or more as null
+and one closer to zero than 1e-30 as 0.
 
 The agent reconnects with exponential backoff (2 s doubling to 5 min, with jitter). The delay starts over at 2 s only
 after a connection that stayed up for a minute past its `welcome`, or that the agent itself ended on purpose (a move
@@ -321,6 +323,8 @@ refuses anything that changes system protection or installs software (see sectio
 Each volume's `name` is its mount point without a trailing separator (`C:`, `D:\Mounts\Archive`, `/`). The server keys
 per-volume settings on it (volumes a technician takes out of disk space monitoring), so it must stay the same from one
 heartbeat to the next. The agent leaves out volumes Windows reports as removable (most USB flash drives).
+A value in `metrics` of another type than above counts as not reported, and so does a volume without `name`, `total`, or
+`free`. The rest of the heartbeat counts.
 
 `idle_seconds` (agent 0.1.49 and later): how long ago anyone last used the device, as of this heartbeat. It is that of
 the signed-in session used last. The agent leaves it out when nobody is signed in, and when it does not know the idle
@@ -404,6 +408,10 @@ starts over.
   policy_locks: [{feature, source: "group_policy"|"mdm", setting}] }`. `policy_locks` lists the machine policies that keep
   a protection from section 3.1 off (Group Policy, or Intune and other MDMs through the Policy CSP); `setting` is the
   registry value as `HKLM\...\Name = value`. Agents older than this field leave it out.
+  A value of another type than these counts as not reported, and an entry of a list without its texts is left out; the
+  rest of the report counts. A report of more than 256 KiB (as JSON) is stored without
+  `preferences.exclusions`, and without `asr_exclusions` too when that is not enough; one that is still larger is not
+  stored, and the last one stays.
   `status` is null when Defender is not installed, and when it does not answer; then `status_error` says why (at most
   300 characters; agents up to 0.1.43 leave it out, see section 4.4). A Defender that is not running is reported with
   the values Windows gives (`running_mode` "Not running") and without a `signature_age_days`.

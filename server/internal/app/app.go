@@ -167,13 +167,14 @@ func (a *App) SetSecret(ctx context.Context, key, value string) error {
 	return err
 }
 
-// QueryMaps runs a query and returns each row as a JSON-friendly map.
+// QueryMaps runs a query and returns each row as a JSON-friendly map: a value that JSON cannot hold reads as nil
+// (rowToMap).
 func (a *App) QueryMaps(ctx context.Context, sql string, args ...any) ([]map[string]any, error) {
 	rows, err := a.DB.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, err
 	}
-	out, err := pgx.CollectRows(rows, pgx.RowToMap)
+	out, err := pgx.CollectRows(rows, rowToMap)
 	if err != nil {
 		return nil, err
 	}
@@ -189,5 +190,5 @@ func (a *App) QueryMap(ctx context.Context, sql string, args ...any) (map[string
 	if err != nil {
 		return nil, err
 	}
-	return pgx.CollectExactlyOneRow(rows, pgx.RowToMap)
+	return pgx.CollectExactlyOneRow(rows, rowToMap)
 }

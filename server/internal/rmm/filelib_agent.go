@@ -569,7 +569,7 @@ func (m *module) ingestLibrary(ctx context.Context, c *agentConn, data json.RawM
 					error = excluded.error, sources = excluded.sources, checked_at = excluded.checked_at, last_used_at = excluded.last_used_at,
 					updated_at = now()`,
 				c.deviceID, f.FileID, f.VersionID, truncate(f.Path, 1000), f.State, truncate(f.Error, 2000), sources,
-				validTimestamp(f.CheckedAt), validTimestamp(f.LastUsedAt), cfgFiles[f.FileID])
+				checkTimestamp(f.CheckedAt), validTimestamp(f.LastUsedAt), cfgFiles[f.FileID])
 			if err != nil {
 				return err
 			}

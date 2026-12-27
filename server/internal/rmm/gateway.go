@@ -615,6 +615,7 @@ func (m *module) handleFrame(ctx context.Context, c *agentConn, raw []byte) {
 	if !c.approved && head.Type != "heartbeat" && (head.Type != "inventory" || head.Section != "system") {
 		return
 	}
+	raw = app.StorableNumbers(raw)
 	var err error
 	switch head.Type {
 	case "heartbeat":
