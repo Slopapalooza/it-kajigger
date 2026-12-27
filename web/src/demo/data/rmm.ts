@@ -380,7 +380,7 @@ function devicePolicy(d: DemoDevice) {
   return {
     policy_id: strongest?.policy_id ?? null, policy_name: strongest?.policy_name ?? "", layers, sources, config, policy_config: policyConfig, overrides: own,
     antivirus_turns_off: {} as Record<string, string>,
-    resolved: { ghost: config.ghost, desktop_preview: { enabled: true, interval_minutes: 5, notify_user: true, keep: 6, ...config.desktop_preview } },
+    resolved: { ghost: { nightly_scan: true, nightly_scan_time: "03:00", ...config.ghost }, desktop_preview: { enabled: true, interval_minutes: 5, notify_user: true, keep: 6, ...config.desktop_preview } },
   };
 }
 /**

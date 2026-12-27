@@ -59,6 +59,7 @@ pub const OPS: &[Op] = &[
     op("files.scan_largest", "files", false),
     op("files.scan_places", "files", false),
     op("files.scan_cancel", "files", false),
+    op("files.scan_open", "files", false),
     op("files.empty", "files", true),
     op("files.remove_profile", "files", true),
 ];
@@ -179,6 +180,7 @@ mod tests {
         assert!(!lookup("files.cancel").unwrap().change);
         assert!(!lookup("files.scan").unwrap().change);
         assert!(!lookup("files.scan_cancel").unwrap().change);
+        assert!(!lookup("files.scan_open").unwrap().change);
         assert!(lookup("files.empty").unwrap().change);
         assert!(lookup("files.remove_profile").unwrap().change);
     }

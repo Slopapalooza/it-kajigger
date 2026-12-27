@@ -763,7 +763,7 @@ async fn abort_restart(_permit: &crate::safety::SystemChange) -> Result<(), Stri
 }
 
 /// Seconds east of UTC of the device's local time now.
-fn local_offset() -> i64 {
+pub(crate) fn local_offset() -> i64 {
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};

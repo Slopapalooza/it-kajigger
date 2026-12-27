@@ -12,6 +12,8 @@
 //! input anywhere but the agent's own pseudoconsole.
 
 mod files;
+#[cfg(windows)]
+pub use files::nightly;
 mod journal;
 mod ops;
 mod processes;
@@ -469,7 +471,7 @@ pub fn handle_call(core: &Arc<Core>, call: GhostCall) {
             core.ghost.lock().reads -= 1;
             // A scan outlives its call, so it must not outlive a workspace that ended while it was being started. Only
             // that scan ends: what else the workspace does may belong to the grant that replaced this one.
-            if call.operation == "files.scan"
+            if matches!(call.operation.as_str(), "files.scan" | "files.scan_open")
                 && core.ghost.allows(call.workspace_id, call.generation, op.panel, false).is_err()
             {
                 files::end_scan(call.workspace_id, &outcome.result);

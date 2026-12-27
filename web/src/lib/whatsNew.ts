@@ -25,6 +25,10 @@ export const WHATS_NEW: WhatsNewRelease[] = [
         body: "Disk space in a device's Ghost Shell measures a drive or a folder and shows the largest folders and files, which you can delete there. It also empties temporary folders and the recycle bin. Needs agent 0.1.48.",
       },
       {
+        title: "Disk space without waiting for a scan",
+        body: "Devices keep their finished disk space scans, so Disk space opens with the last one. A scan every night at about 3:00 keeps it current; the Ghost Shell section of a policy sets the time, or turns it off. The results stay on the device. Needs agent 0.1.49.",
+      },
+      {
         title: "Remove old user profiles",
         body: "The folders in C:\\Users show whose they are and when they were last used, in Files and in Disk space. Remove profile deletes a profile that nobody needs anymore, with everything in it; the account stays. Needs agent 0.1.48.",
       },
@@ -37,6 +41,10 @@ export const WHATS_NEW: WhatsNewRelease[] = [
       {
         title: "Find a setting in a configuration",
         body: "Type what you are looking for above the list of sections, for example USB or telemetry, and only the sections that have it stay.",
+      },
+      {
+        title: "See whether anyone is using a device",
+        body: "A device's Overview says how long nobody had used it at its last check-in, next to the desktop preview and under Device information. Needs agent 0.1.49.",
       },
     ],
   },

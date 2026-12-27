@@ -18,7 +18,8 @@ a fictional MSP, Brightline IT, and its clients Summit Ridge Accounting, Harborv
 - Ghost Shell works on a pretend computer behind each online device: services, processes, printers, and event logs
   change as the visitor works, and the terminal is a simulated PowerShell and Command Prompt that knows the common
   commands (`help` lists them). The front desk PC SRA-WS-102 has a print job stuck at the reception copier to fix.
-  Disk space scans the same pretend disk that Files shows, and what is deleted or emptied there is gone in both.
+  Disk space scans the same pretend disk that Files shows, and what is deleted or emptied there is gone in both. It
+  opens with last night's scan.
 - Anything else that needs a live device or server answers "... is not available in the demo": remote control, file
   transfer, running scripts, payments, and email.
 - File downloads, software icons, desktop previews, and rack elevations are images or files a real server serves, so

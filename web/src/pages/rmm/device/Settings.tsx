@@ -193,7 +193,7 @@ function PolicyCard() {
     { section: "lockdown", keys: ["lockdown"], label: "Lockdown", value: (cfg.lockdown?.allow ?? []).length ? `${plural(cfg.lockdown.allow.length, "address", "addresses")} allowed` : "Only IT-Kajigger allowed" },
     { section: "remote", keys: ["remote"], label: "Remote access", value: cfg.remote?.enabled ? remoteAccess[cfg.remote.access] ?? cfg.remote.access : off },
     ...(windows ? [
-      { section: "ghost", keys: ["ghost"], label: "Ghost Shell", value: ghost ? (ghost.enabled ? `${ghost.hours}-hour workspaces, terminal ${ghost.terminal === "system" ? "on" : "off"}${ghost.require_code ? ", code required" : ""}` : off) : null },
+      { section: "ghost", keys: ["ghost"], label: "Ghost Shell", value: ghost ? (ghost.enabled ? `${ghost.hours}-hour workspaces, terminal ${ghost.terminal === "system" ? "on" : "off"}${ghost.require_code ? ", code required" : ""}${ghost.nightly_scan && ghost.read.includes("files") ? `, disk scan at ${ghost.nightly_scan_time}` : ""}` : off) : null },
       { section: "desktop-preview", keys: ["desktop_preview"], label: "Desktop previews", value: preview ? (preview.enabled ? `Every ${plural(preview.interval_minutes, "minute")}` : off) : null },
     ] : []),
     {

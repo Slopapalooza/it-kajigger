@@ -543,6 +543,9 @@ func (m *module) buildEffective(ctx context.Context, id int64, name string, merg
 	if dp := ep.Cfg.DesktopPreview.agentSection(); dp != nil {
 		ac["desktop_preview"] = dp
 	}
+	if scan := ep.Cfg.Ghost.scanSection(); scan != nil {
+		ac["disk_scan"] = scan
+	}
 	ep.AgentCfg = ac
 	ep.AgentVer = agentConfigVersion(ac)
 	return ep, nil

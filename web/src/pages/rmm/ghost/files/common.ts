@@ -57,12 +57,7 @@ export const folderOf = (path: string) => {
   const i = path.replace(/\\$/, "").lastIndexOf("\\");
   return i <= 2 ? path.slice(0, 3) : path.slice(0, i);
 };
-/** Whether `path` is `folder` or inside it (Windows paths compare without case). */
-export const within = (path: string, folder: string) => {
-  const p = path.toLowerCase().replace(/\\$/, "");
-  const f = folder.toLowerCase().replace(/\\$/, "");
-  return p === f || p.startsWith(`${f}\\`);
-};
+export { within } from "../space/which";
 
 export const counted = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
 

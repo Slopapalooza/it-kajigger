@@ -34,18 +34,20 @@ import (
 // session.
 
 const (
-	ghostSettingKey   = "ghost"
-	ghostOpenWait     = 20 * time.Second
-	ghostReadWait     = 30 * time.Second
-	ghostChangeWait   = 75 * time.Second // a service restart may take a minute
-	ghostTermPoll     = 20 * time.Second
-	ghostTermKeep     = 4 << 20 // base64 bytes of terminal output kept per terminal
-	ghostLeaseMs      = 5000
-	ghostMaxHours     = 12
-	ghostCodeReuse    = 90 * time.Second
-	ghostMaxParams    = 64 << 10
-	ghostMaxInput     = 64 << 10
-	ghostTermsPerDesk = 2
+	ghostSettingKey = "ghost"
+	ghostOpenWait   = 20 * time.Second
+	ghostReadWait   = 30 * time.Second
+	ghostChangeWait = 75 * time.Second // a service restart may take a minute
+	ghostTermPoll   = 20 * time.Second
+	ghostTermKeep   = 4 << 20 // base64 bytes of terminal output kept per terminal
+	ghostLeaseMs    = 5000
+	ghostMaxHours   = 12
+	// ghostNightlyScanTime is when devices measure their disks unless the policy says otherwise.
+	ghostNightlyScanTime = "03:00"
+	ghostCodeReuse       = 90 * time.Second
+	ghostMaxParams       = 64 << 10
+	ghostMaxInput        = 64 << 10
+	ghostTermsPerDesk    = 2
 )
 
 // ghostOps mirrors the agent's operation table: the panel each belongs to and whether it changes anything.
@@ -93,6 +95,7 @@ var ghostOps = map[string]struct {
 	"files.scan_largest":       {"files", false},
 	"files.scan_places":        {"files", false},
 	"files.scan_cancel":        {"files", false},
+	"files.scan_open":          {"files", false},
 	"files.empty":              {"files", true},
 	"files.remove_profile":     {"files", true},
 }
@@ -113,6 +116,10 @@ type GhostPolicy struct {
 	RequireCode bool     `json:"require_code"` // ask for an authenticator code every time a workspace opens
 	Notice      string   `json:"notice"`       // none | tray
 	Hours       int      `json:"hours"`
+	// NightlyScan has the agent measure the device's disks every night, so that Disk space has numbers at once. On
+	// unless the policy turns it off.
+	NightlyScan     *bool  `json:"nightly_scan"`
+	NightlyScanTime string `json:"nightly_scan_time"` // HH:MM on the device's clock
 	// A ticket is optional audit metadata (spec 14), never a condition for opening a workspace. Policies saved before
 	// 2026-11-30 may still hold "require_ticket"; it is ignored.
 }
@@ -155,7 +162,32 @@ func (g GhostPolicy) resolved() GhostPolicy {
 		g.Hours = 4
 	}
 	g.Hours = min(g.Hours, ghostMaxHours)
+	if g.NightlyScan == nil {
+		on := true
+		g.NightlyScan = &on
+	}
+	if g.NightlyScanTime == "" {
+		g.NightlyScanTime = ghostNightlyScanTime
+	}
 	return g
+}
+
+// validate refuses values the editor would not produce.
+func (g GhostPolicy) validate() error {
+	if g.NightlyScanTime != "" && !hhmm.MatchString(g.NightlyScanTime) {
+		return httpx.BadRequest("Ghost Shell: the time of the nightly disk space scan must be HH:MM, such as 03:00")
+	}
+	return nil
+}
+
+// scanSection is the agent's disk_scan section, or nil when the policy wants no nightly scan, or nobody could look at
+// one because the Files panel is closed.
+func (g GhostPolicy) scanSection() map[string]any {
+	r := g.resolved()
+	if !*r.Enabled || !*r.NightlyScan || !slices.Contains(r.Read, "files") {
+		return nil
+	}
+	return map[string]any{"enabled": true, "time": r.NightlyScanTime}
 }
 
 // ghostSwitches are the instance-wide kill switches (spec 16). Turning one off takes effect on open workspaces.

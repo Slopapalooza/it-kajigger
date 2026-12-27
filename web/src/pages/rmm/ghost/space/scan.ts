@@ -3,8 +3,10 @@
 import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { ApiError } from "@/lib/api";
+import { timeAgo } from "@/lib/format";
 import { ghostCall } from "../api";
-import { inTurn, patiently, within, type FileItem } from "../files/common";
+import { inTurn, patiently, type FileItem } from "../files/common";
+import { finishedScans as finished, type Scans } from "./which";
 
 /** `allocated` is the space on the disk, which deleting frees; `size` the length of the files. */
 export type Usage = { allocated: number; size: number; files: number; folders: number; links: number };
@@ -14,11 +16,15 @@ export type Scan = {
   drive: { size: number; free: number; file_system?: string | null } | null; usage: Usage;
   hard_links: { files: number; allocated: number }; cloud_only: { files: number; folders?: number; size: number };
   unreadable: { path: string; why: string }[]; unreadable_count: number; truncated: string | null;
-  /** After a change, files with several names are still being counted under another one, so the total is a little low. */
+  /** What changed is still being counted, so the numbers are a little off. */
   settling?: boolean;
+  /** Made by the nightly scan. */
+  nightly?: boolean;
   /** Only set here, by `letGo`. */
   gone?: boolean;
 };
+/** A finished scan on the device's disk, which opens at once. Agents before 0.1.49 save none. */
+export type SavedScan = { path: string; started_at: string; finished_at: string; nightly: boolean; truncated: string | null; usage: Usage };
 export type SpaceItem = FileItem & {
   /** Null for a folder the scan has no numbers for. */
   usage: Usage | null;
@@ -47,7 +53,12 @@ export const REFRESH_MS = 2500;
 
 export const isDrive = (path: string) => /^[a-z]:\\?$/i.test(path);
 export const driveOf = (path: string) => `${path.slice(0, 2).toUpperCase()}\\`;
-export const covers = (scan: Scan | null | undefined, path: string) => !!scan && within(path, scan.path);
+export { covers, same, savedFor } from "./which";
+export type { Finished, Scans } from "./which";
+export const finishedScans = (scans: Scans) => finished(scans, endedAt);
+
+/** When a scan was made, in words. */
+export const madeWhen = (ended: number, nightly?: boolean) => `${nightly ? "Nightly scan," : "Scanned"} ${timeAgo(new Date(ended))}`;
 
 // ---------------------------------------------------------------- reads
 
@@ -83,10 +94,13 @@ async function read<T>(wsId: number, operation: string, params: Record<string, u
 export function useScan(wsId: number, enabled: boolean) {
   return useQuery({
     queryKey: statusKey(wsId),
-    queryFn: async () => noted((await read<{ scan: Scan | null }>(wsId, "files.scan_status", {})).scan),
+    queryFn: async (): Promise<Scans> => {
+      const { scan, saved } = await read<{ scan: Scan | null; saved?: SavedScan[] }>(wsId, "files.scan_status", {});
+      return { scan: noted(scan), saved: saved ?? null };
+    },
     enabled,
     staleTime: 0,
-    refetchInterval: (q) => (q.state.data?.state === "running" || q.state.data?.settling ? 1500 : false),
+    refetchInterval: (q) => (q.state.data?.scan?.state === "running" || q.state.data?.scan?.settling ? 1500 : false),
     retry: false,
   });
 }
@@ -94,12 +108,15 @@ export function useScan(wsId: number, enabled: boolean) {
 /** Starting and stopping the scan, and how much space went since an earlier look at it. */
 export function useScanControl(wsId: number) {
   const qc = useQueryClient();
+  const take = async (operation: "files.scan" | "files.scan_open", path: string) => {
+    const { scan } = await read<{ scan: Scan }>(wsId, operation, { path });
+    await qc.cancelQueries({ queryKey: statusKey(wsId) });
+    qc.setQueryData<Scans>(statusKey(wsId), (had) => ({ scan: noted(scan), saved: had?.saved ?? null }));
+  };
   return {
-    start: async (path: string) => {
-      const { scan } = await read<{ scan: Scan }>(wsId, "files.scan", { path });
-      await qc.cancelQueries({ queryKey: statusKey(wsId) });
-      qc.setQueryData(statusKey(wsId), noted(scan));
-    },
+    start: (path: string) => take("files.scan", path),
+    /** Shows the latest saved scan with `path` in it. */
+    open: (path: string) => take("files.scan_open", path),
     stop: async (scan: Scan) => {
       await read(wsId, "files.scan_cancel", { scan_id: scan.scan_id });
       await qc.invalidateQueries({ queryKey: statusKey(wsId) });

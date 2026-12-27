@@ -51,6 +51,10 @@ pub const FEATURE_DRIVES: &str = "drives";
 /// ([`AgentToTray::SetDefaultPrinter`], protocol section 16.24).
 pub const FEATURE_DEFAULT_PRINTER: &str = "default_printer";
 
+/// A tray that lists this in its hello says how long its session has had no input ([`AgentToTray::IdleRequest`],
+/// protocol section 5).
+pub const FEATURE_IDLE: &str = "idle";
+
 /// Printers a tray's list keeps at most.
 pub const MAX_USER_PRINTERS: usize = 200;
 
@@ -72,6 +76,13 @@ pub enum TrayToAgent {
     DrivesResult(DrivesResult),
     /// The answer to [`AgentToTray::SetDefaultPrinter`].
     DefaultPrinterResult(DefaultPrinterResult),
+    /// The answer to [`AgentToTray::IdleRequest`]: milliseconds since the last keyboard or mouse input in the tray's
+    /// session, left out when Windows does not say.
+    IdleResult {
+        id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idle_ms: Option<u64>,
+    },
 }
 
 /// Service to tray helper.
@@ -91,6 +102,8 @@ pub enum AgentToTray {
     DrivesChanged(DrivesChanged),
     /// Make a printer the tray user's default (16.24).
     SetDefaultPrinter(SetDefaultPrinter),
+    /// How long the tray's session has had no input.
+    IdleRequest { id: u64 },
 }
 
 /// `drives_changed`: the tray connects each letter in `connect` from its own user's `HKCU\Network\<letter>`

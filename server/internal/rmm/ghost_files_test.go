@@ -236,6 +236,16 @@ func TestWholeFolderOperationsNeedTheirCapability(t *testing.T) {
 func TestDiskSpaceOperationsNeedTheirCapability(t *testing.T) {
 	old := map[string]bool{ghostFilesCap: true, ghostFilesTreeCap: true}
 	scans := map[string]bool{ghostFilesCap: true, ghostFilesTreeCap: true, ghostFilesScanCap: true}
+	saves := map[string]bool{ghostFilesCap: true, ghostFilesTreeCap: true, ghostFilesScanCap: true, ghostFilesSavedCap: true}
+	for _, caps := range []map[string]bool{old, scans} {
+		var he *httpx.Error
+		if err := filesAgentCan(caps, "files.scan_open", false); !errors.As(err, &he) || he.Code != "AgentTooOld" {
+			t.Errorf("files.scan_open on an agent that saves no scans: %v", err)
+		}
+	}
+	if err := filesAgentCan(saves, "files.scan_open", false); err != nil {
+		t.Errorf("files.scan_open on an agent that saves scans: %v", err)
+	}
 	for _, op := range []string{"files.scan", "files.scan_status", "files.scan_list", "files.scan_largest", "files.scan_places",
 		"files.scan_cancel", "files.empty", "files.remove_profile"} {
 		err := filesAgentCan(old, op, false)
@@ -276,6 +286,7 @@ func TestFilesScanCallChecks(t *testing.T) {
 		wait       time.Duration
 	}{
 		{"files.scan", `{"path":"C:\\"}`, 0},
+		{"files.scan_open", `{"path":"C:\\"}`, fileScanWait},
 		{"files.scan_status", ``, 0},
 		{"files.scan_status", `{}`, 0},
 		{"files.scan_list", `{"scan_id":"s-4c1e"}`, fileScanWait},
@@ -303,6 +314,8 @@ func TestFilesScanCallChecks(t *testing.T) {
 		{"files.scan", `[]`},
 		{"files.scan", `{"path":""}`},
 		{"files.scan", `{"path":"Users"}`},
+		{"files.scan_open", ``},
+		{"files.scan_open", `{"path":"Users"}`},
 		{"files.scan_list", ``},
 		{"files.scan_list", `{"path":"C:\\"}`},
 		{"files.scan_list", `{"scan_id":""}`},
@@ -347,7 +360,7 @@ func TestFilesScanCallChecks(t *testing.T) {
 		}
 	}
 
-	for op, rest := range map[string]string{"files.scan": "", "files.scan_list": `,"scan_id":"s-1"`, "files.scan_largest": `,"scan_id":"s-1"`,
+	for op, rest := range map[string]string{"files.scan": "", "files.scan_open": "", "files.scan_list": `,"scan_id":"s-1"`, "files.scan_largest": `,"scan_id":"s-1"`,
 		"files.empty": `,"older_than_hours":24,` + seen, "files.remove_profile": `,"sid":null`} {
 		_, err := filesScanCall(op, json.RawMessage(`{"path":"\\\\server\\share"`+rest+`}`))
 		var he *httpx.Error

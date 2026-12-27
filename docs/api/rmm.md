@@ -90,7 +90,7 @@ volumes taken out of disk space monitoring on this device, or null; see "Volumes
   the agent reports a laptop chassis (agent 0.1.37 and later; `tablet` for a tablet, agent 0.1.47 and later) or, when it reports none or cannot tell, when the model's name is a laptop line
   (Latitude, EliteBook, ThinkPad, MacBook, and the like), else `desktop`. The type never changes which policies apply; the role does.
 - `av_realtime` is null when it is not known: no report, or one that no longer counts (`av_report_overdue` below).
-- `metrics`: `{cpu_percent, mem_total, mem_used, uptime_seconds, volumes: [{name,label,fs,total,free}], net_rx_bps, net_tx_bps, logged_in_users[], last_user, reboot_pending}`
+- `metrics`: `{cpu_percent, mem_total, mem_used, uptime_seconds, volumes: [{name,label,fs,total,free}], net_rx_bps, net_tx_bps, logged_in_users[], last_user, reboot_pending, idle_seconds?}`. `idle_seconds` is how long nobody had used the device at the last heartbeat; it is missing when nobody is signed in, when the agent could not tell, and before agent 0.1.49
 - `patch_summary`: `{last_scan_at, software_scan_at, last_install_at, pending, approved, failed, rejected, scans?: {os: {state, error?}, software: {state, error?}}}`.
   `last_scan_at` and `software_scan_at` are the last searches for Windows and for third-party updates that every source answered.
   `scans` is the latest search: `state` is `complete`, `incomplete` (what is missing may not be listed; `error` says why; every
@@ -1718,8 +1718,15 @@ What takes up the space on a drive goes through `/call` too: `files.scan`, `file
 `files.remove_profile` (protocol section 11.4, "Disk space" to "User profiles"). They need an agent with the
 capability `ghost_files_scan`: the workspace's `files_scan_supported` says whether the device has it, and the calls
 answer 409 `AgentTooOld` when it does not. A scan runs on the device and is polled with `files.scan_status`; the server
-keeps none of it. When the device no longer has the scan, the answer is `failed` with `result.gone` true. `files.empty` is recorded with the folder and the age it was given,
-`files.remove_profile` with the folder and the user's SID.
+keeps none of it. When the device no longer has the scan, the answer is `failed` with `result.gone` true.
+`files.empty` is recorded with the folder and the age it was given, `files.remove_profile` with the folder and the
+user's SID.
+
+Devices keep their finished scans: `files.scan_status` lists them in `saved`, and `files.scan_open` with `{path}`
+opens the latest one that has the path in it. This needs the capability `ghost_files_saved` (agent 0.1.49); on an
+older agent `saved` is missing and `files.scan_open` answers 409 `AgentTooOld`. In a policy's `ghost` section,
+`nightly_scan` (true when left out) has devices scan their drives every night, and `nightly_scan_time` (`"HH:MM"`,
+03:00 when left out) says when, on the device's clock. A time in another form is a 400.
 
 | Method | Path | Body / notes |
 |---|---|---|

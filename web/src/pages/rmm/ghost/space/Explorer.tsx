@@ -3,7 +3,7 @@
 import { ChevronRight, FolderUp, HardDrive, ScanSearch, Trash2, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Button, EmptyState, ErrorNote, Loading } from "@/components/ui";
-import { fmtBytes, timeAgo } from "@/lib/format";
+import { fmtBytes } from "@/lib/format";
 import { Segmented } from "@/pages/automation/shared";
 import type { Workspace } from "../api";
 import { counted, within } from "../files/common";
@@ -15,7 +15,7 @@ import { ScanStrip } from "./ScanStrip";
 import { MapBar, SizeMap, useMapHidden } from "./SizeMap";
 import { SpaceTable, type RowTools, type Selection } from "./SpaceTable";
 import {
-  adds, endedAt, isDrive, PAGE, REFRESH_MS, useNow, useScanControl, useScanRead, wholeOf, type Largest, type Scan, type Sort, type SpaceFolder, type SpaceItem, type Usage,
+  adds, endedAt, isDrive, madeWhen, PAGE, REFRESH_MS, useNow, useScanControl, useScanRead, wholeOf, type Largest, type Scan, type Sort, type SpaceFolder, type SpaceItem, type Usage,
 } from "./scan";
 
 export type Tab = "folders" | "largest" | "cleanup";
@@ -171,7 +171,7 @@ function PathBar({ scan, path, starting, onOpen, onDrives, onScan }: {
 function Age({ scan }: { scan: Scan }) {
   useNow(20_000);
   const ended = endedAt(scan);
-  return ended == null ? null : <span>Scanned {timeAgo(new Date(ended))}</span>;
+  return ended == null ? null : <span>{madeWhen(ended, scan.nightly)}</span>;
 }
 
 function Total({ usage }: { usage: Usage | null }) {
@@ -184,7 +184,9 @@ function Total({ usage }: { usage: Usage | null }) {
 
 /** What the folders do not add up to, said once and quietly under a scan's own folder. */
 function Notes({ scan }: { scan: Scan }) {
-  const used = scan.drive && isDrive(scan.path) && scan.state === "done" && !scan.truncated ? scan.drive.size - scan.drive.free : 0;
+  // The drive's used space is what it is now: next to an old scan, the difference is mostly what came since.
+  const fresh = Date.now() - (endedAt(scan) ?? 0) < 3600_000;
+  const used = scan.drive && isDrive(scan.path) && scan.state === "done" && !scan.truncated && fresh ? scan.drive.size - scan.drive.free : 0;
   const gap = used - scan.usage.allocated;
   const lines: ReactNode[] = [];
   if (gap >= 1024 ** 3 && gap >= used * 0.02) {

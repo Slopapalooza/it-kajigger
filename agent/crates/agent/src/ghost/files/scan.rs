@@ -8,11 +8,13 @@
 //!   read anew when the technician looks at it, so the items shown are the ones a change will find.
 //! - What a change did is read again before its answer goes out ([`changed`]). A folder that is read again gives up
 //!   everything it counted first, so what moved is counted where it is now.
+//! - A finished scan is saved on the device's disk ([`saved`]), and opened from there when the workspace has none.
+//! - The nightly scan ([`Nightly`]) is one that belongs to no workspace. Nobody waits for it, so it does run at a lower
+//!   priority.
 //!
 //! [`usage`]: super::super::usage
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -21,6 +23,9 @@ use super::super::usage::{Aside, LargeFile, Largest, Shared, Tree, Usage, ROOT};
 use super::super::{kept_why, now, place, system_why, units, windows_folder, ScanListParams, DEFAULT_LIMIT, MAX_LIMIT};
 use super::tree::{Named, NAMED};
 use super::*;
+
+#[path = "saved.rs"]
+pub mod saved;
 
 /// Most folders kept apart; what is in further ones counts in the folders above them.
 const MAX_FOLDERS: usize = 500_000;
@@ -35,12 +40,20 @@ const LARGEST_WITHIN: Duration = Duration::from_secs(20);
 const MAX_ANSWER: usize = 2 * 1024 * 1024;
 /// Scans held on the device, one per workspace.
 const MAX_SCANS: usize = 3;
-const SCAN_TIME: Duration = Duration::from_secs(2 * 60 * 60);
+/// How long a scan may read, in hours: one a technician waits for, and the nightly one.
+const SCAN_HOURS: u32 = 2;
+const NIGHTLY_HOURS: u32 = 5;
+/// The most that one step counts for: a device that slept in the middle of it did not read all that time.
+const LONGEST_STEP: Duration = Duration::from_secs(60);
+/// The workspace of the nightly scan, which no real one has.
+const NIGHTLY: i64 = i64::MIN;
 /// A scan nobody asks for goes away.
 const IDLE_FOR: Duration = Duration::from_secs(30 * 60);
 /// After working this long, the scan pauses.
 const WORK: Duration = Duration::from_millis(40);
 const PAUSE: Duration = Duration::from_millis(10);
+/// How long after a change a scan is saved again, once for all the changes that come together.
+const SAVE_AFTER: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 10_000 });
 /// Most unreadable folders remembered by name, and how long their paths may be together, in UTF-16 units.
 const MAX_UNREADABLE: usize = 10_000;
 const MAX_UNREADABLE_UNITS: usize = 1_000_000;
@@ -70,8 +83,9 @@ impl Phase {
     }
 }
 
-/// A change made while the scan was still reading: taken in when it is through.
-struct Change {
+/// A change made while the scan was still reading, or was only in its file: taken in when it is through, or opened.
+#[derive(Clone)]
+pub struct Change {
     /// Folders to read again with everything below them.
     whole: Vec<LocalPath>,
     /// The item that changed: the folder it is in is read again.
@@ -130,12 +144,36 @@ struct State {
     truncated: Option<String>,
     /// Files whose counted name went while another one is known.
     loose: Vec<i64>,
-    /// They are still being counted under the other one, in the background.
+    /// They, or changes, are still being taken in, in the background.
     settling: bool,
     changes: VecDeque<Change>,
+    /// Something was taken in since the scan was last saved, and somebody is on it.
+    unsaved: bool,
+    saving: bool,
 }
 
 impl State {
+    fn new(tree: Tree) -> State {
+        State {
+            phase: Phase::Running,
+            error: None,
+            finished_at: None,
+            seconds: 0,
+            tree,
+            largest: Largest::new(LARGEST),
+            shared: Shared::default(),
+            hard_links: Aside::default(),
+            cloud_only: Aside::default(),
+            unreadable: Unreadable::default(),
+            truncated: None,
+            loose: Vec::new(),
+            settling: false,
+            changes: VecDeque::new(),
+            unsaved: false,
+            saving: false,
+        }
+    }
+
     /// Takes back what the folders `picked` counted beside the tree: they are read again, or are gone. For folders
     /// that are gone it has to run before the tree gets new ones, which take their numbers.
     fn forget(&mut self, picked: impl Fn(&Tree, u32) -> bool) {
@@ -148,13 +186,17 @@ impl State {
     }
 }
 
-struct Scan {
+pub struct Scan {
     id: String,
     workspace_id: i64,
     generation: u64,
     path: LocalPath,
     windows: LocalPath,
+    /// The volume's serial number.
+    volume: Option<u32>,
     file_system: Option<String>,
+    /// Made by the nightly scan, whoever looks at it now.
+    nightly: bool,
     started: Instant,
     started_at: i64,
     asked: Mutex<Instant>,
@@ -163,6 +205,8 @@ struct Scan {
     canceled: AtomicBool,
     /// It was replaced or its workspace ended: nobody will look at it again.
     ended: AtomicBool,
+    /// Reading stopped part-way because of that, so the numbers are not whole.
+    cut: AtomicBool,
     /// Held by whoever reads folders into the scan.
     reading: Mutex<()>,
     state: Mutex<State>,
@@ -197,31 +241,40 @@ struct Sub {
     node: Option<u32>,
 }
 
-/// Numbers for the names in a folder, to tell the names of one file apart. The same for every way to write the case.
-struct NameNumbers(DefaultHasher);
+/// Numbers for the names in a folder, to tell the names of one file apart. The same for every way to write the case, and
+/// the same in every version of the agent, as a saved scan has them (FNV-1a).
+#[derive(Clone, Copy)]
+struct NameNumbers(u64);
 
 impl NameNumbers {
     fn of(folder: &LocalPath) -> NameNumbers {
-        let mut h = DefaultHasher::new();
-        folder.lower().hash(&mut h);
-        NameNumbers(h)
+        let start = NameNumbers(0xcbf2_9ce4_8422_2325).with(&folder.drive.to_lowercase().to_string());
+        folder.parts.iter().fold(start, |h, name| h.with("\\").with(&name.to_lowercase()))
     }
 
-    fn number(&self, name: &str) -> u64 {
-        let mut h = self.0.clone();
-        name.to_lowercase().hash(&mut h);
-        h.finish()
+    fn with(self, text: &str) -> NameNumbers {
+        let step = |h: u64, b: u8| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        NameNumbers(text.bytes().fold(self.0, step))
+    }
+
+    fn number(self, name: &str) -> u64 {
+        self.with("\\").with(&name.to_lowercase()).0
     }
 }
 
-/// Short turns of work with a pause after each.
-struct Turns(Instant);
+/// Short turns of work with a pause after each, and how long they came to.
+struct Turns {
+    since: Instant,
+    took: Duration,
+}
 
 impl Turns {
     fn pause(&mut self) {
-        if self.0.elapsed() >= WORK {
+        let worked = self.since.elapsed();
+        if worked >= WORK {
             std::thread::sleep(PAUSE);
-            self.0 = Instant::now();
+            self.took += worked.min(LONGEST_STEP) + PAUSE;
+            self.since = Instant::now();
         }
     }
 }
@@ -291,6 +344,28 @@ fn is_gone(p: &Problem) -> bool {
 }
 
 impl Scan {
+    fn new(workspace_id: i64, generation: u64, path: LocalPath, volume: Option<u32>, state: State) -> Scan {
+        Scan {
+            id: format!("s-{}", uuid::Uuid::new_v4().as_simple()),
+            workspace_id,
+            generation,
+            path,
+            windows: windows_folder(),
+            volume,
+            file_system: None,
+            nightly: false,
+            started: Instant::now(),
+            started_at: now(),
+            asked: Mutex::new(Instant::now()),
+            current: Mutex::new(String::new()),
+            canceled: AtomicBool::new(false),
+            ended: AtomicBool::new(false),
+            cut: AtomicBool::new(false),
+            reading: Mutex::new(()),
+            state: Mutex::new(state),
+        }
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         lock(&self.state)
     }
@@ -310,7 +385,11 @@ impl Scan {
 
     /// Whether to stop reading. The scan itself can be stopped; what is read again after a change ends with the scan.
     fn stopped(&self, first: bool) -> bool {
-        self.ended.load(Ordering::Relaxed) || (first && self.canceled.load(Ordering::Relaxed))
+        let ended = self.ended.load(Ordering::Relaxed);
+        if ended {
+            self.cut.store(true, Ordering::Relaxed);
+        }
+        ended || (first && self.canceled.load(Ordering::Relaxed))
     }
 
     /// Whether a file is checked for further names (hard links): every file would take too much memory.
@@ -447,7 +526,11 @@ impl Scan {
 
     /// Reads the subfolders of `top`, the folder at `path`, and everything below them.
     fn walk(&self, top: Option<Level>, mut path: LocalPath, first: bool) {
-        let mut turns = Turns(Instant::now());
+        let hours = if self.nightly { NIGHTLY_HOURS } else { SCAN_HOURS };
+        let mut turns = Turns {
+            since: Instant::now(),
+            took: Duration::ZERO,
+        };
         let mut levels: Vec<Level> = top.into_iter().collect();
         while let Some(level) = levels.last_mut() {
             if self.stopped(first) {
@@ -463,8 +546,8 @@ impl Scan {
             let name = units(&sub.name, sub.raw.as_deref());
             path.parts.push(sub.name);
             if first {
-                if self.started.elapsed() > SCAN_TIME {
-                    self.state().truncated = Some("the scan took longer than two hours and was stopped".into());
+                if turns.took > Duration::from_secs(3600) * hours {
+                    self.state().truncated = Some(format!("the scan took longer than {hours} hours and was stopped"));
                     return;
                 }
                 *lock(&self.current) = path.display();
@@ -677,6 +760,7 @@ impl Scan {
             "unreadable_count": st.unreadable.count(),
             "truncated": st.truncated,
             "settling": st.settling,
+            "nightly": self.nightly,
         })
     }
 
@@ -728,61 +812,30 @@ fn find(workspace_id: i64, id: &str) -> Result<Arc<Scan>, Problem> {
 /// `files.scan`: starts measuring a folder or a drive in the background, in place of the workspace's scan before it.
 /// `generation` is the workspace's, which the server raises when it replaces the workspace's grant.
 pub fn start(workspace_id: i64, generation: u64, path: &LocalPath) -> Result<Value, Problem> {
+    let scan = begin(workspace_id, generation, path)?;
+    Ok(json!({ "scan": scan.json() }))
+}
+
+fn begin(workspace_id: i64, generation: u64, path: &LocalPath) -> Result<Arc<Scan>, Problem> {
     // A folder that cannot be opened is refused here, and the scan before it stays.
     let root = open_folder(path)?;
+    let nightly = workspace_id == NIGHTLY;
+    // The name as the disk has it, so paths read the same everywhere.
+    let named = final_path(&root).filter(|p| p.drive == path.drive).unwrap_or_else(|| path.clone());
+    let state = State::new(Tree::new(MAX_FOLDERS));
     let scan = Arc::new(Scan {
-        id: format!("s-{}", uuid::Uuid::new_v4().as_simple()),
-        workspace_id,
-        generation,
-        // The name as the disk has it, so paths read the same everywhere.
-        path: final_path(&root)
-            .filter(|p| p.drive == path.drive)
-            .unwrap_or_else(|| path.clone()),
-        windows: windows_folder(),
         file_system: volume_names(&root).map(|(_, fs)| fs),
-        started: Instant::now(),
-        started_at: now(),
-        asked: Mutex::new(Instant::now()),
+        nightly,
         current: Mutex::new(path.display()),
-        canceled: AtomicBool::new(false),
-        ended: AtomicBool::new(false),
-        reading: Mutex::new(()),
-        state: Mutex::new(State {
-            phase: Phase::Running,
-            error: None,
-            finished_at: None,
-            seconds: 0,
-            tree: Tree::new(MAX_FOLDERS),
-            largest: Largest::new(LARGEST),
-            shared: Shared::default(),
-            hard_links: Aside::default(),
-            cloud_only: Aside::default(),
-            unreadable: Unreadable::default(),
-            truncated: None,
-            loose: Vec::new(),
-            settling: false,
-            changes: VecDeque::new(),
-        }),
+        ..Scan::new(workspace_id, generation, named, volume_serial(&root), state)
     });
-    {
-        let mut all = lock(&SCANS);
-        // A call that took long, for a grant that has been replaced since.
-        if all
-            .iter()
-            .any(|s| s.workspace_id == workspace_id && s.generation > generation)
-        {
-            return Err(Problem::Refused("this workspace was replaced by a newer one".into()));
-        }
-        if all.iter().filter(|s| s.workspace_id != workspace_id).count() >= MAX_SCANS {
-            return Err(Problem::Refused(format!(
-                "the device already holds {MAX_SCANS} scans for other technicians; try again when one of them is done"
-            )));
-        }
-        drop_scans(&mut all, |s| s.workspace_id == workspace_id);
-        all.push(scan.clone());
-    }
+    enter(&scan)?;
     let worker = scan.clone();
     let started = std::thread::Builder::new().name("disk-space".into()).spawn(move || {
+        if nightly {
+            // SAFETY: changes how this thread, which ends with the scan, is given the processor and the disks.
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
+        }
         let run = std::panic::AssertUnwindSafe(|| worker.run(root));
         if std::panic::catch_unwind(run).is_err() {
             log::error!(target: "ghost", "the disk space scan stopped unexpectedly");
@@ -792,21 +845,118 @@ pub fn start(workspace_id: i64, generation: u64, path: &LocalPath) -> Result<Val
                 Some("the scan stopped unexpectedly".into()),
             );
         }
+        saved::keep(&worker);
+        if nightly {
+            lock(&SCANS).retain(|s| s.id != worker.id);
+        }
     });
     if let Err(e) = started {
         drop_scans(&mut lock(&SCANS), |s| s.id == scan.id);
         return Err(Problem::Failed(format!("the scan could not start: {e}")));
     }
+    Ok(scan)
+}
+
+/// Puts a scan in the place of the one its workspace has.
+fn enter(scan: &Arc<Scan>) -> Result<(), Problem> {
+    let mut all = lock(&SCANS);
+    let own = |s: &Scan| s.workspace_id == scan.workspace_id;
+    // A call that took long, for a grant that has been replaced since.
+    if all.iter().any(|s| own(s) && s.generation > scan.generation) {
+        return Err(Problem::Refused("this workspace was replaced by a newer one".into()));
+    }
+    if scan.workspace_id == NIGHTLY {
+        if all.iter().any(|s| s.path.drive == scan.path.drive && s.state().phase == Phase::Running) {
+            return Err(Problem::Refused("a technician is scanning this drive".into()));
+        }
+    } else if all.iter().filter(|s| !own(s) && s.workspace_id != NIGHTLY).count() >= MAX_SCANS {
+        return Err(Problem::Refused(format!(
+            "the device already holds {MAX_SCANS} scans for other technicians; try again when one of them is done"
+        )));
+    }
+    // The nightly scan makes way for one that somebody waits for, and starts again later.
+    let running = scan.state().phase == Phase::Running;
+    drop_scans(&mut all, |s| own(s) || running && s.workspace_id == NIGHTLY && s.path.drive == scan.path.drive);
+    all.push(scan.clone());
+    Ok(())
+}
+
+/// `files.scan_open`: shows the latest saved scan with `path` in it, in place of the workspace's scan.
+pub fn open(workspace_id: i64, generation: u64, path: &LocalPath) -> Result<Value, Problem> {
+    let own = lock(&SCANS).iter().find(|s| s.workspace_id == workspace_id).cloned();
+    if let Some(s) = own {
+        let phase = s.state().phase;
+        if phase == Phase::Running {
+            return Err(Problem::Failed(format!(
+                "a scan of {} is still running in this workspace; wait until it is done, or stop it",
+                s.path.display()
+            )));
+        }
+        // What the workspace has may be the very scan that was saved.
+        if phase == Phase::Done && path.within(&s.path) && saved::started(path).is_none_or(|t| t <= s.started_at) {
+            *lock(&s.asked) = Instant::now();
+            return Ok(json!({ "scan": s.json() }));
+        }
+    }
+    let Some(scan) = saved::open(workspace_id, generation, path).map(Arc::new) else {
+        return Err(Problem::Failed(format!("the device has no saved scan of {}", path.display())));
+    };
+    enter(&scan)?;
+    if !scan.state().changes.is_empty() {
+        save_later(&scan);
+    }
+    settle_later(&scan);
     Ok(json!({ "scan": scan.json() }))
 }
 
-/// `files.scan_status`: the workspace's scan, or null.
+/// The nightly scan of a drive. It ends when this is let go of.
+pub struct Nightly(Arc<Scan>);
+
+impl Nightly {
+    /// Fails when the drive cannot be read, and while a technician's scan of it runs.
+    pub fn start(drive: char) -> Result<Nightly, Problem> {
+        begin(NIGHTLY, 0, &LocalPath::root(drive)).map(Nightly)
+    }
+
+    /// Whether it was ended before it was through, by a technician's scan; `None` while it runs.
+    pub fn ended(&self) -> Option<bool> {
+        if self.0.ended.load(Ordering::Relaxed) {
+            return Some(true);
+        }
+        let runs = lock(&SCANS).iter().any(|s| s.id == self.0.id);
+        (!runs).then_some(false)
+    }
+}
+
+impl Drop for Nightly {
+    fn drop(&mut self) {
+        end(NIGHTLY, &self.0.id);
+    }
+}
+
+/// The drives the nightly scan reads, the one Windows is on first: disks that stay in the device.
+pub fn nightly_drives() -> Vec<char> {
+    // SAFETY: no arguments.
+    let mask = unsafe { GetLogicalDrives() };
+    let mut drives: Vec<char> = (b'A'..=b'Z')
+        .filter(|l| mask & (1 << (l - b'A')) != 0)
+        .map(char::from)
+        .filter(|l| dos_device(*l).is_some_and(|d| classify_device(&d).is_ok()))
+        // SAFETY: a NUL-terminated root path of a drive found to be a local disk.
+        .filter(|l| unsafe { GetDriveTypeW(wide(format!("{l}:\\")).as_ptr()) } == DRIVE_FIXED)
+        .collect();
+    let windows = windows_folder().drive;
+    drives.sort_by_key(|l| *l != windows);
+    drives
+}
+
+/// `files.scan_status`: the workspace's scan, or null, and the scans that are saved on the device.
 pub fn status(workspace_id: i64) -> Value {
     let scan = lock(&SCANS).iter().find(|s| s.workspace_id == workspace_id).cloned();
     if let Some(s) = &scan {
         *lock(&s.asked) = Instant::now();
     }
-    json!({ "scan": scan.map(|s| s.json()) })
+    json!({ "scan": scan.map(|s| s.json()), "saved": saved::list() })
 }
 
 /// `files.scan_cancel`: stops a running scan; what it measured stays.
@@ -831,6 +981,9 @@ pub fn end_workspace(workspace_id: i64) {
 /// technician then wants to see what it freed.
 pub fn purge() {
     drop_scans(&mut lock(&SCANS), |s| {
+        if s.workspace_id == NIGHTLY {
+            return false;
+        }
         let mut asked = lock(&s.asked);
         if super::super::jobs::any(s.workspace_id) {
             *asked = Instant::now();
@@ -842,20 +995,20 @@ pub fn purge() {
 /// Takes a change into every scan it concerns: the folder `item` is in, and what the change made, moved, or took away
 /// (`whole`) with everything below it. Called when the change is through, also when it failed part-way.
 pub fn changed(whole: &[&LocalPath], item: &LocalPath) {
+    let change = Change {
+        whole: whole.iter().map(|p| (*p).clone()).collect(),
+        item: item.clone(),
+    };
     let scans: Vec<Arc<Scan>> = lock(&SCANS)
         .iter()
         .filter(|s| s.path.drive == item.drive)
         .cloned()
         .collect();
     for scan in scans {
-        let change = Change {
-            whole: whole.iter().map(|p| (*p).clone()).collect(),
-            item: item.clone(),
-        };
         {
             let mut st = scan.state();
             if st.phase == Phase::Running {
-                st.changes.push_back(change);
+                st.changes.push_back(change.clone());
                 continue;
             }
         }
@@ -865,14 +1018,50 @@ pub fn changed(whole: &[&LocalPath], item: &LocalPath) {
             scan.settle(HEIRS_WITHIN);
         }
         settle_later(&scan);
+        save_later(&scan);
+    }
+    // Last, so that a scan saved meanwhile without this change does not lose it.
+    saved::note(&change);
+}
+
+/// Saves a finished scan again in a moment, with what was taken in since.
+fn save_later(scan: &Arc<Scan>) {
+    {
+        let mut st = scan.state();
+        st.unsaved = true;
+        if st.phase != Phase::Done || std::mem::replace(&mut st.saving, true) {
+            return;
+        }
+    }
+    let worker = scan.clone();
+    let started = std::thread::Builder::new().name("disk-space-save".into()).spawn(move || loop {
+        std::thread::sleep(SAVE_AFTER);
+        {
+            let mut st = worker.state();
+            if st.settling {
+                continue;
+            }
+            st.unsaved = false;
+        }
+        saved::keep(&worker);
+        let mut st = worker.state();
+        if !st.unsaved {
+            st.saving = false;
+            return;
+        }
+    });
+    if let Err(e) = started {
+        log::warn!(target: "ghost", "a disk space scan was not saved again after a change: {e}");
+        scan.state().saving = false;
     }
 }
 
-/// Goes on with [`Scan::settle`] in the background when a change left more than it could wait for.
+/// Goes on in the background with changes a scan was opened with, and with [`Scan::settle`] when a change left more than
+/// it could wait for.
 fn settle_later(scan: &Arc<Scan>) {
     {
         let mut st = scan.state();
-        if st.loose.is_empty() || std::mem::replace(&mut st.settling, true) {
+        if st.loose.is_empty() && st.changes.is_empty() || std::mem::replace(&mut st.settling, true) {
             return;
         }
     }
@@ -883,7 +1072,10 @@ fn settle_later(scan: &Arc<Scan>) {
             {
                 // In short turns, so that a change that comes meanwhile gets its own.
                 let _reading = lock(&worker.reading);
-                if worker.settle(WORK) {
+                let change = worker.state().changes.pop_front();
+                if let Some(c) = change {
+                    worker.take_in(&c);
+                } else if worker.settle(WORK) {
                     worker.state().settling = false;
                     return;
                 }
@@ -891,11 +1083,12 @@ fn settle_later(scan: &Arc<Scan>) {
             std::thread::sleep(PAUSE);
         });
     if let Err(e) = started {
-        log::warn!(target: "ghost", "some files with several names are missing from a disk space scan: {e}");
+        log::warn!(target: "ghost", "a disk space scan does not have all changes: {e}");
         let mut st = scan.state();
         st.loose.clear();
+        st.changes.clear();
         st.settling = false;
-        st.truncated = Some("some files with several names could not be counted again after a change".into());
+        st.truncated = Some("what changed since could not be counted again".into());
     }
 }
 

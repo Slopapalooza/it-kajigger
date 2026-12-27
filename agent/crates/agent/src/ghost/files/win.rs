@@ -38,6 +38,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_ID_BOTH_DIR_INFO,
     FILE_ID_INFO, FILE_NAME_NORMALIZED, FILE_RENAME_INFO, FILE_STANDARD_INFO, VOLUME_NAME_DOS,
 };
+use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN};
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
 use super::path::{self, LocalPath};
@@ -586,6 +587,25 @@ fn volume_names(f: &File) -> Option<(String, String)> {
     ok.then(|| (text(&label), text(&fs)))
 }
 
+/// The volume's serial number, which it gets when it is formatted.
+fn volume_serial(f: &File) -> Option<u32> {
+    let mut serial = 0;
+    // SAFETY: the output is a local; the handle is valid while `f` lives, and what is not asked for is null.
+    let ok = unsafe {
+        GetVolumeInformationByHandleW(
+            f.as_raw_handle() as HANDLE,
+            null_mut(),
+            0,
+            &mut serial,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            0,
+        )
+    } != 0;
+    ok.then_some(serial)
+}
+
 /// The size of a local drive and what is free on it.
 fn drive_space(letter: char) -> Option<(u64, u64)> {
     let root = wide(format!("{letter}:\\"));
@@ -595,13 +615,16 @@ fn drive_space(letter: char) -> Option<(u64, u64)> {
     ok.then_some((total, free))
 }
 
+/// `GetDriveTypeW`: a disk that stays in the device.
+const DRIVE_FIXED: u32 = 3;
+
 fn drive_json(letter: char) -> Value {
     let name = format!("{letter}:\\");
     let root_w = wide(&name);
     // SAFETY: NUL-terminated root path of a drive already found to be a local disk.
     let kind = match unsafe { GetDriveTypeW(root_w.as_ptr()) } {
         2 => "removable",
-        3 => "fixed",
+        DRIVE_FIXED => "fixed",
         5 => "cdrom",
         6 => "ram",
         _ => "other",

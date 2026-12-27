@@ -35,6 +35,41 @@ func TestGhostPolicyDefaults(t *testing.T) {
 	}
 }
 
+func TestNightlyDiskScan(t *testing.T) {
+	no := false
+	if g := (GhostPolicy{}).resolved(); !*g.NightlyScan || g.NightlyScanTime != "03:00" {
+		t.Fatalf("defaults: %v at %q", *g.NightlyScan, g.NightlyScanTime)
+	}
+	if s := (GhostPolicy{NightlyScanTime: "22:30"}).scanSection(); s["enabled"] != true || s["time"] != "22:30" {
+		t.Errorf("what the agent is sent: %v", s)
+	}
+	for why, g := range map[string]GhostPolicy{
+		"turned off":             {NightlyScan: &no},
+		"no Ghost Shell":         {Enabled: &no},
+		"the Files panel closed": {Read: []string{"events", "services"}},
+	} {
+		if s := g.scanSection(); s != nil {
+			t.Errorf("%s: nobody could look at a scan, and the agent is asked for one: %v", why, s)
+		}
+	}
+	for _, ok := range []string{"", "00:00", "03:00", "23:59"} {
+		if err := (GhostPolicy{NightlyScanTime: ok}).validate(); err != nil {
+			t.Errorf("%q: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"3:00", "24:00", "03:60", "03:00:00", "noon", " 03:00"} {
+		if err := (GhostPolicy{NightlyScanTime: bad}).validate(); err == nil {
+			t.Errorf("%q must be refused", bad)
+		}
+	}
+	// Another time is not another grant: open workspaces, and the scans in them, stay.
+	sys := "system"
+	ws := &ghostWorkspace{Read: ghostPanels, Write: ghostDefaultWrite, Terminal: &sys, ExpiresAt: time.Now().Add(time.Hour)}
+	if g := narrowGrant(ws, GhostPolicy{NightlyScan: &no, NightlyScanTime: "01:00"}.resolved(), time.Now()); g.changed {
+		t.Errorf("the nightly scan narrowed a grant: %+v", g)
+	}
+}
+
 func TestGhostOpsMatchTheAgent(t *testing.T) {
 	for name, op := range ghostOps {
 		if !strings.HasPrefix(name, op.panel+".") || !slices.Contains(ghostPanels, op.panel) {

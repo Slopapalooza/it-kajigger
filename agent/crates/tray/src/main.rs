@@ -4,7 +4,8 @@
 //! support..." and "About", and exchanges files with the agent service
 //! (`public\status.json` and `spool\tickets\`). It never talks to the server.
 //! While the policy shows it, it also answers the service's questions about
-//! the user's own printers over the tray link pipe (protocol section 7.1).
+//! the user's own printers, and says how long nobody has used the session,
+//! over the tray link pipe (protocol section 7.1).
 //!
 //! Built for the Windows GUI subsystem: no console window appears.
 
@@ -17,6 +18,8 @@ mod spoolio;
 
 #[cfg(windows)]
 mod capture;
+#[cfg(windows)]
+mod idle;
 #[cfg(windows)]
 mod link;
 #[cfg(windows)]
@@ -31,6 +34,8 @@ fn main() {
         None => ui::run(),
         // One desktop preview to standard output, for the service (protocol section 13).
         Some(kajigger_common::preview::TRAY_PREVIEW_ARG) if args.next().is_none() => std::process::exit(preview::run()),
+        // How long this session has had no input, for the service (protocol section 5).
+        Some(kajigger_common::idle::TRAY_IDLE_ARG) if args.next().is_none() => std::process::exit(idle::run()),
         Some(_) => std::process::exit(kajigger_common::preview::exit::USAGE),
     }
 }

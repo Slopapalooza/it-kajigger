@@ -16,6 +16,8 @@ export function sameVolume(a: string, b: string): boolean {
 export type Metrics = {
   cpu_percent?: number; mem_total?: number; mem_used?: number; uptime_seconds?: number; volumes?: Volume[] | null;
   net_rx_bps?: number; net_tx_bps?: number; logged_in_users?: string[] | null; last_user?: string | null; reboot_pending?: boolean;
+  /** Seconds since anyone last used the device. Missing when nobody is signed in, when it is not known, and before agent 0.1.49. */
+  idle_seconds?: number | null;
 };
 
 export type DeviceType = "laptop" | "desktop" | "tablet" | "server" | "vm";

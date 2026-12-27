@@ -14,6 +14,8 @@
 //!   [`usage`]); temporary folders and the recycle bin can be emptied (`empty.rs`, [`path::place`]).
 
 pub mod jobs;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod pack;
 mod path;
 mod pe;
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -95,7 +97,45 @@ fn setup() -> std::sync::MutexGuard<'static, Setup> {
     SETUP.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Ends the scan that a `files.scan` call started (its result says which one), and nothing else of the workspace.
+/// What the nightly disk space scan (`disk_scan.rs`) needs of the Files panel.
+#[cfg(windows)]
+pub mod nightly {
+    use super::{win::scan, LocalPath, Problem, EPOCH_DIFF_SECS};
+
+    pub struct Nightly(scan::Nightly);
+
+    /// Why a scan did not start.
+    pub enum NotNow {
+        /// A technician is scanning the drive.
+        Busy,
+        Failed(String),
+    }
+
+    impl Nightly {
+        pub fn start(drive: char) -> Result<Nightly, NotNow> {
+            scan::Nightly::start(drive).map(Nightly).map_err(|p| match p {
+                Problem::Refused(_) => NotNow::Busy,
+                Problem::Failed(e) | Problem::Partial(e, _) => NotNow::Failed(e),
+                Problem::Stale(_) => NotNow::Failed("the drive changed".into()),
+            })
+        }
+
+        /// Whether it was ended before it was through; `None` while it runs.
+        pub fn ended(&self) -> Option<bool> {
+            self.0.ended()
+        }
+    }
+
+    /// The drives without a scan since `due` (Unix seconds), except those `done` picks.
+    pub fn due_drives(due: i64, done: impl Fn(char) -> bool) -> Vec<char> {
+        let due = (due + EPOCH_DIFF_SECS) * 10_000_000;
+        let mut drives = scan::nightly_drives();
+        drives.retain(|d| !done(*d) && scan::saved::started(&LocalPath::root(*d)).is_none_or(|t| t < due));
+        drives
+    }
+}
+
+/// Ends the scan that a `files.scan` or `files.scan_open` call brought (its result says which one), and nothing else of the workspace.
 #[cfg_attr(not(windows), allow(unused_variables))]
 pub fn end_scan(workspace_id: i64, result: &Value) {
     #[cfg(windows)]
@@ -105,7 +145,8 @@ pub fn end_scan(workspace_id: i64, result: &Value) {
 }
 
 /// Names the agent's data folder: uploads are staged in `ghost-staging` below it (emptied here, since a staged upload
-/// does not outlive the agent), and the folder itself is never read through the Files panel.
+/// does not outlive the agent), disk space scans are saved in `disk-space`, and the folder itself is never read through
+/// the Files panel.
 pub fn init(data_dir: &Path) {
     let staging = data_dir.join("ghost-staging");
     if staging.exists() {
@@ -120,6 +161,10 @@ pub fn init(data_dir: &Path) {
     s.staging = Some(staging);
     s.agent_data = agent_data;
     s.system = Some(system_folders());
+    drop(s);
+    // Tests make many agents at once, and name the folder of the scans themselves.
+    #[cfg(all(windows, not(test)))]
+    win::scan::saved::init(data_dir.join("disk-space"));
 }
 
 /// Where Windows is (`SystemRoot`) and the folder of the agent's own program.
@@ -627,6 +672,7 @@ fn dispatch(name: &str, call: &GhostCall, permit: Option<&SystemChange>) -> Resu
         "files.scan_list" => win::scan::list(call.workspace_id, &params(call)?),
         "files.scan_largest" => win::scan::largest(call.workspace_id, &params(call)?),
         "files.scan_places" => win::scan::places(call.workspace_id, &params::<ScanParams>(call)?.scan_id),
+        "files.scan_open" => win::scan::open(call.workspace_id, call.generation, &local_path(&params::<PathParams>(call)?.path)?),
         "files.scan_cancel" => win::scan::cancel(call.workspace_id, &params::<ScanParams>(call)?.scan_id),
         "files.download" => {
             let p: DownloadParams = params(call)?;

@@ -529,6 +529,9 @@ func (m *module) validatePolicyConfig(cfg map[string]any) error {
 	if err := pc.DesktopPreview.validate(); err != nil {
 		return err
 	}
+	if err := pc.Ghost.validate(); err != nil {
+		return err
+	}
 	if err := validApprovals(pc.Patching.Approvals); err != nil {
 		return err
 	}

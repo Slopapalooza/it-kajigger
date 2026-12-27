@@ -95,6 +95,7 @@ pub const CAPABILITIES: &[&str] = &[
     "ghost_files",
     "ghost_files_tree",
     "ghost_files_scan",
+    "ghost_files_saved",
     "snmp_relay",
     "bitlocker_enable",
     "software_icons",
@@ -344,6 +345,10 @@ pub struct Metrics {
     pub logged_in_users: Vec<String>,
     pub last_user: Option<String>,
     pub reboot_pending: bool,
+    /// Seconds since anyone last used the device (`crate::idle`). Left out when nobody is signed in and when it is not
+    /// known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_seconds: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -2372,7 +2377,7 @@ mod tests {
         assert_eq!(v["safe_mode"], true);
         assert_eq!(v["server_url"], "https://rmm.example.com");
         assert_eq!(v["capabilities"][0], "script");
-        assert_eq!(v["capabilities"].as_array().map(|a| a.len()), Some(56));
+        assert_eq!(v["capabilities"].as_array().map(|a| a.len()), Some(57));
         assert!(CAPABILITIES.contains(&"script_fields"));
         for c in crate::configs::CAPABILITIES_STAGE2.iter().chain(&crate::configs::CAPABILITIES_STAGE3) {
             assert!(CAPABILITIES.contains(&c), "{c}");
@@ -2387,6 +2392,7 @@ mod tests {
         assert!(CAPABILITIES.contains(&"ghost_files"));
         assert!(CAPABILITIES.contains(&"ghost_files_tree"));
         assert!(CAPABILITIES.contains(&"ghost_files_scan"));
+        assert!(CAPABILITIES.contains(&"ghost_files_saved"));
         assert!(CAPABILITIES.contains(&"ghost"));
         assert!(CAPABILITIES.contains(&"remote"));
         assert!(CAPABILITIES.contains(&"snmp_relay"));
@@ -2711,6 +2717,7 @@ mod tests {
                 logged_in_users: vec!["CORP\\jsmith".into()],
                 last_user: Some("CORP\\jsmith".into()),
                 reboot_pending: false,
+                idle_seconds: Some(754),
             },
             isolation_actual: false,
             policy_version: 0,
@@ -2719,6 +2726,9 @@ mod tests {
         assert_eq!(v["metrics"]["volumes"][0]["name"], "C:");
         assert_eq!(v["metrics"]["mem_total"], 17179869184u64);
         assert_eq!(v["metrics"]["logged_in_users"][0], "CORP\\jsmith");
+        assert_eq!(v["metrics"]["idle_seconds"], 754);
+        let unknown = serde_json::to_value(Metrics::default()).unwrap();
+        assert!(unknown.get("idle_seconds").is_none(), "left out, not null or 0, when it is not known");
         assert_eq!(v["isolation_actual"], false);
         // Required in every heartbeat, 0 before any policy.
         assert_eq!(v["policy_version"], 0);

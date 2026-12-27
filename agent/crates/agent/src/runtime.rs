@@ -317,6 +317,7 @@ pub async fn run(options: RunOptions, stop: CancelFlag) -> Result<ExitAction> {
         supervise("BitLocker progress", &core, crate::bitlocker::progress_task),
         supervise("desktop previews", &core, crate::desktop_preview::run),
         supervise("tray link", &core, crate::traylink::run),
+        supervise("nightly disk space scan", &core, crate::disk_scan::run),
     ];
     if options.mode == RunMode::Service {
         tasks.push(supervise("tray launcher", &core, crate::tasks::tray_launcher));

@@ -2,12 +2,12 @@
 // role has "See desktop previews", and only while the device's policy takes previews. Loading a picture is audited by
 // the server (once per technician and device each quarter hour).
 import { useQuery } from "@tanstack/react-query";
-import { Camera, Lock, Maximize2, MonitorOff, TriangleAlert, UserX } from "lucide-react";
+import { Camera, Clock, Lock, Maximize2, MonitorOff, TriangleAlert, UserX } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 import { Link } from "react-router";
 import { Button, Card, cx, ErrorNote, Loading, Modal, useFeedback } from "@/components/ui";
 import { api, errorMessage } from "@/lib/api";
-import { fmtDateTime, plural, timeAgo } from "@/lib/format";
+import { fmtDateTime, fmtIdle, plural, timeAgo } from "@/lib/format";
 import { useCan, useCanWrite, useScope } from "@/lib/scope";
 import { Ago } from "../parts";
 import { useDevice } from "./context";
@@ -40,10 +40,38 @@ function statusLine(state: PreviewInfo["state"]): { icon: typeof Lock; text: Rea
   }
 }
 
+/** Stands in for the picture while nobody is signed in: a white Windows logo on blue. */
+function NobodySignedIn() {
+  return (
+    <div className="flex aspect-video w-full items-center justify-center rounded-lg bg-[#0067b8]" role="img" aria-label="Nobody is signed in">
+      <svg viewBox="0 0 23 23" className="w-1/6 min-w-10 fill-white" aria-hidden>
+        <path d="M0 0h11v11H0zM12 0h11v11H12zM0 12h11v11H0zM12 12h11v11H12z" />
+      </svg>
+    </div>
+  );
+}
+
 export function DesktopPreviewCard() {
   const allowed = useCan("desktop_preview.view");
   if (!allowed) return null;
   return <PreviewCard />;
+}
+
+function TimeChip({ on, onClick, title, children }: { on: boolean; onClick: () => void; title?: string; children: ReactNode }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      title={title}
+      aria-pressed={on}
+      className={cx(
+        "shrink-0 rounded border px-1.5 py-0.5 text-[11.5px] tabular-nums",
+        on ? "border-brand-400 bg-brand-50 font-medium text-brand-800" : "border-ink-200 text-ink-600 hover:bg-ink-50",
+      )}
+    >
+      {children}
+    </button>
+  );
 }
 
 function PreviewCard() {
@@ -54,7 +82,7 @@ function PreviewCard() {
   const canCapture = useCanWrite();
   const { toast } = useFeedback();
   const [asking, setAsking] = useState(false);
-  const [selected, setSelected] = useState<number | null>(null);
+  const [selected, setSelected] = useState<number | null>(null); // null: how it is now
   const [enlarged, setEnlarged] = useState(false);
   const { data, error, isLoading, refetch } = useQuery({
     queryKey: ["rmm-device-preview", device.id],
@@ -63,7 +91,11 @@ function PreviewCard() {
     refetchInterval: (q) => (q.state.data?.pending_since ? 2_000 : 30_000),
   });
   const items = data?.items ?? [];
-  const current = items.find((i) => i.id === selected) ?? items[0];
+  // The last report is newer than the newest picture: say why the picture is not current.
+  const stale = !!data?.state && data.state.status !== "ok" && (!items[0] || new Date(data.state.reported_at) > new Date(items[0].captured_at));
+  // The newest picture would show someone who has signed out since.
+  const nobody = stale && data?.state?.status === "no_user";
+  const current = items.find((i) => i.id === selected) ?? (nobody ? undefined : items[0]);
   // A newer picture replaces the one being looked at unless an older one was picked on purpose.
   useEffect(() => {
     if (selected !== null && !items.some((i) => i.id === selected)) setSelected(null);
@@ -88,8 +120,7 @@ function PreviewCard() {
   const unsupported = data.online && data.supported === false;
   const pending = !!data.pending_since;
   const status = statusLine(data.state);
-  // The last report is newer than the newest picture: say why the picture is not current.
-  const stale = status && (!items[0] || new Date(data.state!.reported_at) > new Date(items[0].captured_at));
+  const idle = device.online ? device.metrics?.idle_seconds : null;
   const every = data.interval_minutes === 1 ? "every minute" : `every ${data.interval_minutes} minutes`;
 
   return (
@@ -131,26 +162,8 @@ function PreviewCard() {
             {current.user && <> · {current.user}</>}
             {current.requested_by_name && <> · asked for by {current.requested_by_name}</>}
           </p>
-          {items.length > 1 && (
-            <div className="mt-2 flex gap-1.5 overflow-x-auto pb-1" aria-label="Earlier previews">
-              {items.map((i) => (
-                <button
-                  key={i.id}
-                  type="button"
-                  onClick={() => setSelected(i.id)}
-                  title={fmtDateTime(i.captured_at)}
-                  className={cx(
-                    "shrink-0 rounded border px-1.5 py-0.5 text-[11.5px] tabular-nums",
-                    i.id === current.id ? "border-brand-400 bg-brand-50 font-medium text-brand-800" : "border-ink-200 text-ink-600 hover:bg-ink-50",
-                  )}
-                >
-                  {new Date(i.captured_at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}
-                </button>
-              ))}
-            </div>
-          )}
         </>
-      ) : (
+      ) : nobody ? <NobodySignedIn /> : (
         <div className="flex items-center gap-3 rounded-lg border border-dashed border-ink-200 px-3 py-5 text-[13px] text-ink-600">
           <Camera className="size-5 shrink-0 text-ink-400" />
           <span>
@@ -162,10 +175,26 @@ function PreviewCard() {
           </span>
         </div>
       )}
+      {items.length > (nobody ? 0 : 1) && (
+        <div className="mt-2 flex gap-1.5 overflow-x-auto pb-1" role="group" aria-label="Earlier previews">
+          {nobody && <TimeChip on={!current} onClick={() => setSelected(null)}>Now</TimeChip>}
+          {items.map((i) => (
+            <TimeChip key={i.id} on={i.id === current?.id} onClick={() => setSelected(i.id)} title={fmtDateTime(i.captured_at)}>
+              {new Date(i.captured_at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}
+            </TimeChip>
+          ))}
+        </div>
+      )}
       {stale && status && (
         <p className="mt-2 flex items-start gap-2 text-[12.5px] text-ink-600">
           <status.icon className="mt-0.5 size-3.5 shrink-0 text-ink-400" />
           <span>{status.text} <span className="text-ink-400">({timeAgo(data.state!.reported_at)})</span></span>
+        </p>
+      )}
+      {typeof idle === "number" && (
+        <p className="mt-2 flex items-start gap-2 text-[12.5px] text-ink-600">
+          <Clock className="mt-0.5 size-3.5 shrink-0 text-ink-400" />
+          <span>Idle for {fmtIdle(idle)} at the last check-in <span className="text-ink-400">(<Ago ts={device.last_seen_at} />)</span></span>
         </p>
       )}
       <p className="mt-3 border-t border-ink-100 pt-2 text-[11.5px] leading-snug text-ink-500">

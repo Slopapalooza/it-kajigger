@@ -504,6 +504,16 @@ impl Core {
         result
     }
 
+    /// [`Core::with_state`] for a change that seldom has anything to do: `change` says whether it did.
+    pub fn with_state_if(&self, change: impl FnOnce(&mut AgentState) -> bool) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = change(&mut guard);
+        if changed {
+            guard.save(&self.paths.state_file());
+        }
+        changed
+    }
+
     // ------------------------------------------------------- connection
 
     pub fn is_connected(&self) -> bool {
@@ -636,9 +646,11 @@ impl Core {
 
     /// Builds and sends a heartbeat, and reports users who signed in since the last one.
     pub async fn send_heartbeat(&self) {
-        let Some(metrics) = inventory::metrics::sample(&self.metrics).await else {
+        let (sample, idle_seconds) = tokio::join!(inventory::metrics::sample(&self.metrics), crate::idle::seconds());
+        let Some(mut metrics) = sample else {
             return;
         };
+        metrics.idle_seconds = idle_seconds;
 
         let current: BTreeSet<String> = metrics.logged_in_users.iter().cloned().collect();
         let previous = self

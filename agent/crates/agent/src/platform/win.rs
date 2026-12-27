@@ -35,8 +35,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::RemoteDesktop::{
     WTSActive, WTSDisconnected, WTSDomainName, WTSEnumerateSessionsW, WTSFreeMemory, WTSGetActiveConsoleSessionId,
-    WTSQuerySessionInformationW, WTSQueryUserToken, WTSSessionInfoEx, WTSUserName, WTSINFOEXW, WTS_INFO_CLASS,
-    WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK, WTS_SESSION_INFOW,
+    WTSQuerySessionInformationW, WTSQueryUserToken, WTSSessionInfo, WTSSessionInfoEx, WTSUserName, WTSINFOEXW,
+    WTSINFOW, WTS_INFO_CLASS, WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK, WTS_SESSION_INFOW,
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::{
@@ -248,6 +248,16 @@ fn session_string(session_id: u32, class: WTS_INFO_CLASS) -> String {
     }
 }
 
+/// Whether the device runs on its battery. Not when Windows does not know.
+pub fn on_battery() -> bool {
+    use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    // SAFETY: a zeroed plain structure Windows fills in.
+    let mut status: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer.
+    let ok = unsafe { GetSystemPowerStatus(&mut status) } != 0;
+    ok && status.ACLineStatus == 0
+}
+
 /// Sessions that have a signed-in user (active or disconnected).
 pub fn user_sessions() -> Vec<SessionInfo> {
     let mut out = Vec::new();
@@ -297,14 +307,53 @@ pub fn interactive_session() -> Option<u32> {
     sessions.iter().find(|s| s.active).map(|s| s.id)
 }
 
+/// The session attached to the physical console, signed in to or not.
+pub fn console_session() -> Option<u32> {
+    // SAFETY: no arguments; returns 0xFFFFFFFF when there is no console session.
+    let console = unsafe { WTSGetActiveConsoleSessionId() };
+    (console != u32::MAX).then_some(console)
+}
+
+/// When a session was last used, in milliseconds before now; `None` for what Windows does not say.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionTimes {
+    /// Its last input. Right for remote sessions only: for the console session Windows gives the time it was
+    /// connected.
+    pub last_input_ms: Option<u64>,
+    pub disconnected_ms: Option<u64>,
+}
+
+/// Milliseconds between two Windows times (100-nanosecond steps); `None` when `then` was never set.
+fn ms_before(now: i64, then: i64) -> Option<u64> {
+    (then > 0 && now > 0).then(|| (now.saturating_sub(then).max(0) / 10_000) as u64)
+}
+
+pub fn session_times(session_id: u32) -> SessionTimes {
+    let mut buffer: *mut u16 = null_mut();
+    let mut bytes = 0u32;
+    // SAFETY: on success the buffer holds a WTSINFOW that must be released with WTSFreeMemory; its size is checked
+    // before it is read.
+    unsafe {
+        if WTSQuerySessionInformationW(null_mut(), session_id, WTSSessionInfo, &mut buffer, &mut bytes) == 0 {
+            return SessionTimes::default();
+        }
+        let mut times = SessionTimes::default();
+        if !buffer.is_null() && bytes as usize >= std::mem::size_of::<WTSINFOW>() {
+            let info = &*(buffer as *const WTSINFOW);
+            times = SessionTimes {
+                last_input_ms: ms_before(info.CurrentTime, info.LastInputTime),
+                disconnected_ms: ms_before(info.CurrentTime, info.DisconnectTime),
+            };
+        }
+        WTSFreeMemory(buffer as *mut c_void);
+        times
+    }
+}
+
 /// The session attached to the physical console, when a user is signed in there and it is connected. Desktop
 /// previews (protocol section 13) look at this session only, never at remote sessions.
 pub fn console_user_session() -> Option<SessionInfo> {
-    // SAFETY: no arguments; returns 0xFFFFFFFF when there is no console session.
-    let console = unsafe { WTSGetActiveConsoleSessionId() };
-    if console == u32::MAX {
-        return None;
-    }
+    let console = console_session()?;
     user_sessions().into_iter().find(|s| s.id == console && s.active)
 }
 
@@ -2083,6 +2132,15 @@ pub(crate) mod test_oplock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_times_count_back_from_windows_own_clock() {
+        let now = 134_000_000_000_000_000;
+        assert_eq!(ms_before(now, now - 600_000_000), Some(60_000), "100-nanosecond steps");
+        assert_eq!(ms_before(now, now + 600_000_000), Some(0), "a clock set back is not a long time ago");
+        assert_eq!(ms_before(now, 0), None, "never");
+        assert_eq!(session_times(u32::MAX - 1), SessionTimes::default(), "no such session");
+    }
 
     #[test]
     fn a_process_is_ended_only_when_its_image_still_matches() {
