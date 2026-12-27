@@ -311,7 +311,7 @@ type dbquery interface {
 // loadStoredPatches reads the patches of approved devices that match cond, a condition on device_patches p, in order.
 func loadStoredPatches(ctx context.Context, db dbquery, cond, order string, args ...any) ([]storedPatch, error) {
 	rows, err := db.Query(ctx, `select p.id, p.device_id, p.kind, p.update_id, coalesce(p.kb, ''), p.severity, coalesce(p.category, ''),
-			to_char(p.released_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'), p.status, coalesce(p.decided_by, ''), p.optional, p.auto_approve_at
+			to_char(`+releasedSQL+` at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'), p.detected_at, p.status, coalesce(p.decided_by, ''), p.optional, p.auto_approve_at
 		from device_patches p join devices d on d.id = p.device_id
 		where d.approval = 'approved' and (`+cond+`) order by `+order, args...)
 	if err != nil {
@@ -321,7 +321,7 @@ func loadStoredPatches(ctx context.Context, db dbquery, cond, order string, args
 	var found []storedPatch
 	for rows.Next() {
 		var x storedPatch
-		if err := rows.Scan(&x.id, &x.device, &x.p.Kind, &x.p.UpdateID, &x.p.KB, &x.p.Severity, &x.p.Category, &x.p.ReleasedAt,
+		if err := rows.Scan(&x.id, &x.device, &x.p.Kind, &x.p.UpdateID, &x.p.KB, &x.p.Severity, &x.p.Category, &x.p.ReleasedAt, &x.p.listedAt,
 			&x.status, &x.decided, &x.p.Optional, &x.waitUntil); err != nil {
 			return nil, err
 		}
@@ -766,17 +766,19 @@ func derefOr(p *string, def string) string {
 }
 
 // deferralEnd is when an approved Windows update's deferral (the policy's, or the rules' that approved it) ends, days
-// after its release, or nil when it does not wait (any more) at the time now. Definition updates are never deferred:
-// stale definitions are the larger risk.
+// after its release, or nil when it does not wait (any more) at the time now. Without a release date it waits from the
+// day it was first listed. Definition updates are never deferred: stale definitions are the larger risk.
 func deferralEnd(p *missingPatch, days int, now time.Time) *time.Time {
-	if days <= 0 || p.ReleasedAt == nil || patchCategory(p) == "definitions" {
+	if days <= 0 || patchCategory(p) == "definitions" {
 		return nil
 	}
-	t, err := time.Parse(time.RFC3339, *p.ReleasedAt)
-	if err != nil {
-		return nil
+	from := p.listedAt
+	if t := deviceTime(p.ReleasedAt); t != nil {
+		from = *t
+	} else if from.IsZero() {
+		from = now
 	}
-	end := t.Add(time.Duration(days) * 24 * time.Hour).UTC()
+	end := from.Add(time.Duration(days) * 24 * time.Hour).UTC()
 	if !now.Before(end) {
 		return nil
 	}

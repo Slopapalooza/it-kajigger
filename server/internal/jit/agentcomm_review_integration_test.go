@@ -122,6 +122,16 @@ func TestDeviceDrivenEvents(t *testing.T) {
 		t.Fatal("jsonbSafe")
 	}
 
+	// A number with an exponent takes nine bytes here and 131,072 digits in the database, which every page with the broker
+	// would read. The gateway cannot see the ones in a signed statement.
+	HandleUp(ctx, deviceID, clientID, br.envelope("state", map[string]any{"policy_revision": 1, "policy_status": "ok", "online": true,
+		"clock": map[string]any{}, "supervisor": "running", "leases": json.RawMessage(`[1e131071,{"a":1e-16383,"b":12}]`)}))
+	var leases string
+	must(a.DB.QueryRow(ctx, `select left(last_state->>'leases', 200) from jit_brokers where device_id = $1`, deviceID).Scan(&leases))
+	if leases != `[null, {"a": 0, "b": 12}]` {
+		t.Errorf("leases with huge numbers: %s", leases)
+	}
+
 	// B-23: a refused attempt that names another device's request is not filed under it.
 	HandleUp(ctx, deviceID, clientID, br.envelope("attempt", map[string]any{"attempt_id": newUUID(), "local_id": "att-" + strings.ReplaceAll(stamp, ".", ""),
 		"request_id": otherRequest, "decision_id": 999999999, "slot_id": newUUID(), "route": "managed_launch", "manifest_version": 2,

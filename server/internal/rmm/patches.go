@@ -36,7 +36,12 @@ type missingPatch struct {
 	// Optional is set when Windows Update offers the update only on request (a preview of the next cumulative
 	// update, say). Agents older than the field leave it out.
 	Optional bool `json:"optional"`
+	// listedAt is since when the server knows the update on this device (zero: since this report).
+	listedAt time.Time
 }
+
+// releasedSQL is the release date of a device's update p, or null when what an earlier server stored cannot be one.
+const releasedSQL = `(case when p.released_at between '1980-01-01' and now() + interval '1 day' then p.released_at end)`
 
 // decidePatch applies the approval rules (patch_rules.go), then the policy's settings (patch_categories.go), to a pending patch.
 // rules are the rules for the device's policy, strongest first. It returns the new status ("pending" when a
@@ -216,6 +221,7 @@ func (m *module) ingestPatches(ctx context.Context, deviceID int64, data json.Ra
 			in.Scans.Software = &patchScan{State: "incomplete", Error: "The server could not read its Chocolatey settings, so the answer about third-party updates was not used"}
 		}
 	}
+	in.ScannedAt = validTimestamp(in.ScannedAt)
 	okSeverity := map[string]bool{"critical": true, "important": true, "moderate": true, "low": true}
 	return pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
 		// Rule changes wait for reports in progress, and a report started after a rule change reads the new rules:
@@ -232,6 +238,9 @@ func (m *module) ingestPatches(ctx context.Context, deviceID int64, data json.Ra
 			return err
 		}
 		managed := managedPackages(ep)
+		if err := knownSince(ctx, tx, deviceID, in.Missing); err != nil {
+			return err
+		}
 		osIDs, swIDs := []string{}, []string{}
 		for i := range in.Missing {
 			p := &in.Missing[i]
@@ -265,6 +274,7 @@ func (m *module) ingestPatches(ctx context.Context, deviceID int64, data json.Ra
 				values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::text::timestamptz,$12,nullif($13,''),$14,$15,$16)
 				on conflict (device_id, kind, update_id) do update set title = excluded.title, severity = excluded.severity,
 					category = excluded.category, current_version = excluded.current_version, new_version = excluded.new_version,
+					released_at = case when device_patches.released_at between '1980-01-01' and now() + interval '1 day' then device_patches.released_at else excluded.released_at end,
 					size_bytes = excluded.size_bytes, reboot_required = excluded.reboot_required, optional = excluded.optional, updated_at = now(),
 					status = case when device_patches.status in ('pending','installed') then excluded.status
 						when excluded.decided_by = 'rule' and excluded.status = 'rejected' and device_patches.status in ('approved','failed') then 'rejected'
@@ -294,7 +304,7 @@ func (m *module) ingestPatches(ctx context.Context, deviceID int64, data json.Ra
 				values($1,$2,$3,$4,$5,'installed',coalesce($6::text::timestamptz, now()))
 				on conflict (device_id, kind, update_id) do update set status = 'installed', error = null, `+clearRetrySQL+`,
 					installed_at = coalesce(device_patches.installed_at, excluded.installed_at), updated_at = now()`,
-				deviceID, it.UpdateID, it.Kind, nz(it.KB), nonEmpty(it.Title, it.UpdateID), it.InstalledAt); err != nil {
+				deviceID, it.UpdateID, it.Kind, nz(it.KB), nonEmpty(it.Title, it.UpdateID), validTimestamp(it.InstalledAt)); err != nil {
 				return err
 			}
 		}
@@ -346,6 +356,40 @@ func (m *module) ingestPatches(ctx context.Context, deviceID int64, data json.Ra
 		}
 		return refreshPatchSummary(ctx, tx, []int64{deviceID})
 	})
+}
+
+// knownSince cleans the release dates of a report's updates. Those without one get the date stored earlier, or else
+// when the device first listed the update.
+func knownSince(ctx context.Context, tx pgx.Tx, deviceID int64, missing []missingPatch) error {
+	undated := map[string][]*missingPatch{}
+	ids := []string{}
+	for i := range missing {
+		p := &missing[i]
+		if p.ReleasedAt = validTimestamp(p.ReleasedAt); p.ReleasedAt == nil && p.Kind != "software" {
+			undated[p.UpdateID] = append(undated[p.UpdateID], p)
+			ids = append(ids, p.UpdateID)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	rows, err := tx.Query(ctx, `select p.update_id, `+releasedSQL+`, p.detected_at from device_patches p
+		where p.device_id = $1 and p.kind = 'os' and p.update_id = any($2)`, deviceID, ids)
+	if err != nil {
+		return err
+	}
+	var id string
+	var released *time.Time
+	var listed time.Time
+	_, err = pgx.ForEachRow(rows, []any{&id, &released, &listed}, func() error {
+		for _, p := range undated[id] {
+			if p.listedAt = listed; released != nil {
+				p.listedAt = *released
+			}
+		}
+		return nil
+	})
+	return err
 }
 
 // nullBytes is b as text, or nil for SQL null when there is none.

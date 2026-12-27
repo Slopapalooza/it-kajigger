@@ -51,6 +51,11 @@ func scanDCReport(scan func(dest ...any) error, extra ...any) (*dcReport, error)
 	if err := scan(dest...); err != nil {
 		return nil, err
 	}
+	for _, at := range []**time.Time{&rep.AppliedAt, &rep.CheckedAt, &rep.LastDriftAt} {
+		if *at != nil && !plausibleTime(**at, deviceTimeAhead) {
+			*at = nil // stored before validTimestamp checked the year: one JSON cannot hold would fail the whole page
+		}
+	}
 	_ = json.Unmarshal([]byte(warnings), &rep.Warnings)
 	_ = json.Unmarshal([]byte(keys), &rep.Keys)
 	_ = json.Unmarshal([]byte(users), &rep.Users)

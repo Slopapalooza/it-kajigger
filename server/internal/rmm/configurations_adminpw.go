@@ -345,8 +345,7 @@ func (m *module) requestMissingPasswords(ctx context.Context, c *agentConn, ep *
 	now, rotating := time.Now(), rotatingParts(ep)
 	for _, it := range items {
 		rp := rotating[it.ID]
-		rotated, checked := reportTime(it.rotation["rotated_at"]), reportTime(it.CheckedAt)
-		if rp == nil || it.Mode != "apply" || it.State != "applied" || rotated == nil {
+		if rp == nil || it.Mode != "apply" || it.State != "applied" || it.rotatedAt == nil {
 			continue
 		}
 		var held *time.Time
@@ -357,7 +356,7 @@ func (m *module) requestMissingPasswords(ctx context.Context, c *agentConn, ep *
 		}
 		why := "the server holds none for it"
 		if held != nil {
-			if checked == nil || !passwordOutdated(*rotated, *checked, *held, now) {
+			if it.checkedAt == nil || !passwordOutdated(*it.rotatedAt, *it.checkedAt, *held, now) {
 				continue
 			}
 			why = "the one the server holds is older than the device's"
@@ -371,19 +370,6 @@ func (m *module) requestMissingPasswords(ctx context.Context, c *agentConn, ep *
 			Data: map[string]any{"item_id": it.ID}})
 		m.a.AuditMetaAs(ctx, 0, "", c.clientID, "rotate_password", "device", c.deviceID, summary, map[string]any{"item_id": it.ID})
 	}
-}
-
-// reportTime is a time of a report item that validTimestamp let through.
-func reportTime(v any) *time.Time {
-	s, _ := v.(*string)
-	if s == nil {
-		return nil
-	}
-	t, err := time.Parse(time.RFC3339Nano, *s)
-	if err != nil {
-		return nil
-	}
-	return &t
 }
 
 // refreshAdminPasswordDevice keeps the device's name, serial, and client on its stored passwords current, so they can be

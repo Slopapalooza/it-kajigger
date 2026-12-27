@@ -804,8 +804,9 @@ type cfgReportItem struct {
 	// Set by cleanReportItem: the bounded rotation (admin_password, 16.34), and whether a key carries
 	// reason credentials_refused (16.19).
 	rotation                 map[string]any
-	credentialRefused        string // that key's detail
-	credentialRefusedVersion int    // the secret_version the agent tried (0: not given, and the refusal is ignored)
+	rotatedAt, checkedAt     *time.Time // as the device's clock has them, for requestMissingPasswords, which compares them
+	credentialRefused        string     // that key's detail
+	credentialRefusedVersion int        // the secret_version the agent tried (0: not given, and the refusal is ignored)
 }
 
 // cleanReportItem bounds one reported item; ok is false for an item to drop.
@@ -851,7 +852,7 @@ func cleanReportItem(it cfgReportItem) (cfgReportItem, []map[string]any, []map[s
 		}
 		keys = append(keys, key)
 	}
-	it.rotation = cleanRotation(it.Rotation)
+	it.rotation, it.rotatedAt = cleanRotation(it.Rotation)
 	users := []map[string]any{}
 	for _, raw := range it.Users {
 		var u struct{ SID, Account, State, Detail string }
@@ -864,13 +865,17 @@ func cleanReportItem(it cfgReportItem) (cfgReportItem, []map[string]any, []map[s
 		it.DriftCorrections = 0
 	}
 	it.DriftCorrections = min(it.DriftCorrections, 1_000_000)
-	it.AppliedAt, it.CheckedAt, it.LastDriftAt = validTimestamp(it.AppliedAt), validTimestamp(it.CheckedAt), validTimestamp(it.LastDriftAt)
+	it.checkedAt = deviceTime(it.CheckedAt)
+	it.AppliedAt, it.CheckedAt, it.LastDriftAt = validTimestamp(it.AppliedAt), checkTimestamp(it.CheckedAt), validTimestamp(it.LastDriftAt)
 	return it, keys, users, true
 }
 
+// rotationDueAhead is how far ahead the next rotation may be due: every_days is at most 365.
+const rotationDueAhead = 366*24*time.Hour + deviceTimeAhead
+
 // cleanRotation bounds an admin_password item's rotation (16.34): account, SID, when it was last rotated and is next
-// due. Never a password; anything else is dropped.
-func cleanRotation(raw json.RawMessage) map[string]any {
+// due. Never a password; anything else is dropped. The time is that of the last rotation as the device's clock has it.
+func cleanRotation(raw json.RawMessage) (map[string]any, *time.Time) {
 	var r struct {
 		Account   string  `json:"account"`
 		SID       string  `json:"sid"`
@@ -878,13 +883,13 @@ func cleanRotation(raw json.RawMessage) map[string]any {
 		DueAt     *string `json:"due_at"`
 	}
 	if len(raw) == 0 || json.Unmarshal(raw, &r) != nil {
-		return nil
+		return nil, nil
 	}
-	out := map[string]any{"account": cfgLine(r.Account, 256), "sid": "", "rotated_at": validTimestamp(r.RotatedAt), "due_at": validTimestamp(r.DueAt)}
+	out := map[string]any{"account": cfgLine(r.Account, 256), "sid": "", "rotated_at": validTimestamp(r.RotatedAt), "due_at": timestampWithin(r.DueAt, rotationDueAhead)}
 	if sidPattern.MatchString(r.SID) {
 		out["sid"] = r.SID
 	}
-	return out
+	return out, deviceTime(r.RotatedAt)
 }
 
 // ingestConfigurations stores the configurations inventory section, one row per part. A report starts a row only for a

@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 
+	"kajigger/internal/antivirus"
 	"kajigger/internal/app"
 	"kajigger/internal/jit"
 )
@@ -71,7 +73,7 @@ func (m *module) onHeartbeat(ctx context.Context, c *agentConn, raw []byte) erro
 		IsolationActual *bool           `json:"isolation_actual"`
 		PolicyVersion   *int            `json:"policy_version"`
 	}
-	if err := json.Unmarshal(raw, &hb); err != nil {
+	if err := decodeReport(raw, &hb); err != nil {
 		return err
 	}
 	// Metrics are a few hundred bytes; the whole object is stored on the device row every minute, so a runaway
@@ -79,26 +81,29 @@ func (m *module) onHeartbeat(ctx context.Context, c *agentConn, raw []byte) erro
 	if len(hb.Metrics) > maxHeartbeatMetrics {
 		return fmt.Errorf("heartbeat metrics of %d bytes exceed the %d byte limit", len(hb.Metrics), maxHeartbeatMetrics)
 	}
+	stored, err := fitObject(hb.Metrics, metricsLike)
+	if err != nil {
+		stored = []byte(`{}`) // the heartbeat counts all the same
+	}
 	var mt metrics
-	if len(hb.Metrics) > 0 {
-		if err := json.Unmarshal(hb.Metrics, &mt); err != nil {
-			return err
-		}
-	} else {
-		hb.Metrics = json.RawMessage(`{}`)
+	if err := decodeReport(stored, &mt); err != nil {
+		return err
+	}
+	if mt.UptimeSeconds > int64(time.Since(firstDeviceTime)/time.Second) {
+		mt.UptimeSeconds = 0 // no device runs that long, and the start it stands for may be no time at all
 	}
 	var desired bool
 	var reason *string
-	err := m.a.DB.QueryRow(ctx, `update devices set online = true, last_seen_at = now(), metrics = $2::text::jsonb,
+	err = m.a.DB.QueryRow(ctx, `update devices set online = true, last_seen_at = now(), metrics = $2::text::jsonb,
 			last_user = coalesce(nullif($3,''), last_user), reboot_pending = $4,
 			isolation_actual = coalesce($5, isolation_actual),
 			last_boot_at = case when $6::bigint > 0 then now() - make_interval(secs => $6::bigint) else last_boot_at end
 		where id = $1 returning isolation_desired, isolation_reason`,
-		c.deviceID, string(hb.Metrics), mt.LastUser, mt.RebootPending, hb.IsolationActual, mt.UptimeSeconds).Scan(&desired, &reason)
+		c.deviceID, string(stored), mt.LastUser, mt.RebootPending, hb.IsolationActual, mt.UptimeSeconds).Scan(&desired, &reason)
 	if err != nil {
 		return err
 	}
-	if len(hb.Metrics) > 2 {
+	if len(stored) > 2 {
 		_, _ = m.a.DB.Exec(ctx, `insert into device_metrics(device_id, cpu_percent, mem_percent, disk_percent, net_rx_bps, net_tx_bps)
 			values($1,$2,$3,$4,$5,$6) on conflict do nothing`, c.deviceID, mt.CPUPercent, mt.memPercent(), usedPercent(mt.systemVolume()), mt.NetRxBps, mt.NetTxBps)
 	}
@@ -181,12 +186,19 @@ func (m *module) onInventory(ctx context.Context, c *agentConn, raw []byte) erro
 
 // ingestAntivirus stores the antivirus report, when it arrived, and by when the next one is due (av_report.go).
 func (m *module) ingestAntivirus(ctx context.Context, deviceID int64, data json.RawMessage) error {
+	report, err := fitObject(data, avLike)
+	if err != nil {
+		return err
+	}
+	if report, err = boundAntivirusReport(report); err != nil {
+		return err
+	}
 	ep, err := m.cachedPolicy(ctx, deviceID)
 	if err != nil {
 		ep = nil // the default interval
 	}
 	_, err = m.a.DB.Exec(ctx, `update devices set av = $2::text::jsonb, av_reported_at = now(), av_report_due_at = now() + make_interval(secs => $3)
-		where id = $1`, deviceID, string(data), avReportLimit(ep).Seconds())
+		where id = $1`, deviceID, string(report), avReportLimit(ep).Seconds())
 	return err
 }
 
@@ -508,21 +520,65 @@ func validDate(s *string) *string {
 	if s == nil {
 		return nil
 	}
-	if _, err := time.Parse("2006-01-02", *s); err != nil {
+	if t, err := time.Parse("2006-01-02", *s); err != nil || !plausibleTime(t, deviceTimeAhead) {
 		return nil
 	}
 	return s
 }
 
-// validTimestamp keeps an RFC 3339 timestamp the agent reported, or drops it, for the same reason as validDate.
-func validTimestamp(s *string) *string {
+// validTimestamp keeps an RFC 3339 timestamp the agent reported, in UTC, or drops it, for the same reason as validDate.
+func validTimestamp(s *string) *string { return timestampWithin(s, deviceTimeAhead) }
+
+func timestampWithin(s *string, ahead time.Duration) *string {
+	t := deviceTime(s)
+	if t == nil || !plausibleTime(*t, ahead) {
+		return nil
+	}
+	utc := t.UTC().Format(time.RFC3339Nano)
+	return &utc
+}
+
+// checkTimestamp is validTimestamp for when the device last checked something, which is not after its report: when its
+// clock is too far ahead, the time of the report stands in.
+func checkTimestamp(s *string) *string {
+	if t, now := deviceTime(s), time.Now(); t != nil && t.After(now.Add(deviceTimeAhead)) {
+		utc := now.UTC().Format(time.RFC3339Nano)
+		return &utc
+	}
+	return validTimestamp(s)
+}
+
+// deviceTime reads an RFC 3339 time from a device as its clock has it, however wrong. Agents up to 0.1.49 write some
+// times in the format of the Windows region: 2026-12-08T10.20.30Z in Finland or Indonesia, the Buddhist year 2569 in
+// Thailand.
+func deviceTime(s *string) *time.Time {
 	if s == nil {
 		return nil
 	}
-	if _, err := time.Parse(time.RFC3339Nano, *s); err != nil {
+	text := []byte(*s)
+	if len(text) > len("2026-12-08T10:20") {
+		text[13], text[16] = ':', ':'
+		if year, err := strconv.Atoi(string(text[:4])); err == nil && year >= 2500 && year < 2700 {
+			copy(text, strconv.Itoa(year-543))
+		}
+	}
+	t, err := time.Parse(time.RFC3339Nano, string(text))
+	if err != nil {
 		return nil
 	}
-	return s
+	return &t
+}
+
+// deviceTimeAhead is how far ahead of the server a time from a device may lie. Its clock can be wrong by hours (a time
+// zone set wrong, say) or by years; a time beyond this would only mislead, and one near the year 10000 cannot be written
+// as JSON in every time zone.
+const deviceTimeAhead = 24 * time.Hour
+
+// firstDeviceTime is the first day a PC's clock can be set to.
+var firstDeviceTime = time.Date(1980, 1, 1, 0, 0, 0, 0, time.UTC)
+
+func plausibleTime(t time.Time, ahead time.Duration) bool {
+	return !t.Before(firstDeviceTime) && !t.After(time.Now().Add(ahead))
 }
 
 func nonEmpty(a, b string) string {
@@ -540,7 +596,7 @@ func (m *module) recomputeHealth(ctx context.Context, deviceID int64) {
 	if ep, err := m.cachedPolicy(ctx, deviceID); err == nil {
 		defenderAlerts = defenderAlertsOn(ep)
 	}
-	_, _ = m.a.DB.Exec(ctx, `update devices d set health = case
+	if _, err := m.a.DB.Exec(ctx, `update devices d set health = case
 			when d.approval <> 'approved' then 'unknown'
 			when exists (select 1 from device_threats t where t.device_id = d.id and t.status in ('active','failed')) then 'unhealthy'
 			when d.isolation_actual then 'unhealthy'
@@ -551,12 +607,14 @@ func (m *module) recomputeHealth(ctx context.Context, deviceID int64) {
 			when d.reboot_pending then 'attention'
 			when exists (select 1 from device_patches p where p.device_id = d.id and p.status = 'failed') then 'attention'
 			when $2 and $3 and d.os_family = 'windows' and `+avStateSQL+` = '`+avStateOverdue+`' then 'attention'
-			when $2 and `+avStandInSQL+` is null and (coalesce((d.av -> 'status' ->> 'realtime_enabled')::boolean, true) = false
+			when $2 and `+avStandInSQL+` is null and (`+antivirus.RealtimeSQL+` = false
 					or (d.av ->> 'status' is null and (coalesce(d.av ->> 'status_error', '') <> '' or d.av -> 'other_products' -> 0 is not null)))
 				and not exists (select 1 from jsonb_array_elements(case when jsonb_typeof(d.av -> 'other_products') = 'array'
-					then d.av -> 'other_products' else '[]'::jsonb end) o where coalesce((o ->> 'enabled')::boolean, true)) then 'attention'
+					then d.av -> 'other_products' else '[]'::jsonb end) o where coalesce(o ->> 'enabled', 'true') <> 'false') then 'attention'
 			else 'healthy' end
-		where d.id = $1`, deviceID, defenderAlerts, m.avReportExpected(deviceID, time.Now()))
+		where d.id = $1`, deviceID, defenderAlerts, m.avReportExpected(deviceID, time.Now())); err != nil {
+		slog.Warn("work out a device's health", "device", deviceID, "err", err)
+	}
 }
 
 // deviceLocation returns the device's time zone for schedule evaluation (UTC when unknown or not IANA).

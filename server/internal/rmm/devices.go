@@ -37,7 +37,7 @@ var deviceTypes = map[string]bool{"laptop": true, "desktop": true, "tablet": tru
 
 // avRealtimeSQL is Defender's real-time protection as last reported; null when that is not known, also because the
 // antivirus report is overdue (av_report.go).
-var avRealtimeSQL = `(case when ` + antivirus.CountsSQL + ` then (d.av -> 'status' ->> 'realtime_enabled')::boolean end)`
+var avRealtimeSQL = `(case when ` + antivirus.CountsSQL + ` then ` + antivirus.RealtimeSQL + ` end)`
 
 // avReportCols are when a device last reported its antivirus, whether that report is too old to count, what that means
 // (setAvState completes it), when the device was last online if the answer is from then, and the other product known instead.
@@ -182,9 +182,10 @@ var deviceSorts = map[string]string{
 	"patches": "coalesce(" + jsonNumber("d.patch_summary", "pending") + ", 0) + coalesce(" + jsonNumber("d.patch_summary", "failed") + ", 0)",
 }
 
-// jsonNumber is a number in a jsonb object as float8, or null when it is missing or not a number.
+// jsonNumber is a number in a jsonb object as float8, or null when it is missing or not a number. jsonb holds numbers that
+// float8 refuses, so one far too large or too close to zero is brought within bounds first.
 func jsonNumber(object, key string) string {
-	return "(case when jsonb_typeof(" + object + "->'" + key + "') = 'number' then (" + object + "->>'" + key + "')::float8 end)"
+	return "(case when jsonb_typeof(" + object + "->'" + key + "') = 'number' then round(least(greatest((" + object + "->>'" + key + "')::numeric, -1e30), 1e30), 20)::float8 end)"
 }
 
 // GET /rmm/devices
@@ -211,6 +212,9 @@ func (m *module) listDevices(w http.ResponseWriter, r *http.Request) error {
 		" limit "+strconv.Itoa(httpx.QInt(r, "limit", 100, 1, 1000))+" offset "+strconv.Itoa(httpx.QInt(r, "offset", 0, 0, 1<<30)), args...)
 	if err != nil {
 		return err
+	}
+	for _, it := range items {
+		fitRow(it)
 	}
 	m.decorateRemote(r.Context(), items...)
 	httpx.OK(w, httpx.List{Items: items, Total: total})
@@ -239,6 +243,7 @@ func (m *module) getDevice(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	crud.Scrub(row)
+	fitRow(row)
 	m.decorateRemote(ctx, row)
 	m.setAvState(row, id)
 	row["connected"] = m.hub.online(id)
@@ -1156,6 +1161,7 @@ func (m *module) listAntivirus(w http.ResponseWriter, r *http.Request) error {
 		}
 		it["defender_managed"] = on
 		delete(it, "manage_override")
+		fitRow(it)
 		if id, ok := it["id"].(int64); ok {
 			m.setAvState(it, id)
 		}
@@ -1311,7 +1317,8 @@ func (m *module) syncNetBoxNow(ctx context.Context, deviceID int64) error {
 	var approval string
 	err := m.a.DB.QueryRow(ctx, `select client_id, hostname, display_name, role, is_virtual, manufacturer, model, serial, os_name, os_version,
 			cpu_cores, ram_bytes, local_ips, mac_addresses, netbox_object_type, netbox_object_id, approval,
-			coalesce((select sum((v ->> 'size')::bigint) from jsonb_array_elements(inventory -> 'system' -> 'disks') v), 0)
+			least(greatest((select sum(`+jsonNumber("v", "size")+`) from jsonb_array_elements(case when jsonb_typeof(inventory #> '{system,disks}') = 'array'
+				then inventory #> '{system,disks}' else '[]' end) v), 0), 1e18)::bigint
 		from devices where id = $1`, deviceID).Scan(&f.ClientID, &host, &display, &f.Role, &f.IsVirtual, &manufacturer, &model, &serial,
 		&osName, &osVersion, &cores, &ram, &f.LocalIPs, &f.MACs, &objType, &objID, &approval, &f.DiskBytes)
 	if err != nil {

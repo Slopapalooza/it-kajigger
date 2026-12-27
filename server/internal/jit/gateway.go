@@ -15,6 +15,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"kajigger/internal/app"
 	"kajigger/internal/jit/wire"
 )
 
@@ -187,6 +188,7 @@ func (m *module) handleUp(ctx context.Context, deviceID, clientID int64, frame [
 	if err := json.Unmarshal(statement, &u.Env); err != nil {
 		return fmt.Errorf("envelope: %w", err)
 	}
+	u.Env.Body = app.StorableNumbers(u.Env.Body) // the gateway saw only the encoded statement
 	if u.Env.V != 1 || u.Env.Seq <= 0 || u.Env.Kind == "" {
 		return errors.New("envelope: bad version, seq, or kind")
 	}

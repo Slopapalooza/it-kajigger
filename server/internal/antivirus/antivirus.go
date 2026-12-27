@@ -47,6 +47,10 @@ const (
 	DefenderSQL = `(coalesce(jsonb_typeof(d.av -> 'status'), '') = 'object' and coalesce(d.av #>> '{status,antivirus_enabled}', 'true') <> 'false'
 		and coalesce(d.av #>> '{status,running_mode}', '') !~* 'passive|edr block|^\s*not running')`
 
+	// RealtimeSQL is Defender's real-time protection in the last report, null when it does not say. A cast would fail at
+	// any other value, for every device in the query.
+	RealtimeSQL = `(case d.av #> '{status,realtime_enabled}' when 'true' then true when 'false' then false end)`
+
 	// ServerSQL is whether the device runs Windows Server, which has no Security Center: its report never names
 	// another product.
 	ServerSQL = `(coalesce(d.os_name, '') ilike '%server%')`
