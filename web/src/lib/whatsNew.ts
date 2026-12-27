@@ -46,6 +46,10 @@ export const WHATS_NEW: WhatsNewRelease[] = [
         title: "See whether anyone is using a device",
         body: "A device's Overview says how long nobody had used it at its last check-in, next to the desktop preview and under Device information. Needs agent 0.1.49.",
       },
+      {
+        title: "Chocolatey problems that repair themselves",
+        body: "One damaged package file in Chocolatey used to stop every install and update on a device. The agent now repairs it, and checks that Chocolatey works before it removes an old version. When an installer fails, the job says why. Needs agent 0.1.49.",
+      },
     ],
   },
   {
