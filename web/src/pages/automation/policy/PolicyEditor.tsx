@@ -14,6 +14,7 @@ import { plural, timeAgo } from "@/lib/format";
 import { useCan, useCanWrite, useInvalidate, useMode, useScope } from "@/lib/scope";
 import { validateSchedule, type Schedule } from "../ScheduleEditor";
 import { isJsonEqual, SaveBar, useUnsavedGuard } from "../shared";
+import { chocoProxyProblem, type ChocoProxy } from "./chocoProxy";
 import { PolicyProvider } from "./frame";
 import { getPath, isObj, listEntries, mergeConfig, type Obj } from "./inherit";
 import AdminAccessSection, { AdminAccessIcon } from "./sections/AdminAccess";
@@ -77,7 +78,8 @@ function validateConfig(config: Obj): string | null {
       if (problem) return `${what}: ${problem}`;
     }
   }
-  return null;
+  const proxy = chocoProxyProblem(getPath(config, ["third_party", "proxy"]) as ChocoProxy | undefined);
+  return proxy ? `Third-party updates, HTTP proxy: ${proxy}` : null;
 }
 
 function Editor({ id }: { id: number }) {

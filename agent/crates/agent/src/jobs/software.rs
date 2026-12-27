@@ -16,6 +16,7 @@ use crate::choco;
 use crate::choco_apps;
 use crate::choco_files;
 use crate::choco_first;
+use crate::choco_proxy;
 use crate::msi_log;
 use crate::proc::{Command, Ended};
 use crate::safety::SystemChange;
@@ -63,8 +64,12 @@ async fn install_choco(ctx: &JobCtx, permit: &SystemChange) -> Result<(), JobRes
     if let Err(e) = choco::check_install_folders() {
         return Err(JobResult::failed(format!("{e:#}")));
     }
-    ctx.reporter.line("Chocolatey is not installed. Installing it first...");
-    let bootstrap = choco::bootstrap_command(permit, &ctx.core.http, &ctx.core.paths.tmp_dir())
+    let proxy = ctx.choco_proxy();
+    ctx.reporter.line(&match &proxy {
+        Some(p) => format!("Chocolatey is not installed. Installing it first, through the proxy {}...", p.label()),
+        None => "Chocolatey is not installed. Installing it first...".to_string(),
+    });
+    let bootstrap = choco::bootstrap_command(permit, &ctx.core.http, proxy.as_ref(), &ctx.core.paths.tmp_dir())
         .await
         .map_err(|e| JobResult::failed(format!("could not prepare the Chocolatey installer: {e:#}")))?;
     let target = &bootstrap.target;
@@ -163,13 +168,9 @@ async fn prepare(ctx: &JobCtx, permit: &SystemChange, choco: &std::path::Path) -
 }
 
 async fn run_choco(ctx: &JobCtx, cmd: anyhow::Result<Command>) -> JobResult {
-    let cmd = match cmd {
-        Ok(c) => c,
-        Err(e) => return JobResult::failed(format!("{e:#}")),
-    };
-    match ctx.run_process(cmd).await {
-        Ok(ended) => JobResult::done(choco_outcome(ended)),
-        Err(e) => JobResult::failed(format!("could not start Chocolatey: {e}")),
+    match run_choco_kept(ctx, cmd).await {
+        Ok((outcome, _)) => JobResult::done(outcome),
+        Err(r) => r,
     }
 }
 
@@ -190,11 +191,32 @@ pub const PACKAGE_LINE: &str = "Package problem: ";
 /// The start of a job's error when the packages that block Chocolatey could not be put back in step.
 pub const BLOCKED_ERROR: &str = "Chocolatey is blocked on this device: ";
 
-/// Runs a Chocolatey command and keeps the end of its output.
+/// The outcome of a Chocolatey run through `proxy`, with the reason in front when its `output` shows that the proxy was the
+/// problem. An upgrade ends without an error then, with nothing updated: that is a failure too.
+fn with_proxy_problem(mut outcome: Outcome, proxy: Option<&choco_proxy::Proxy>, output: &str) -> Outcome {
+    let failed = outcome.status == JobStatus::Failed;
+    if !failed && !(outcome.status == JobStatus::Success && choco_proxy::found_nothing(output)) {
+        return outcome;
+    }
+    let Some(why) = proxy.and_then(|p| p.problem(output)) else {
+        return outcome;
+    };
+    outcome.error = Some(match outcome.error.filter(|_| failed) {
+        Some(e) => format!("{why} ({e})"),
+        None => why,
+    });
+    outcome.status = JobStatus::Failed;
+    outcome
+}
+
+/// Runs a Chocolatey command, through the proxy of the device's policy when it has one, and keeps the end of its output.
+/// Every Chocolatey command of a job that may need the network runs here.
 async fn run_choco_kept(ctx: &JobCtx, cmd: anyhow::Result<Command>) -> Result<(Outcome, String), JobResult> {
+    let proxy = ctx.choco_proxy();
     let cmd = cmd.map_err(|e| JobResult::failed(format!("{e:#}")))?;
+    let cmd = cmd.args(proxy.as_ref().map(|p| p.option()));
     match ctx.run_process_kept(cmd, KEEP_OUTPUT).await {
-        Ok((ended, text)) => Ok((choco_outcome(ended), text)),
+        Ok((ended, text)) => Ok((with_proxy_problem(choco_outcome(ended), proxy.as_ref(), &text), text)),
         Err(e) => Err(JobResult::failed(format!("could not start Chocolatey: {e}"))),
     }
 }
@@ -1069,6 +1091,35 @@ pub async fn replace(ctx: &JobCtx, permit: &SystemChange) -> JobResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_run_that_failed_at_the_proxy_says_so() {
+        let policy = json!({"chocolatey": {"proxy": {"address": "10.0.0.5", "port": 8080}}});
+        let policy = kajigger_common::policy::PolicyConfig::from_value(&policy).expect("policy");
+        let proxy = choco_proxy::Proxy::of(&policy);
+        const WHY: &str = "Chocolatey could not reach the proxy 10.0.0.5:8080, set in this device's policy";
+        // What Chocolatey 2.6.0 prints for an upgrade then. It ends with exit code 0, and nothing is updated.
+        let refused = "No connection could be made because the target machine actively refused it 10.0.0.5:8080\r\nplainprobe was not found with the source(s) listed.\r\nChocolatey upgraded 0/1 packages.\r\n";
+        let run = |code: i32, proxy: Option<&choco_proxy::Proxy>, output: &str| {
+            with_proxy_problem(choco_outcome(Ended::Exited(code)), proxy, output)
+        };
+
+        let upgrade = run(0, proxy.as_ref(), refused);
+        assert_eq!(upgrade.status, JobStatus::Failed);
+        assert_eq!(upgrade.error.as_deref(), Some(WHY));
+        let install = run(1, proxy.as_ref(), refused);
+        assert_eq!(install.status, JobStatus::Failed);
+        assert_eq!(install.error, Some(format!("{WHY} (exit code 1)")));
+
+        // Without a proxy, and for a run that did its work, everything stays as it was.
+        assert_eq!(run(0, None, refused).status, JobStatus::Success);
+        assert_eq!(run(1, None, refused).error.as_deref(), Some("exit code 1"));
+        let other_feed = refused.lines().next().unwrap_or_default();
+        assert_eq!(run(0, proxy.as_ref(), other_feed).status, JobStatus::Success);
+        assert_eq!(run(1, proxy.as_ref(), "Failures\r\n").error.as_deref(), Some("exit code 1"));
+        let canceled = with_proxy_problem(choco_outcome(Ended::Canceled), proxy.as_ref(), refused);
+        assert_eq!(canceled.status, JobStatus::Canceled);
+    }
 
     #[test]
     fn restart_codes_count_as_success() {

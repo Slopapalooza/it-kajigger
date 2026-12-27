@@ -382,7 +382,8 @@ Policy `config` (every key optional):
   ],
   "scripts": [ { "id": "s1", "name": "Weekly cleanup", "script_id": 1, "schedule": { /* Schedule */ }, "run_as": "system", "variables": { "DAYS": "7" }, "disabled": false } ],
   "software": { "packages": [ { "id": "p1", "package": "googlechrome", "name": "Google Chrome", "action": "install", "version": "", "disabled": false } ] },
-  "third_party": { "enabled": false, "mode": "all | managed | manual", "schedule": { /* Schedule */ }, "exclude": ["packageid"] },
+  "third_party": { "enabled": false, "mode": "all | managed | manual", "schedule": { /* Schedule */ }, "exclude": ["packageid"],
+    "proxy": { "address": "", "port": 0 } },   // see "Chocolatey proxy" below
   "patching": {
     "enabled": true, "scan_schedule": { /* Schedule */ }, "install_schedule": { /* Schedule */ },
     "approvals": {                       // approval by category; see "Patching" below
@@ -1479,7 +1480,8 @@ cause, else Chocolatey's line for the package under "Failures", else the job's e
   the reason is the agent's error (`Chocolatey is blocked on this device: ...`, naming the pair). For older agents
   `fix_package` names the package whose update puts them back in step (otherwise null);
 - a package that installs a Windows app (MSIX), which Windows does not allow for the system account: from agent 0.1.46 the
-  agent installs the app for all users, and when it cannot, the reason is the agent's.
+  agent installs the app for all users, and when it cannot, the reason is the agent's;
+- the proxy of the device's policy (see "Chocolatey proxy"): the reason is the agent's error.
 
 A failed install, uninstall, or replace raises no alert: the device's Software tab shows it as a red row (a failed
 uninstall marks the app's own row) with Install again (`software_install`; after a replace the old copy is already
@@ -1517,6 +1519,23 @@ to read packages only, never publish them. Sources apply to every client, so one
 | PUT | `/rmm/choco/business` | admin. `{sources: [{name, url, priority, username, password?}], community}` (at most 10 sources). A name is letters, digits, dots, dashes, and underscores (not `chocolatey` or `chocolatey.licensed`); the address is http or https; priority 0 to 100 (1 first, 0 none). `password` left out keeps the saved one, `""` clears it. `community: false` turns Chocolatey's community repository off on devices. Passwords are sealed |
 | PUT | `/rmm/choco/business/license` | admin. `{license: "<license ...>"}`: the text of `chocolatey.license.xml` (a signed `<license>` document, at most 64 KiB) -> what it says. Sealed |
 | DELETE | `/rmm/choco/business/license` | admin. Devices remove the license they were given with their next Chocolatey job |
+
+## Chocolatey proxy
+
+`third_party.proxy` in a policy is the HTTP proxy Chocolatey uses on its devices: `address` is a host name or an IP address
+alone, `port` is 1 to 65535. Anything else in the address (`http://`, a port, a user name, spaces) is a 400, and so is one
+value without the other. Unset by default, and devices then use Chocolatey as before.
+
+- It counts for every Chocolatey run on the device, by policy or by a technician, also while `third_party.enabled` is false:
+  installs, updates, uninstalls, replacements, the search for updates, and installing Chocolatey itself
+  (docs/agent-protocol.md, section 4.5).
+- `{"address": "", "port": 0}` is a value of its own: no proxy, also where a weaker policy sets one. Leaving the key out
+  leaves the choice to the other policies. A policy sets both values or neither, so a device never gets the address of one
+  policy with the port of another.
+- A proxy set by hand in Chocolatey on a device stays there. The policy's proxy goes before it; without one, Chocolatey uses
+  the device's own again.
+- Needs agent 0.1.50 or later. Older agents ignore it until they are updated.
+- Proxies that ask for a user name and password are not supported. The job's error then says that the proxy asks for them.
 
 ## Chocolatey packages
 

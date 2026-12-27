@@ -350,7 +350,13 @@ async fn outdated_packages(third_party: bool, ask: impl std::future::Future<Outp
 
 /// Scans Windows Update and Chocolatey and returns the `patches` inventory.
 /// `online: false` reads only what Windows Update already knows locally; without `third_party`, Chocolatey is not run.
-pub async fn scan(online: bool, third_party: bool, safe: crate::safety::SafeMode) -> Result<Value> {
+/// Chocolatey asks its sources through `proxy`, when the policy sets one.
+pub async fn scan(
+    online: bool,
+    third_party: bool,
+    proxy: Option<&crate::choco_proxy::Proxy>,
+    safe: crate::safety::SafeMode,
+) -> Result<Value> {
     let run = |online: bool| async move {
         let env = [("KJ_ONLINE", if online { "1" } else { "0" }.to_string())];
         crate::ps::run_json::<RawScan>(SCAN_SCRIPT, &env, Duration::from_secs(1800)).await
@@ -376,7 +382,7 @@ pub async fn scan(online: bool, third_party: bool, safe: crate::safety::SafeMode
         Err(e) => return Err(e.context("Windows Update could not be queried")),
     };
     let permit = crate::choco::repair_permit(safe);
-    let outdated = outdated_packages(third_party, crate::choco::list_outdated(permit.as_ref())).await;
+    let outdated = outdated_packages(third_party, crate::choco::list_outdated(permit.as_ref(), proxy)).await;
     Ok(build_inventory(scan, os_problem, outdated))
 }
 
