@@ -193,9 +193,9 @@ fn attach_icons(mut items: Vec<SoftwareItem>) -> Vec<SoftwareItem> {
 }
 
 /// The `software` inventory section.
-pub async fn collect() -> Result<Value> {
+pub async fn collect(safe: crate::safety::SafeMode) -> Result<Value> {
     let mut items = tokio::task::spawn_blocking(|| attach_icons(normalize(registry_items()))).await?;
-    match crate::choco::list_installed().await {
+    match crate::choco::list_installed(crate::choco::repair_permit(safe).as_ref()).await {
         Ok(Some(packages)) => {
             items.extend(packages.into_iter().map(|p| SoftwareItem {
                 name: p.id.clone(),

@@ -706,6 +706,7 @@ impl Core {
                 let options = inventory::Options {
                     third_party,
                     escrow_recovery_keys: self.policy().config.agent.escrow_recovery_keys,
+                    safe: self.safe,
                     ..inventory::Options::default()
                 };
                 inventory::collect(section, options).await?

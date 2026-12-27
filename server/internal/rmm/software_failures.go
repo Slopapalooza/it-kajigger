@@ -83,6 +83,20 @@ func chocoOutOfStep(output string) (reason, fix string) {
 		parent, parentVersion, needs, dep, depVersion, parent), parent
 }
 
+// chocoDamagedRe matches Chocolatey stopping at a package file in its own folder that it cannot read. It then does nothing
+// on the device, whichever package the job is about, and prints no list of failures.
+var chocoDamagedRe = regexp.MustCompile(`[\\/]lib[\\/]([A-Za-z0-9][A-Za-z0-9._-]*)[\\/][^'\\/\r\n]+\.nupkg' is not a valid nupkg file`)
+
+// chocoDamaged says so with the package whose file it is; empty when the output shows nothing of the kind.
+func chocoDamaged(output string) string {
+	mm := chocoDamagedRe.FindStringSubmatch(output)
+	if mm == nil {
+		return ""
+	}
+	return "Chocolatey's package file of " + mm[1] + " on this device is damaged, and Chocolatey installs and updates nothing until " +
+		"that is repaired. The agent repairs it by itself from version 0.1.49: update the agent, then try again."
+}
+
 // chocoOwnCopyAgent is the first agent that installs its own Chocolatey when another product's copy is in PATH (the
 // installer then no longer sees that copy; docs/agent-protocol.md, section 3).
 const chocoOwnCopyAgent = "0.1.36"
@@ -114,6 +128,9 @@ func softwareFailureReason(pkg, status, jobErr, output, agentVersion string) str
 		return reason
 	}
 	if reason, _ := chocoOutOfStep(output); reason != "" {
+		return reason
+	}
+	if reason := chocoDamaged(output); reason != "" {
 		return reason
 	}
 	if f := chocoFailures(output)[strings.ToLower(pkg)]; f != "" {
