@@ -59,6 +59,15 @@ export const folderOf = (path: string) => {
 };
 export { within } from "../space/which";
 
+/** Why Windows would not take this name for a new item, or null (agent path.rs `check_new_name`, which decides). */
+export function nameProblem(name: string): string | null {
+  if (/[\\/:*?"<>|]/.test(name)) return 'A name cannot hold \\ / : * ? " < > or |.';
+  if (/[. ]$/.test(name)) return "A name cannot end with a dot or a space.";
+  if (/^(con|prn|aux|nul|conin\$|conout\$|(com|lpt)[0-9¹²³]) *(\.|$)/i.test(name)) return `${name} is a device name in Windows and cannot be used.`;
+  if (name.length > 255) return "A name cannot be longer than 255 characters.";
+  return null;
+}
+
 export const counted = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
 
 /**
@@ -161,11 +170,11 @@ type UploadStart = { status: string; error: string | null; transfer_id?: string;
 
 /**
  * Sends a file to the device's staging folder, then has it moved into place as a recorded change. `edit`: the text
- * editor saving a file it opened (`expect` names the content it replaces by its SHA-256).
+ * editor saving a file it opened (`expect` names the content it replaces by its SHA-256). `create`: a new, empty file.
  */
-export async function uploadFile(ws: Workspace, path: string, file: Blob, expect: Record<string, unknown>, purpose: "upload" | "edit" = "upload"): Promise<CallResult> {
+export async function uploadFile(ws: Workspace, path: string, file: Blob, expect: Record<string, unknown>, purpose: "upload" | "edit" | "create" = "upload"): Promise<CallResult> {
   if (file.size > MAX_BYTES) throw new ApiError(413, "Files larger than 256 MiB cannot be uploaded through Ghost Shell.");
-  const start = await api.post<UploadStart>(`/rmm/ghost/${ws.id}/files/uploads`, { path, size: file.size, expect, ...(purpose === "edit" ? { purpose } : {}) });
+  const start = await api.post<UploadStart>(`/rmm/ghost/${ws.id}/files/uploads`, { path, size: file.size, expect, ...(purpose === "upload" ? {} : { purpose }) });
   if (start.status !== "ok") throw new ApiError(409, start.error ?? `The device answered ${start.status}`, start.status);
   let res: Response;
   try {

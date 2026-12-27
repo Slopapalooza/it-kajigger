@@ -263,7 +263,7 @@ connection started ends with it.
   "policy_version": 7, "isolation_actual": false, "safe_mode": false, "server_url": "https://rmm.example.com",
   "capabilities": ["script", "choco", "windows_update", "defender", "lockdown", "tray", "run_as_user", "remote", "ghost",
                    "ghost_user_context", "ghost_files", "ghost_files_tree", "ghost_files_scan", "ghost_files_saved",
-                   "snmp_relay", "bitlocker_enable", "software_icons", "desktop_preview", "server_address", "software_replace", "choco_business",
+                   "ghost_files_create", "snmp_relay", "bitlocker_enable", "software_icons", "desktop_preview", "server_address", "software_replace", "choco_business",
                    "file_library", "script_fields", "jit", "configurations", "config.wifi", "config.browser", "config.taskbar"] }
 ```
 
@@ -293,6 +293,8 @@ bin, and removing user profiles: `files.scan`, `files.scan_status`, `files.scan_
 way for an agent that did not announce it.
 `ghost_files_saved` (agent 0.1.49 and later) means the device keeps its finished disk space scans: `files.scan_open`,
 `saved` in `files.scan_status`, and the nightly scan (`disk_scan` in the policy, section 11.4).
+`ghost_files_create` (later than agent 0.1.49) adds `files.create_folder`, which the server refuses the same way for an
+agent that did not announce it. A new, empty file is a `files.upload` of 0 bytes, which every agent with the panel takes.
 `software_replace` (agent 0.1.34 and later) means the agent runs the `software_replace` job (section 3); the server
 creates that job only for an agent that announced it, or, while the device is offline, whose last reported version is
 0.1.34 or later. `choco_business` (agent 0.1.35 and later) means the agent applies the `chocolatey` settings that
@@ -2147,6 +2149,7 @@ Changes carry an operation ID and are journaled.
 | `files.properties` | | `{ path }` | | `{ path, name, kind, size, created, modified, accessed, attributes, cloud_only, links, owner, protected, link, version, signature, content }`. `version`: `{ file_version, product_version, company, description, product, original_name, copyright }` from the file's version resource. `signature` (files that can carry one): `{ state ("valid"\|"unsigned"\|"untrusted"\|"modified"\|"distrusted"\|"expired"\|"invalid"\|"not_checked"), source ("embedded"\|"catalog"), subject, issuer, thumbprint, timestamp, revocation: "not_checked" }`. Both are read through the agent's own handle; Windows fetches nothing for the signature. `content` says why they were not read. |
 | `files.hash` | | `{ path }` | | `{ path, sha256, size, modified }`. The server waits up to five minutes; the agent stops hashing after four. |
 | `files.download` | | `{ path, transfer_id }` | | `{ transfer_id, path, name, size, modified }`: the file is open and waits for `start` (section 11.4). Sent only by the server's download endpoint. |
+| `files.create_folder` | yes | `{ path }` | | `{ path, kind: "folder" }`. A new, empty folder with the permissions of the folder it is made in. That folder must exist, and an item that already has the name is never replaced (`failed`). |
 | `files.rename` | yes | `{ path, new_name }` | `{ kind, size, modified, sha256? }` | `{ path, old_path, kind }`. A new name in the same folder; an item that already has that name is never replaced (`failed`). |
 | `files.delete` | yes | `{ path, recursive? }` | `{ kind, size, modified, sha256? }`; with `recursive`, `{ kind: "folder", files, folders, links, bytes }` from `files.summary` | `{ path, kind }`. A file, an empty folder, or a link itself (never what it points to). A folder with anything in it is `failed` unless `recursive` is true; then the folder goes with everything in it, if it still holds exactly the counts in `expect` (section 11.4). |
 | `files.upload` | yes | `{ transfer_id, path, size, sha256 }` | `{ exists: false }`, or `{ kind, size, modified, sha256? }` of the file it replaces | `{ path, size, sha256, replaced, kept_old }`. Moves a staged upload into place (section 11.4). Sent only by the server's upload endpoint. |

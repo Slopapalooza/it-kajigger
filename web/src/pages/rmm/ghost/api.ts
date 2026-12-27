@@ -53,6 +53,8 @@ export type Workspace = {
   files_supported?: boolean; files_tree_supported?: boolean;
   /** It can measure disk space, empty temporary folders, and remove user profiles (agent 0.1.48 and later). */
   files_scan_supported?: boolean;
+  /** It can make a new folder (after agent 0.1.49). New files need nothing more than the Files panel. */
+  files_create_supported?: boolean;
   is_mine?: boolean;
 };
 

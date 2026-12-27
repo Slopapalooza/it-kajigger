@@ -51,7 +51,7 @@ use crate::ghost::winutil::{sid_to_account, wide};
 
 #[path = "tree.rs"]
 mod tree;
-pub use tree::{copy, delete_tree, move_item, summary};
+pub use tree::{copy, delete_tree, move_item, new_folder, summary};
 #[path = "scan.rs"]
 pub mod scan;
 #[path = "empty.rs"]

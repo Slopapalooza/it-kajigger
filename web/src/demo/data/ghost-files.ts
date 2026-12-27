@@ -12,7 +12,7 @@ import { DemoError } from "../server";
 
 const MAX_BYTES = 256 * 1024 * 1024;
 const PAGE_MAX = 1000;
-export const FILES_CHANGES = ["files.rename", "files.delete", "files.upload", "files.copy", "files.move", "files.empty", "files.remove_profile"];
+export const FILES_CHANGES = ["files.create_folder", "files.rename", "files.delete", "files.upload", "files.copy", "files.move", "files.empty", "files.remove_profile"];
 export const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export const ok = (result: unknown): Outcome => ({ status: "ok", error: null, result });
@@ -340,6 +340,7 @@ export function filesRefusal(op: string, params: Record<string, any>) {
   }
   serverPathCheck(params.path);
   if (op === "files.remove_profile" && params.sid != null && !/^S-1(-\d{1,15}){1,16}$/.test(String(params.sid))) throw new DemoError(400, "sid is the user's SID as the folder's profile shows it, or null");
+  if (op === "files.create_folder" && /^[A-Za-z]:[\\/]*$/.test(String(params.path))) throw new DemoError(400, "the path must name the new folder");
   if (op === "files.rename" && !validName(params.new_name)) throw new DemoError(400, "a new name is needed, without \\, /, or :");
 }
 
@@ -504,6 +505,14 @@ async function changeFiles(d: DemoDevice, op: string, params: Record<string, any
     else dir.entries.push(next);
     return ok({ path: show({ drive: p.drive, parts: [...p.parts.slice(0, -1), name] }), size: s.bytes.length, sha256: s.sha256, replaced: !!e, kept_old: null });
   }
+  if (op === "files.create_folder") {
+    if (e) return failed(`${show(p)}: an item with that name already exists`);
+    const name = p.parts.at(-1)!;
+    if (/[. ]$/.test(name)) return failed("a name may not end with a dot or a space");
+    dir.entries.push({ name, dir: true, at: Date.now() });
+    c.disk.set(keyOf(p), { path: show(p), entries: [] });
+    return ok({ path: show(p), kind: "folder" });
+  }
   if (!e) return staleness(expect, null) ?? failed(`${show(p)}: not found`);
   const kept = keptWhy(found.path);
   const notKept = () => refused(`${show(found.path)} is ${kept}: it is never deleted, moved, or renamed`);
@@ -651,6 +660,7 @@ export function describeFiles(op: string, params: Record<string, any>, expect: R
   const name = path.split("\\").pop();
   const parent = path.slice(0, path.lastIndexOf("\\")) || path;
   switch (op) {
+    case "files.create_folder": return `Create folder ${path}`;
     case "files.rename": return `Rename ${path} to ${params.new_name}`;
     case "files.delete":
       if (params.recursive) return `Delete folder ${path} and everything in it (${expect?.files ?? "?"} files, ${expect?.folders ?? "?"} folders, ${expect?.links ?? "?"} links, ${expect?.bytes ?? "?"} bytes)`;
@@ -722,7 +732,10 @@ export function startUpload(wsId: number, body: Record<string, any>) {
     throw new DemoError(400, 'say what the target is expected to be: {"exists": false} for a new file, or the file it replaces');
   }
   const purpose = body.purpose ?? "upload";
-  if (purpose !== "upload" && purpose !== "edit") throw new DemoError(400, 'purpose is "upload" or "edit"');
+  if (purpose !== "upload" && purpose !== "edit" && purpose !== "create") throw new DemoError(400, 'purpose is "upload", "edit", or "create"');
+  if (purpose === "create" && (body.expect.exists !== false || size !== 0)) {
+    throw new DemoError(400, 'a new file is empty and replaces nothing: size 0 and expect {"exists": false}');
+  }
   if (purpose === "edit" && !/^[0-9a-f]{64}$/i.test(String(body.expect.sha256 ?? ""))) {
     throw new DemoError(400, "saving an edit needs the SHA-256 of the content it replaces (expect.sha256)");
   }
@@ -743,6 +756,6 @@ export async function stageUpload(wsId: number, id: string, body: unknown) {
   const params = { transfer_id: id, path: t.path, size: t.size, sha256: sum };
   const summary = t.purpose === "edit"
     ? `Save edits to ${t.path} (${t.size} bytes, SHA-256 ${sum}; was ${t.expect?.sha256})`
-    : describeFiles("files.upload", params, t.expect ?? null);
+    : t.purpose === "create" ? `Create empty file ${t.path}` : describeFiles("files.upload", params, t.expect ?? null);
   return { params, expect: t.expect ?? null, summary };
 }

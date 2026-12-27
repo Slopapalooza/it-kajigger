@@ -35,6 +35,10 @@ export const WHATS_NEW: WhatsNewRelease[] = [
         body: "Devices keep their finished disk space scans, so Disk space opens with the last one. A scan every night at about 3:00 keeps it current; the Ghost Shell section of a policy sets the time, or turns it off. The results stay on the device. Needs agent 0.1.49.",
       },
       {
+        title: "Make folders and text files on a device",
+        body: "Files in a device's Ghost Shell has buttons for a new folder and a new text file. The file can have any extension, or none, and opens in the text editor. New folders need agent 0.1.50.",
+      },
+      {
         title: "Remove old user profiles",
         body: "The folders in C:\\Users show whose they are and when they were last used, in Files and in Disk space. Remove profile deletes a profile that nobody needs anymore, with everything in it; the account stays. Needs agent 0.1.48.",
       },
