@@ -9,6 +9,7 @@ import { Badge, Button, Card, DL, ErrorNote, Field, HelpTip, Input, Loading, Sel
 import { api, ApiError, errorMessage } from "@/lib/api";
 import { fmtDateTime, plural } from "@/lib/format";
 import { useCan, useScope } from "@/lib/scope";
+import { chocoProxyLabel } from "@/pages/automation/policy/chocoProxy";
 import { describeSchedule } from "@/pages/automation/ScheduleEditor";
 import { describeUpdateSettings } from "../agentUpdates";
 import { updateKindLabel } from "../patchTerms";
@@ -175,6 +176,7 @@ function PolicyCard() {
   const ownAsr = Object.keys(own.antivirus?.asr_rules ?? {}).length;
   const ownUpdate = Object.keys(own.agent_update ?? {}).length > 0;
   const off = <span className="text-ink-500">Off</span>;
+  const chocoProxy = chocoProxyLabel(cfg.third_party?.proxy);
   const count = (n: number, one: string, many?: string) => (n ? plural(n, one, many) : <span className="text-ink-500">None</span>);
   const rows: Row[] = [
     { section: "conditions", keys: ["conditions"], label: "Monitoring", value: count((cfg.conditions ?? []).length, "alert condition") },
@@ -184,7 +186,10 @@ function PolicyCard() {
       { section: "files", keys: ["files"], label: "Files", value: count((cfg.files ?? []).filter((f: any) => !f.disabled).length, "library file") },
       { section: "configurations", keys: ["configurations"], label: "Configurations", value: count((cfg.configurations ?? []).filter((c: any) => !c.disabled).length, "configuration") },
       { section: "patching", keys: ["patching"], label: updateKindLabel.os, value: cfg.patching?.enabled ? `Install window: ${describeSchedule(cfg.patching.install_schedule)}` : off },
-      { section: "third-party", keys: ["third_party"], label: updateKindLabel.software, value: cfg.third_party?.enabled ? `${thirdPartyMode[cfg.third_party.mode] ?? cfg.third_party.mode}; install window: ${describeSchedule(cfg.third_party.schedule)}` : off },
+      {
+        section: "third-party", keys: ["third_party"], label: updateKindLabel.software,
+        value: <>{cfg.third_party?.enabled ? `${thirdPartyMode[cfg.third_party.mode] ?? cfg.third_party.mode}; install window: ${describeSchedule(cfg.third_party.schedule)}` : off}{chocoProxy && `; proxy ${chocoProxy}`}</>,
+      },
       {
         section: "antivirus", keys: ["antivirus"], label: "Antivirus", value: cfg.antivirus?.manage ? "Manages Microsoft Defender" : <span className="text-ink-500">Defender not managed</span>,
         own: ownAsr > 0 && <button type="button" onClick={() => goToTab("antivirus")} className="hover:underline"><Badge tone="brand" dot>{plural(ownAsr, "rule")} set on this device</Badge></button>,

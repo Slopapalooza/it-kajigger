@@ -140,6 +140,11 @@ impl JobCtx {
         proc::run(cmd, self.timeout, &self.cancel, &mut sink).await
     }
 
+    /// The proxy this device's policy sets for Chocolatey.
+    pub fn choco_proxy(&self) -> Option<crate::choco_proxy::Proxy> {
+        crate::choco_proxy::Proxy::of(&self.core.policy().config)
+    }
+
     /// [`run_process`](Self::run_process), also keeping the last `keep` bytes of the output (stdout and stderr as
     /// they came, decoded leniently) for the handler to read afterwards.
     pub async fn run_process_kept(&self, cmd: Command, keep: usize) -> std::io::Result<(Ended, String)> {

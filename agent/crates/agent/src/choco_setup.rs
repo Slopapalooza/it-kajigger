@@ -214,6 +214,7 @@ pub async fn apply(ctx: &JobCtx, permit: &SystemChange, choco: &Path, s: &ChocoS
             ctx.reporter.line("Installing Chocolatey's licensed extension...");
             let cmd =
                 crate::choco::install_command(permit, choco, EXTENSION, None, None).map_err(|e| format!("{e:#}"))?;
+            let cmd = cmd.args(ctx.choco_proxy().map(|p| p.option()));
             run(ctx, cmd, "installing Chocolatey's licensed extension").await?;
         }
     } else if applied.license && license_path.exists() {

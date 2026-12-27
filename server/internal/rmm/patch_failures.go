@@ -298,6 +298,9 @@ func (m *module) applySoftwareResults(ctx context.Context, deviceID, jobID int64
 			}
 		}
 	}
+	if jobErr != nil {
+		blameChocoProxy(failures, *jobErr)
+	}
 	fallback := "The update run failed"
 	switch {
 	case status == "timeout":

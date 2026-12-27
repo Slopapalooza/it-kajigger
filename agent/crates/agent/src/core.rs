@@ -722,6 +722,7 @@ impl Core {
             } else {
                 let options = inventory::Options {
                     third_party,
+                    choco_proxy: crate::choco_proxy::Proxy::of(&self.policy().config),
                     escrow_recovery_keys: self.policy().config.agent.escrow_recovery_keys,
                     safe: self.safe,
                     ..inventory::Options::default()
