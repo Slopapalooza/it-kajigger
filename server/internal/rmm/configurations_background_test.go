@@ -2,7 +2,6 @@ package rmm
 
 import (
 	"encoding/json"
-	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -67,7 +66,7 @@ func TestBackgroundActivityShares(t *testing.T) {
 // TestBackgroundActivityMatchesAgent: the agent's list names the same switches, services, and policies. A difference
 // would let two configurations manage the same thing on a device.
 func TestBackgroundActivityMatchesAgent(t *testing.T) {
-	raw, err := os.ReadFile("../../../agent/crates/common/src/configs/background_activity.rs")
+	raw, err := agentSource("crates/common/src/configs/background_activity.rs")
 	if err != nil {
 		t.Skip("the agent's source is not here")
 	}
