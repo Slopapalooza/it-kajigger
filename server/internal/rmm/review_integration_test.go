@@ -334,8 +334,8 @@ func TestReviewRolloutFailuresSinceResume(t *testing.T) {
 		_, _ = a.DB.Exec(ctx, `delete from devices where id = any($1)`, devs)
 	})
 	fail := func(dev int64, ago string) {
-		_, err := a.DB.Exec(ctx, `insert into agent_update_attempts(device_id, version, source, status, failures, finished_at)
-			values($1, $2, 'rollout', 'failed', 1, now() - $3::interval)`, dev, version, ago)
+		_, err := a.DB.Exec(ctx, `insert into agent_update_attempts(device_id, version, source, status, failures, finished_at, install_failed_at)
+			values($1, $2, 'rollout', 'failed', 1, now() - $3::interval, now() - $3::interval)`, dev, version, ago)
 		mustDo(t, err)
 	}
 	state := func() string {

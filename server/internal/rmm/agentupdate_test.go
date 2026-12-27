@@ -1,6 +1,9 @@
 package rmm
 
 import (
+	"encoding/json"
+	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -130,5 +133,91 @@ func TestValidUpdatePolicy(t *testing.T) {
 		if err := validUpdatePolicy(c); err == nil {
 			t.Errorf("%v should be rejected", c)
 		}
+	}
+}
+
+// Failures pause a rollout after two devices unless the settings say otherwise, also in settings saved before there was
+// a choice.
+func TestFailurePauseSettings(t *testing.T) {
+	for _, c := range []struct {
+		saved string
+		pause bool
+		limit int
+		words string
+	}{
+		{`{}`, true, 2, "yes, after 2 failed devices"},
+		{`{"auto_rollout":"pilot","keep_builds":5}`, true, 2, "yes, after 2 failed devices"},
+		{`{"pause_on_failures":true,"max_failures":1}`, true, 1, "yes, after 1 failed device"},
+		{`{"max_failures":25}`, true, 25, "yes, after 25 failed devices"},
+		{`{"pause_on_failures":false,"max_failures":25}`, false, 25, "no"},
+	} {
+		var s agentUpdateSettings
+		if err := json.Unmarshal([]byte(c.saved), &s); err != nil {
+			t.Fatal(err)
+		}
+		if s.pauseOnFailures() != c.pause || s.maxFailures() != c.limit || s.describePause() != c.words {
+			t.Errorf("%s: pause %v, limit %d, %q", c.saved, s.pauseOnFailures(), s.maxFailures(), s.describePause())
+		}
+	}
+	for n, ok := range map[int]bool{-1: false, 0: false, 1: true, 1000: true, 1001: false} {
+		if err := validMaxFailures(n); (err == nil) != ok {
+			t.Errorf("limit %d: %v", n, err)
+		}
+	}
+}
+
+// failureReasons are reasons an attempt fails with, and whether they say that the device could not download the build.
+var failureReasons = []struct {
+	reason string
+	never  bool
+}{
+	{"the download could not be started: error sending request for url (https://itkj.example/agent/v1/download/agent): client error (Connect): " +
+		"dns error: No such host is known. (os error 11001)", true},
+	{"the download could not be started: error sending request for url (https://itkj.example/x): operation timed out", true},
+	{"the download was interrupted: error decoding response body", true},
+	{"the download returned 404 Not Found", true},
+	{"the tray helper could not be downloaded: the download could not be started: dns error", true},
+	{"the tray helper could not be downloaded: the download returned 502 Bad Gateway", true},
+
+	{"the SHA-256 of the download does not match (got 00)", false},
+	{"the tray helper could not be downloaded: the SHA-256 of the download does not match (got 00)", false},
+	{"the downloaded agent was refused: the file is not signed", false},
+	{"the tray helper could not be downloaded: the downloaded tray helper was refused: the file is not signed", false},
+	{"the downloaded agent was refused: the build is version 0.1.2, not the 0.1.3 the update named", false},
+	{"the download is larger than expected", false},
+	{"the download is empty", false},
+	{"could not write the download: There is not enough space on the disk. (os error 112)", false},
+	{"the update message is not valid", false},
+	{"the device was offered the update 36 times and never started it", false},
+	{"the device has not come back since it started updating", false},
+	{"it failed: the download could not be started", false},
+	{"the tray helper could not be downloaded: ", false},
+	{"", false},
+}
+
+func TestNeverDownloaded(t *testing.T) {
+	for _, c := range failureReasons {
+		if got := neverDownloaded(c.reason); got != c.never {
+			t.Errorf("%q: %v; want %v", c.reason, got, c.never)
+		}
+	}
+}
+
+// The server tells a failed download by the agent's texts, so the agent must keep them, and must report "started" only
+// once it has everything.
+func TestDownloadFailuresMatchTheAgent(t *testing.T) {
+	raw, err := os.ReadFile("../../../agent/crates/agent/src/selfupdate.rs")
+	if err != nil {
+		t.Skip("the agent's source is not here")
+	}
+	src, _, _ := strings.Cut(string(raw), "#[cfg(test)]")
+	for _, want := range append([]string{strings.TrimSuffix(trayDownloadFailure, ": ") + `"`}, downloadFailures...) {
+		if strings.Count(src, `"`+want) != 1 {
+			t.Errorf("the agent does not have the text %q once", want)
+		}
+	}
+	agent, tray, started := strings.LastIndex(src, "download_with_retry("), strings.LastIndex(src, "download_tray(core, message, &dir)"), strings.LastIndex(src, `"started", ""`)
+	if agent < 0 || tray < 0 || started < agent || started < tray {
+		t.Errorf("the agent reports started (%d) before its downloads (%d, %d)", started, agent, tray)
 	}
 }

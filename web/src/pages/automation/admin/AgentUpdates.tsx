@@ -1,16 +1,16 @@
 // Agent updates: which versions the fleet runs, the published builds with their rollouts, and the devices whose update failed.
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { AlertTriangle, CheckCircle2, ChevronsUp, CirclePause, CirclePlay, CircleStop, PackageOpen, Pin, Rocket, Settings2, Trash2, Upload, type LucideIcon } from "lucide-react";
-import { useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Link } from "react-router";
 import { Pager } from "@/components/table";
-import { Badge, Button, Card, cx, Drawer, EmptyState, ErrorNote, HelpTip, Loading, PageHeader, Select, Tabs, Tooltip, useFeedback, type MenuItem } from "@/components/ui";
+import { Badge, Button, Card, cx, Drawer, EmptyState, ErrorNote, HelpTip, Input, Loading, PageHeader, Select, Tabs, Tooltip, useFeedback, type MenuItem } from "@/components/ui";
 import { api, errorMessage, type List } from "@/lib/api";
 import { plural } from "@/lib/format";
 import { useCan, useInvalidate, useIsAdmin, useScope } from "@/lib/scope";
 import {
   AgentUpdateIcon, attemptStatusLabel, AttemptStatusBadge, cmpVersion, deviceUpdateStatus, InfoNote, NextTry, pilotRing, platformLabel, reasonSentence, retryIsDue, sourceLabel, UpdateNowDialog,
-  UPDATES_KEY, useUpdatesOverview, type AgentRelease, type Attempt, type AttemptStatus, type DeviceOnVersion, type Rollout, type VersionCount,
+  UPDATES_KEY, useAgentUpdateSettings, useUpdatesOverview, type AgentRelease, type AgentUpdateSettings, type Attempt, type AttemptStatus, type AutoRollout, type DeviceOnVersion, type Rollout, type VersionCount,
 } from "@/pages/rmm/agentUpdates";
 import { Ago, Chips, dash, DeviceWithClient } from "@/pages/rmm/parts";
 import { RowMenu, Segmented } from "../shared";
@@ -111,7 +111,7 @@ function VersionSpread({ versions, releases, devices }: { versions: VersionCount
 
 // ---------------------------------------------------------------- releases
 
-function RolloutState({ rollout, supersededBy }: { rollout: Rollout | null; supersededBy: string | null }) {
+function RolloutState({ rollout, supersededBy, pauses }: { rollout: Rollout | null; supersededBy: string | null; pauses: boolean }) {
   const sub = (children: ReactNode, className = "text-ink-500") => <div className={cx("mt-1 max-w-56 text-[12px] leading-snug whitespace-normal", className)}>{children}</div>;
   if (supersededBy) {
     // A newer build reaches every device: this one's rollout, if any, offers nothing any more.
@@ -141,33 +141,44 @@ function RolloutState({ rollout, supersededBy }: { rollout: Rollout | null; supe
       </div>
     );
   }
+  const ownLimit = pauses && rollout.max_failures != null ? ` · pauses after ${plural(rollout.max_failures, "failed device")}` : "";
   return (
     <div>
       <Badge tone={rollout.stage === "all" ? "green" : "blue"} dot className="max-w-64"><span className="truncate" title={stage}>{stage}</span></Badge>
       {sub(
         rollout.stage === "all"
-          ? <>Since <Ago ts={rollout.promoted_at ?? rollout.started_at} /></>
-          : <>Started <Ago ts={rollout.started_at} />{rollout.auto_promote_hours ? ` · promotes itself after ${rollout.auto_promote_hours} h without failures` : ""}</>,
+          ? <>Since <Ago ts={rollout.promoted_at ?? rollout.started_at} />{ownLimit}</>
+          : <>Started <Ago ts={rollout.started_at} />{rollout.auto_promote_hours ? ` · promotes itself after ${rollout.auto_promote_hours} h${pauses ? " without failed installs" : ""}` : ""}{ownLimit}</>,
       )}
     </div>
   );
 }
 
-function Progress({ r }: { r: AgentRelease }) {
+/** Whether a failure is one that a rollout which pauses after failures leaves out. */
+const leftOut = (a: Attempt, pauses: boolean) => pauses && a.never_downloaded && a.source === "rollout";
+
+function Progress({ r, pauses }: { r: AgentRelease; pauses: boolean }) {
   const cells: [string, number, string][] = [
     ["Offered", r.offered, "text-ink-900"], ["Updating", r.started, "text-ink-900"], ["Succeeded", r.succeeded, "text-emerald-700"],
     ["Failed", r.failed, "text-red-700"], ["Rolled back", r.rolled_back, "text-red-700"],
   ];
   if (cells.every(([, n]) => !n)) return <span className="text-[12.5px] text-ink-400">No attempts yet</span>;
   return (
-    <div className="flex gap-2">
-      {cells.map(([label, n, color]) => (
-        <div key={label} className="text-center">
-          <div className={cx("text-[13.5px] leading-tight font-semibold tabular-nums", n ? color : "text-ink-300")}>{n}</div>
-          <div className="text-[10.5px] whitespace-nowrap text-ink-500">{label}</div>
-        </div>
-      ))}
-    </div>
+    <>
+      <div className="flex gap-2">
+        {cells.map(([label, n, color]) => (
+          <div key={label} className="text-center">
+            <div className={cx("text-[13.5px] leading-tight font-semibold tabular-nums", n ? color : "text-ink-300")}>{n}</div>
+            <div className="text-[10.5px] whitespace-nowrap text-ink-500">{label}</div>
+          </div>
+        ))}
+      </div>
+      {pauses && r.never_downloaded > 0 && r.rollout && !r.superseded_by && (
+        <p className="mt-1 max-w-64 text-[12px] leading-snug text-ink-500">
+          {r.never_downloaded} could not download it and {r.never_downloaded === 1 ? "does" : "do"} not count toward the pause.
+        </p>
+      )}
+    </>
   );
 }
 
@@ -185,7 +196,7 @@ function ReleaseActions({ r, tray, run, onRollout }: { r: AgentRelease; tray: Bu
   const pause = () => void run(post("pause"), `Rollout of ${name} paused`);
   const resume = () => void run(post("resume"), `Rollout of ${name} resumed`, ro?.state === "halted" ? {
     title: `Resume the rollout of ${name}?`,
-    message: <>The rollout halted itself: {haltReason(ro.halted_reason) || "too many devices failed."} Resuming offers {r.version} again, also to the devices that failed, without waiting for their retry time. Check why they failed first.</>,
+    message: <>The rollout halted itself: {haltReason(ro.halted_reason) || "too many devices failed."} Resuming offers {r.version} again, also to the devices that failed, without waiting for their retry time, and counts failed devices from zero. Check why they failed first.</>,
     confirmLabel: "Resume rollout",
   } : undefined);
   const stop = () => void run(() => api.del(`/rmm/agent-rollouts/${ro!.id}`), `Rollout of ${name} stopped`, {
@@ -240,8 +251,8 @@ function ReleaseActions({ r, tray, run, onRollout }: { r: AgentRelease; tray: Bu
   );
 }
 
-function ReleasesTable({ releases, builds, isAdmin, run, onOpen, onRollout }: {
-  releases: AgentRelease[]; builds: BuildFile[]; isAdmin: boolean; run: Run; onOpen: (r: AgentRelease) => void; onRollout: (r: AgentRelease) => void;
+function ReleasesTable({ releases, builds, isAdmin, pauses, run, onOpen, onRollout }: {
+  releases: AgentRelease[]; builds: BuildFile[]; isAdmin: boolean; pauses: boolean; run: Run; onOpen: (r: AgentRelease) => void; onRollout: (r: AgentRelease) => void;
 }) {
   const newest = new Map<string, string>();
   for (const r of releases) {
@@ -260,7 +271,7 @@ function ReleasesTable({ releases, builds, isAdmin, run, onOpen, onRollout }: {
         <thead>
           <tr className={headRow}>
             <th className={cx(th, "pl-4")}>Version</th><th className={cx(th, wide)}>Platform</th><th className={cx(th, wide)}>Published</th><th className={cx(th, "hidden xl:table-cell")}>Tray build</th>
-            <th className={cx(th, "hidden text-right xl:table-cell")}>Devices</th><th className={th}><span className="inline-flex items-center gap-1">Rollout<HelpTip>A rollout offers a build to a pilot ring of devices first, then to everyone after you promote it. It halts itself when more devices fail than its failure limit allows.</HelpTip></span></th><th className={cx(th, "max-sm:hidden")}>Progress</th>{isAdmin && <th className={cx(th, "w-px")} />}
+            <th className={cx(th, "hidden text-right xl:table-cell")}>Devices</th><th className={th}><span className="inline-flex items-center gap-1">Rollout<HelpTip>A rollout offers a build to a pilot ring of devices first, then to everyone after you promote it. Update settings say whether failed devices pause it. A rollout that paused itself is halted until you resume it.</HelpTip></span></th><th className={cx(th, "max-sm:hidden")}>Progress</th>{isAdmin && <th className={cx(th, "w-px")} />}
           </tr>
         </thead>
         <tbody>
@@ -292,8 +303,8 @@ function ReleasesTable({ releases, builds, isAdmin, run, onOpen, onRollout }: {
                 )}
               </td>
               <td className="hidden px-3 py-3 text-right tabular-nums xl:table-cell">{r.devices_on ? r.devices_on.toLocaleString() : <span className="text-ink-300">0</span>}</td>
-              <td className="px-3 py-3 whitespace-nowrap"><RolloutState rollout={r.rollout} supersededBy={r.superseded_by} /></td>
-              <td className="px-3 py-3 max-sm:hidden"><Progress r={r} /></td>
+              <td className="px-3 py-3 whitespace-nowrap"><RolloutState rollout={r.rollout} supersededBy={r.superseded_by} pauses={pauses} /></td>
+              <td className="px-3 py-3 max-sm:hidden"><Progress r={r} pauses={pauses} /></td>
               {isAdmin && (
                 <td className="px-3 py-3 text-right whitespace-nowrap">
                   <ReleaseActions r={r} tray={builds.find((b) => b.component === "tray" && b.version === r.version && b.os === r.os && b.arch === r.arch)} run={run} onRollout={() => onRollout(r)} />
@@ -358,7 +369,7 @@ function HowItWorks() {
     <div className="border-t border-ink-100 px-4 py-4">
       <p className="mb-3 text-[13px] text-ink-600">Installed devices change version only in these ways. New installs get the newest build.</p>
       <ul className="grid gap-5 md:grid-cols-3">
-        {way(Rocket, "A rollout", "Offers a build to a pilot ring, then to everyone. Halts itself when too many devices fail.")}
+        {way(Rocket, "A rollout", "Offers a build to a pilot ring, then to everyone. Can pause itself when devices fail.")}
         {way(Pin, "A pinned version", "Keeps a policy's devices on one version. Set under Policies, Agent updates.")}
         {way(AgentUpdateIcon, "Update now", "Moves chosen devices to a build right away, ignoring the policy and update window.")}
       </ul>
@@ -435,7 +446,7 @@ function DevicesOnBuild({ release, onUpdate }: { release: AgentRelease; onUpdate
 const DEVICES_PAGE = 25;
 
 /** What happened on each device this build was offered to. */
-function AttemptsOfBuild({ release, onUpdate }: { release: AgentRelease; onUpdate?: (t: UpdateTarget) => void }) {
+function AttemptsOfBuild({ release, pauses, onUpdate }: { release: AgentRelease; pauses: boolean; onUpdate?: (t: UpdateTarget) => void }) {
   const scope = useScope();
   const [status, setStatus] = useState("all");
   const query = { version: release.version, status: status === "all" ? undefined : status, limit: 500, ...scope.query };
@@ -483,7 +494,10 @@ function AttemptsOfBuild({ release, onUpdate }: { release: AgentRelease; onUpdat
                   <td className="px-3 py-2.5 font-mono text-[12.5px] whitespace-nowrap">{a.from_version ?? dash}</td>
                   <td className="px-3 py-2.5 whitespace-nowrap text-ink-700">{sourceLabel[a.source] ?? a.source}</td>
                   <td className="px-3 py-2.5"><AttemptStatusBadge status={a.status} /></td>
-                  <td className={cx("max-w-72 min-w-40 px-3 py-2.5", a.status === "failed" || a.status === "rolled_back" ? "text-red-700" : "text-ink-600")}>{reasonSentence(a.reason) || dash}</td>
+                  <td className={cx("max-w-72 min-w-40 px-3 py-2.5", a.status === "failed" || a.status === "rolled_back" ? "text-red-700" : "text-ink-600")}>
+                    {reasonSentence(a.reason) || dash}
+                    {leftOut(a, pauses) && <p className="mt-0.5 text-[12px] text-ink-500">Could not download it, so it does not count toward the pause.</p>}
+                  </td>
                   <td className="px-3 py-2.5 text-right tabular-nums">{a.offers}</td>
                   <td className={cx("px-3 py-2.5 text-right tabular-nums", a.failures > 0 && "font-semibold text-red-700")}>{a.failures}</td>
                   <td className="px-3 py-2.5 text-[12.5px] text-ink-700">
@@ -509,7 +523,7 @@ function AttemptsOfBuild({ release, onUpdate }: { release: AgentRelease; onUpdat
 }
 
 /** One build, opened from its row: the devices still on it, and what happened where it was offered. */
-function BuildDrawer({ release, onClose, onUpdate }: { release: AgentRelease | null; onClose: () => void; onUpdate?: (t: UpdateTarget) => void }) {
+function BuildDrawer({ release, pauses, onClose, onUpdate }: { release: AgentRelease | null; pauses: boolean; onClose: () => void; onUpdate?: (t: UpdateTarget) => void }) {
   const scope = useScope();
   const [tab, setTab] = useState("devices");
   const attempts = release ? release.offered + release.started + release.succeeded + release.failed + release.rolled_back : 0;
@@ -531,14 +545,14 @@ function BuildDrawer({ release, onClose, onUpdate }: { release: AgentRelease | n
               { id: "attempts", label: "Update attempts", count: scope.clientId ? null : attempts },
             ]}
           />
-          {tab === "devices" ? <DevicesOnBuild key={release.id} release={release} onUpdate={onUpdate} /> : <AttemptsOfBuild key={release.id} release={release} onUpdate={onUpdate} />}
+          {tab === "devices" ? <DevicesOnBuild key={release.id} release={release} onUpdate={onUpdate} /> : <AttemptsOfBuild key={release.id} release={release} pauses={pauses} onUpdate={onUpdate} />}
         </>
       )}
     </Drawer>
   );
 }
 
-function Attention({ items: all, onRetry }: { items: Attempt[]; onRetry?: (t: UpdateTarget) => void }) {
+function Attention({ items: all, pauses, onRetry }: { items: Attempt[]; pauses: boolean; onRetry?: (t: UpdateTarget) => void }) {
   // One row per device: its newest failed attempt, with the versions that failed before it.
   const { items, older } = useMemo(() => {
     const byDevice = new Map<number, Attempt[]>();
@@ -584,6 +598,7 @@ function Attention({ items: all, onRetry }: { items: Attempt[]; onRetry?: (t: Up
                   <p className="mt-0.5 text-[12px] text-ink-500">
                     <Ago ts={a.finished_at ?? a.offered_at} /> · {plural(a.failures, "failure")}
                     {a.source !== "manual" && (a.failures >= 5 ? " · no more automatic tries" : a.next_offer_at ? <> · <NextTry ts={a.next_offer_at} /></> : null)}
+                    {leftOut(a, pauses) && " · could not download it, so it does not count toward the pause"}
                     {moved && <> · now runs <span className="font-mono">{a.agent_version}</span></>}
                     {older.has(a.id) && <> · also failed to update to <span className="font-mono">{older.get(a.id)!.join(", ")}</span></>}
                   </p>
@@ -602,33 +617,61 @@ function Attention({ items: all, onRetry }: { items: Attempt[]; onRetry?: (t: Up
 
 // ---------------------------------------------------------------- updating automatically
 
-type AutoRollout = "off" | "pilot" | "all";
 const AUTO_OPTIONS: { value: AutoRollout; label: string }[] = [{ value: "off", label: "Off" }, { value: "pilot", label: "Pilot first" }, { value: "all", label: "Every device" }];
-const AUTO_HELP: Record<AutoRollout, string> = {
+const autoHelp = (auto: AutoRollout, pauses: boolean) => ({
   off: "A new agent build waits until you start its rollout. A banner says when one is waiting.",
-  pilot: "A new agent build goes to 10% of devices first, then to every device after 24 hours. Updates that fail stop it.",
-  all: "A new agent build goes to every device at once. Updates that fail stop it.",
-};
+  pilot: `A new agent build goes to 10% of devices first, then to every device after 24 hours${pauses ? ", if none of the first ones failed to install it" : ""}.`,
+  all: "A new agent build goes to every device at once.",
+})[auto];
+
+type YesNo = "yes" | "no";
+const YES_NO: { value: YesNo; label: string }[] = [{ value: "yes", label: "Yes" }, { value: "no", label: "No" }];
 
 const KEEP_OPTIONS = [2, 3, 5, 10, 0];
 const keepLabel = (n: number) => (n === 0 ? "Keep every build" : `Keep the newest ${n}`);
 
+/** How many failed devices pause a rollout. Typing changes nothing until it is saved. */
+function FailureLimit({ value, disabled, onSave }: { value: number; disabled: boolean; onSave: (n: number) => void }) {
+  const [text, setText] = useState(String(value));
+  useEffect(() => setText(String(value)), [value]);
+  const n = /^\d+$/.test(text.trim()) ? Number(text.trim()) : NaN;
+  const valid = n >= 1 && n <= 1000;
+  return (
+    <form className="flex flex-wrap items-center gap-2 text-[13px] text-ink-700" onSubmit={(e) => { e.preventDefault(); if (valid && n !== value) onSave(n); }}>
+      after
+      <span className="inline-block w-20"><Input type="number" min={1} max={1000} aria-label="Failed devices that pause a rollout" value={text} disabled={disabled} onChange={(e) => setText(e.target.value)} /></span>
+      {n === 1 ? "failed device" : "failed devices"}
+      {text !== String(value) && <Button size="sm" variant="primary" type="submit" disabled={disabled || !valid || n === value}>Save</Button>}
+      {!valid && <span className="text-red-700">Enter a whole number from 1 to 1000.</span>}
+    </form>
+  );
+}
+
 /**
- * The "agent_updates" setting: start each new agent build's rollout without waiting for a technician, and how many
- * builds to keep per platform before older ones are deleted.
+ * The "agent_updates" setting: start each new agent build's rollout without waiting for a technician, whether failed
+ * devices pause a rollout, and how many builds to keep per platform before older ones are deleted. `halted` are the
+ * versions whose rollout has paused itself: no change here resumes them.
  */
-function AutoUpdateCard({ isAdmin, onChanged }: { isAdmin: boolean; onChanged: () => void }) {
-  const setting = useQuery({ queryKey: [UPDATES_KEY, "settings"], queryFn: () => api.get<{ auto_rollout: AutoRollout; keep_builds: number }>("/rmm/agent-updates/settings") });
+function AutoUpdateCard({ isAdmin, halted, onChanged }: { isAdmin: boolean; halted: string[]; onChanged: () => void }) {
+  const setting = useAgentUpdateSettings();
   const { toast, confirm } = useFeedback();
   const [busy, setBusy] = useState(false);
   const value = setting.data?.auto_rollout ?? "off";
   const keep = setting.data?.keep_builds ?? 3;
-  const save = async (body: { auto_rollout?: AutoRollout; keep_builds?: number }) => {
-    // Both take effect at once: a waiting build starts rolling out, and builds beyond the new limit are deleted.
+  const pauses = setting.data?.pause_on_failures ?? true;
+  const limit = setting.data?.max_failures ?? 2;
+  const save = async (body: Partial<AgentUpdateSettings>) => {
+    // Everything takes effect at once: a waiting build starts rolling out, running rollouts follow the new pause
+    // setting, and builds beyond the new limit are deleted.
     if (body.auto_rollout && body.auto_rollout !== "off" && value === "off" && !(await confirm({
       title: "Update agents automatically?",
-      message: `${AUTO_HELP[body.auto_rollout]} A build that is waiting now starts rolling out right away.`,
+      message: `${autoHelp(body.auto_rollout, pauses)} ${pauses ? `The rollout pauses after ${plural(limit, "failed device")}.` : "Failed devices do not pause the rollout."} A build that is waiting now starts rolling out right away.`,
       confirmLabel: "Update automatically",
+    }))) return;
+    if (body.pause_on_failures === false && !(await confirm({
+      title: "Keep rolling out when updates fail?",
+      message: "The pause protects your devices from a bad agent build. Without it, every rollout goes on to all its devices, however many fail. A pilot that promotes itself does so even after failures, once at least one device has updated. Failed updates are still listed on this page.",
+      confirmLabel: "Do not pause rollouts", danger: true,
     }))) return;
     if (body.keep_builds !== undefined && body.keep_builds !== 0 && (keep === 0 || body.keep_builds < keep) && !(await confirm({
       title: `Keep only the newest ${body.keep_builds} agent builds?`,
@@ -637,11 +680,13 @@ function AutoUpdateCard({ isAdmin, onChanged }: { isAdmin: boolean; onChanged: (
     }))) return;
     setBusy(true);
     try {
-      const res = await api.put<{ auto_rollout: AutoRollout; keep_builds: number; started: string[]; deleted: string[] }>("/rmm/agent-updates/settings", body);
+      const res = await api.put<AgentUpdateSettings & { started: string[]; deleted: string[] }>("/rmm/agent-updates/settings", body);
       if (body.auto_rollout) {
         toast(res.started.length
           ? `Agents now update automatically. The rollout of agent ${res.started.join(" and ")} started.`
           : body.auto_rollout === "off" ? "Agents now update when you start a rollout" : "Agents now update automatically");
+      } else if (body.pause_on_failures !== undefined || body.max_failures !== undefined) {
+        toast(res.pause_on_failures ? `Rollouts pause after ${plural(res.max_failures, "failed device")}` : "Failed devices no longer pause a rollout");
       } else {
         toast(res.deleted.length
           ? `Deleted old agent ${res.deleted.length === 1 ? "build" : "builds"} ${res.deleted.join(", ")}`
@@ -665,7 +710,23 @@ function AutoUpdateCard({ isAdmin, onChanged }: { isAdmin: boolean; onChanged: (
       <div className="grid items-center gap-x-4 gap-y-3 sm:grid-cols-[9.5rem_auto_minmax(0,1fr)]">
         <span className={label}>Update automatically</span>
         <div className="justify-self-start"><Segmented<AutoRollout> label="Update agents automatically" value={value} options={AUTO_OPTIONS} onChange={(v) => void save({ auto_rollout: v })} disabled={disabled} /></div>
-        <p className="min-w-0 text-[13px] text-ink-600">{AUTO_HELP[value]}</p>
+        <p className="min-w-0 text-[13px] text-ink-600">{autoHelp(value, pauses)}</p>
+        <span className={cx(label, "border-ink-100 max-sm:border-t max-sm:pt-3")}>Pause after failures</span>
+        {/* A fixed width: Save and the error wrap below instead of pushing the text beside it. */}
+        <div className="flex max-w-80 flex-wrap items-center gap-x-3 gap-y-2">
+          <Segmented<YesNo> label="Pause a rollout after failures" value={pauses ? "yes" : "no"} options={YES_NO} onChange={(v) => { if ((v === "yes") !== pauses) void save({ pause_on_failures: v === "yes" }); }} disabled={disabled} />
+          {pauses && <FailureLimit value={limit} disabled={disabled} onSave={(n) => void save({ max_failures: n })} />}
+        </div>
+        <div className="min-w-0 text-[13px] text-ink-600">
+          {pauses
+            ? "Protects the other devices from a bad agent build: the rollout halts and raises an alert. Devices that could not download the update do not count, because nothing was installed on them. When a rollout reaches several clients, the failed devices must belong to at least two of them."
+            : "A rollout goes on however many devices fail, so a bad agent build can reach every device. Failed updates are still listed below."}
+          {halted.length > 0 && (
+            <p className="mt-1 font-medium text-amber-700">
+              Agent {halted.join(" and ")} stays halted, whatever you change here, until you resume its rollout below.
+            </p>
+          )}
+        </div>
         <label htmlFor="keep-builds" className={cx(label, "border-ink-100 max-sm:border-t max-sm:pt-3")}>Old builds</label>
         <Select id="keep-builds" className="w-48" value={String(keep)} onChange={(e) => void save({ keep_builds: Number(e.target.value) })} disabled={disabled}>
           {KEEP_OPTIONS.map((n) => <option key={n} value={n}>{keepLabel(n)}</option>)}
@@ -689,6 +750,7 @@ export default function AgentUpdates() {
   const { toast, confirm } = useFeedback();
   const overview = useUpdatesOverview({ refetchInterval: 15_000 });
   const files = useQuery({ queryKey: ["list", "/rmm/agent-releases"], queryFn: () => api.get<List<BuildFile>>("/rmm/agent-releases"), refetchInterval: 60_000 });
+  const pauses = useAgentUpdateSettings().data?.pause_on_failures ?? true;
   const bundle = useBuildBundle();
   const canUpload = isAdmin && !!bundle.data?.uploads_allowed;
   const bundledAgent = bundledVersion(bundle.data, "agent");
@@ -741,7 +803,7 @@ export default function AgentUpdates() {
       {overview.error ? <ErrorNote error={overview.error} /> : overview.isLoading || !d ? <Loading /> : (
         <>
           <VersionSpread versions={versions} releases={releases} devices={d.devices} />
-          <AutoUpdateCard isAdmin={isAdmin} onChanged={refresh} />
+          <AutoUpdateCard isAdmin={isAdmin} halted={releases.filter((r) => r.rollout?.state === "halted" && !r.superseded_by).map((r) => r.version)} onChanged={refresh} />
           <Card title="Agent builds" pad={false} className="mb-4">
             {releases.length === 0 ? (
               <>
@@ -758,7 +820,7 @@ export default function AgentUpdates() {
               </>
             ) : (
               <>
-                <ReleasesTable releases={releases} builds={builds} isAdmin={isAdmin} run={run} onOpen={(r) => setOpenId(r.id)} onRollout={setRolloutFor} />
+                <ReleasesTable releases={releases} builds={builds} isAdmin={isAdmin} pauses={pauses} run={run} onOpen={(r) => setOpenId(r.id)} onRollout={setRolloutFor} />
                 <WaitingTrayBuilds trays={waitingTrays} isAdmin={isAdmin} run={run} />
                 <p className="border-t border-ink-100 bg-ink-50/50 px-4 py-2 text-[12px] text-ink-500">
                   A build that is not rolling out is still used for new installs, pinned versions, and Update now.
@@ -766,11 +828,11 @@ export default function AgentUpdates() {
               </>
             )}
           </Card>
-          {(releases.length > 0 || attention.length > 0) && <Attention items={attention} onRetry={canWrite ? setRetry : undefined} />}
+          {(releases.length > 0 || attention.length > 0) && <Attention items={attention} pauses={pauses} onRetry={canWrite ? setRetry : undefined} />}
         </>
       )}
 
-      <BuildDrawer release={opened} onClose={() => setOpenId(null)} onUpdate={canWrite ? setRetry : undefined} />
+      <BuildDrawer release={opened} pauses={pauses} onClose={() => setOpenId(null)} onUpdate={canWrite ? setRetry : undefined} />
       <RolloutDialog release={rolloutFor} devices={d?.devices} onClose={() => setRolloutFor(null)} onDone={refresh} />
       <UploadBuildDialog open={uploading} onClose={() => setUploading(false)} builds={builds} devices={d?.devices} onDone={refresh} />
       <UpdateNowDialog
