@@ -21,6 +21,7 @@ import {
 import type { DevicePatch } from "../types";
 import { useDevice } from "./context";
 import { policySection, sectionPolicy, useDevicePolicy } from "./policy";
+import { FailureNote, useUpdateFailures } from "./UpdateFailures";
 
 type Decision = "approve" | "reject" | "reset";
 const decided: Record<Decision, string> = { approve: "approved", reject: "rejected", reset: "reset to pending" };
@@ -39,6 +40,8 @@ export default function PatchesTab() {
     filter: (p) => !status || p.status === status,
     text: (p) => `${p.title} ${p.kb ?? ""} ${patchCategoryLabel(p.category) ?? ""} ${p.update_id} ${updateKindLabel[p.kind]}`,
   });
+  const failures = useUpdateFailures(device.id, device.os_family === "windows");
+  const failureOf = new Map((failures.data?.items ?? []).map((u) => [u.id, u]));
   const rows = all.data ?? [];
   const counts = Object.fromEntries(PATCH_STATUSES.map((s) => [s, rows.filter((p) => p.status === s).length]));
 
@@ -81,7 +84,8 @@ export default function PatchesTab() {
       cell: (p) => (
         <div className="max-w-xl min-w-56">
           <UpdateTitle p={p} />
-          {p.status === "failed" && <div className="mt-1 rounded bg-red-50 px-2 py-1 text-[12.5px] text-red-800">{p.error || "The installer did not report a reason."}</div>}
+          {failureOf.has(p.id) && p.status !== "installed" && p.status !== "rejected" ? <FailureNote update={failureOf.get(p.id)!} data={failures.data!} />
+            : p.status === "failed" && <div className="mt-1 rounded bg-red-50 px-2 py-1 text-[12.5px] text-red-800">{p.error || "The installer did not report a reason."}</div>}
           {failedTriesNote(p) && <div className="mt-1 text-[12px] text-ink-500">{failedTriesNote(p)}</div>}
           {/* Here rather than under the status, as the failed tries are: the status column stays narrow enough at 1024. */}
           {autoApproveNote(p) && <div className="mt-1 text-[12px] text-ink-500" title={autoApproveTip(p)}>{autoApproveNote(p)}</div>}

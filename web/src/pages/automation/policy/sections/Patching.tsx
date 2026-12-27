@@ -327,6 +327,14 @@ export default function PatchingSection() {
           max={365}
           suffix="days after release"
         />
+        <BoolSetting
+          path="auto_repair"
+          yesNo
+          fallback={false}
+          label="Repair Windows Update when an update fails"
+          help="In the install window, before the updates install, the agent resets Windows Update's files, repairs the system files, or restarts the device. It does so only when the error names the cause: one repair at a time, each one once in 30 days for an update, and two at most. It restarts devices only when the restart setting below allows it. The device's page shows what was done."
+          hint="Technicians can run the repairs from the device's page either way."
+        />
         <SettingGroup title="Restart" />
         <RebootSettings />
         <Exclusions />

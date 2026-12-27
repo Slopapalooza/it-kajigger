@@ -29,6 +29,7 @@ func (m *module) runWorkers(ctx context.Context) {
 		}
 		m.runSchedules(ctx)
 	})
+	go m.every(ctx, "update repairs", time.Minute, func() { m.advanceRepairs(ctx, 0) })
 	go m.every(ctx, "bitlocker by configuration", time.Minute, func() { m.sweepBitlocker(ctx) })
 	tick := time.NewTicker(30 * time.Second)
 	defer tick.Stop()
@@ -138,6 +139,7 @@ func (m *module) prune(ctx context.Context) {
 	m.sweepPreviews(ctx)
 	m.pruneOldBuilds(ctx) // agent_builds.go
 	m.pruneAdminPasswords(ctx)
+	m.pruneUpdateRepairs(ctx) // update_repairs.go
 }
 
 type scheduledTask struct {
@@ -307,7 +309,8 @@ func (m *module) runSchedules(ctx context.Context) {
 				_, _ = m.createJob(ctx, jobSpec{DeviceID: d.id, Kind: "patch_scan", Name: "Scan for updates", Source: "policy",
 					SourceRef: "patch_scan", Timeout: 3600, ExpiresIn: 12 * time.Hour})
 			}
-			if p.InstallSchedule.Type != "" && p.InstallSchedule.DueNear(now, state["patch_install"], loc) && claim("patch_install") {
+			// A repair for an update that keeps failing goes first; the installs follow it (installAfterRepair).
+			if p.InstallSchedule.Type != "" && p.InstallSchedule.DueNear(now, state["patch_install"], loc) && claim("patch_install") && !m.startAutoRepair(ctx, d.id, ep) {
 				_, _ = m.installApproved(ctx, d.id, ep, "policy", 0, true, false, []int64{})
 			}
 		}

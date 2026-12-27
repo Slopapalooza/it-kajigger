@@ -14,7 +14,9 @@ export const AgentUpdateIcon = CircleFadingArrowUp;
 
 export type Rollout = {
   id: number; version: string; os: string; arch: string; stage: "pilot" | "all"; state: "active" | "paused" | "halted";
-  pilot_group_id: number | null; pilot_group_name: string | null; pilot_percent: number; max_failures: number; auto_promote_hours: number | null;
+  pilot_group_id: number | null; pilot_group_name: string | null; pilot_percent: number; auto_promote_hours: number | null;
+  /** How many failed devices pause this rollout; null follows the "agent_updates" setting. */
+  max_failures: number | null;
   halted_reason: string | null; started_at: string; promoted_at: string | null; created_by_name: string | null;
 };
 
@@ -22,6 +24,8 @@ export type Rollout = {
 export type AgentRelease = {
   id: number; version: string; os: string; arch: string; sha256: string; size: number; active: boolean; created_at: string; has_tray: boolean;
   devices_on: number; offered: number; started: number; succeeded: number; failed: number; rolled_back: number; rollout: Rollout | null;
+  /** How many of `failed` could not download the build. They do not count toward pausing the rollout. */
+  never_downloaded: number;
   /** A newer version of this platform whose rollout reaches every device: this build's own rollout offers nothing any more. */
   superseded_by: string | null;
 };
@@ -34,11 +38,21 @@ export type Attempt = {
   id: number; device_id: number; device_name: string; client_id: number; client_name: string | null; online: boolean; agent_version: string | null;
   version: string; from_version: string | null; source: UpdateSource; status: AttemptStatus; reason: string | null; offers: number; failures: number;
   offered_at: string | null; started_at: string | null; finished_at: string | null; next_offer_at: string | null;
+  /** It failed because the device could not download the build, so it does not count toward pausing the rollout. */
+  never_downloaded: boolean;
 };
 
 export type VersionCount = { version: string; os: string | null; devices: number; online: number };
 
 export type UpdatesOverview = { releases: AgentRelease[] | null; versions: VersionCount[] | null; attention: Attempt[] | null; devices: number; requested: number };
+
+export type AutoRollout = "off" | "pilot" | "all";
+
+/** The "agent_updates" setting (GET and PUT /rmm/agent-updates/settings). */
+export type AgentUpdateSettings = { auto_rollout: AutoRollout; keep_builds: number; pause_on_failures: boolean; max_failures: number };
+
+export const useAgentUpdateSettings = () =>
+  useQuery({ queryKey: [UPDATES_KEY, "settings"], queryFn: () => api.get<AgentUpdateSettings>("/rmm/agent-updates/settings") });
 
 export type UpdateWindow = { enabled?: boolean; days?: number[] | null; start?: string; end?: string };
 

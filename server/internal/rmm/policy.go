@@ -192,6 +192,7 @@ type PolicyConfig struct {
 		Approvals       map[string]string `json:"approvals"` // approval by category and severity: patch_categories.go
 		DeferDays       int               `json:"defer_days"`
 		Reboot          map[string]any    `json:"reboot"`
+		AutoRepair      bool              `json:"auto_repair"` // repairs for updates that keep failing: update_repairs.go
 	} `json:"patching"`
 	Antivirus struct {
 		ASRRules map[string]string `json:"asr_rules"`

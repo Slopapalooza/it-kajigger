@@ -137,6 +137,8 @@ rotates the device's local administrator password: "Local administrator password
 | GET | `/rmm/devices/{id}/software?q=` | One row per app (see Software inventory): `name, version, publisher, install_date, source (registry|choco|appx), package_id, size_bytes, icon_hash, managed, package_version, includes[], duplicates[{name, version}], also[{name, version}], replace` |
 | POST | `/rmm/devices/{id}/software/replace` | Needs `devices.run`. `{package, remove: [{name, version}]}` -> `{job_id, online}`: a `software_replace` job that removes the programs, then installs the package (again, when it is installed). See Software inventory |
 | POST | `/rmm/devices/{id}/software/failures/clear` | Needs `devices.run` or `devices.manage`. `{job_id}`: takes a failed install, uninstall, or replace off the Software tab and Software inventory. See Software inventory |
+| GET | `/rmm/devices/{id}/update-failures` | The device's failing Windows updates with their causes, what the device found, and the repairs so far. See "Windows updates that fail" |
+| POST | `/rmm/devices/{id}/update-repairs` | Needs `devices.run`. `{patch_id, repair, then_install?}` -> `{ok, job_id}`: repairs Windows Update on the device. See "Windows updates that fail" |
 | GET | `/rmm/devices/{id}/metrics?hours=24` | points `{ts, cpu, mem, disk, rx, tx}` (percentages; rx/tx in bits per second) |
 | GET | `/rmm/devices/{id}/threats` | see Threats |
 | GET | `/rmm/devices/{id}/policy` | `{policy_id, policy_name, config, policy_config, overrides, layers, sources, antivirus_turns_off, resolved}`: the merged effective policy (see Device folders); `policy_id`/`policy_name` name the strongest policy that applies (null when none does); `antivirus_turns_off` see below |
@@ -1293,7 +1295,7 @@ status, data, ticket_id, ticket_number, triggered_at, acknowledged_at, acknowled
 `GET /rmm/patches` filters `client_id, kind (os|software), status (comma list of pending,approved,rejected,installed,failed), severity (comma list, compared with `rated_severity`), q`. The highest `rated_severity` comes first.
 
 - Without `device_id`: one row per update: `kind, update_id, kb, title, severity (critical|important|moderate|low|unspecified), rated_severity, category, optional, new_version, released_at, devices, pending, approved, rejected, installed, failed, waiting, auto_approve_from, auto_approve_until`, and for third-party updates `icon_hash` (the icon of the installed program whose name starts with the update's title, on the devices listed) when a device reported one.
-- With `device_id` (or `update_id` to list the devices needing one update): `id, device_id, device_name, device_online, client_id, client_name, update_id, kind, kb, title, severity, rated_severity, category, optional, current_version, new_version, size_bytes, released_at, status, decided_by, reboot_required, error, failed_tries, last_failed_at, retry_after, detected_at, installed_at, auto_approve_at`.
+- With `device_id` (or `update_id` to list the devices needing one update): `id, device_id, device_name, device_online, client_id, client_name, update_id, kind, kb, title, severity, rated_severity, category, optional, current_version, new_version, size_bytes, released_at, status, decided_by, reboot_required, error, failure_code, cause, failed_tries, last_failed_at, retry_after, detected_at, installed_at, auto_approve_at`. `failure_code` and `cause` are set on Windows updates that fail (see "Windows updates that fail").
 
 `severity` is Microsoft's rating. `rated_severity` is what the update counts as in approvals, the `patch_failed` alert, and reports:
 an unrated security update counts as `important`, an unrated critical update as `critical`; third-party updates are `unspecified`.
@@ -1330,6 +1332,49 @@ never install so tries once a week, and the policy's `patch_failed` condition ke
 approve it again to try it in the next window without the wait. Install now and Install approved updates install only what is
 approved. A decision, an install, or a newer version of a third-party update sets `failed_tries` back to 0 and clears
 `last_failed_at` and `retry_after`.
+
+### Windows updates that fail
+
+A new version of Windows installs during a restart, so it counts as installed only when the device no longer lists it after
+that restart. When it does, the update becomes `failed`.
+
+`GET /rmm/devices/{id}/update-failures` -> `{items, total, repair_blocked, active_repair}`. It lists the Windows updates with
+status `failed`, and the `pending` and `approved` ones that failed to install, which Windows also tries by itself. An
+update leaves the list when it installs. Per item:
+
+- `id` (as in `/rmm/patches`), `update_id, kb, title, status, error`, `code` (`0xC19001E1`, or empty when Windows gave
+  none), `failed_at, times, retry_after`.
+- `cause`: `{key, title, confidence, detail, next, repairs[]}`. `confidence` is `found` (the device shows it), `likely`
+  (Microsoft's explanation of the code), or `unknown`: the code and the device do not say why, and `next` is only what is
+  worth trying first. `next` says what to do, `repairs` which repairs can help, best first. The key `service_turned_off`
+  names no repair, and a policy starts none: something on the device, such as another management tool, disabled the Windows
+  Update service during the installation, at most a minute before the failure, and would do so again. `detail` says how many
+  seconds before the failure.
+- `evidence`: what the device found (docs/agent-protocol.md, section 3.4).
+- `repairs`: the last 30 days, newest first: `{id, update_id, title, repair, source (manual|policy), by, status
+  (running|restarting|success|failed), error, job_id, install_job_id, created_at, finished_at}`. `repairs_did_not_help` is
+  true when a repair was done and the update failed again afterwards.
+
+`repair_blocked` says why the device takes no repair now (offline, agent too old, or agent in safe mode), or is empty.
+`active_repair` is the one that runs, or null.
+
+`POST /rmm/devices/{id}/update-repairs {patch_id, repair, then_install}`: `repair` is `reset_update_files`,
+`repair_system_files`, `free_disk_space` (docs/agent-protocol.md, section 3.4), or `restart`, which restarts the device with the
+policy's delay and message. With `then_install` the update installs right after the repair, if that worked and the update is
+approved. 409 when `repair_blocked` applies, when Windows updates are being installed, or when another repair runs; 404 when the update is not failing. While a repair runs, `patch_install` with
+Windows updates answers 409 too. A repair is audited and in the device's activity.
+
+`patching.auto_repair` (default false) lets a policy run repairs by itself, in the install window and before its installs:
+
+- Only for a `failed` update that the window would try again (`retry_after` has passed), whose cause is `found` or whose code
+  names it, and only `reset_update_files`, `repair_system_files`, and `restart`. A code that does not say why, such as
+  `0xC19001E1`, starts nothing.
+- `restart` only when `patching.reboot.mode` is not `none`.
+- One repair at a time on a device, never in maintenance mode, and per update in 30 days at most two, each repair once. A repair that a technician ran is not
+  run again either.
+
+The window's updates install after the repair, whether it worked or not, unless four hours have passed.
+
 A policy decides each Windows update by its category, in `patching.approvals`:
 
 - Security updates by severity: `security_critical`, `security_important`, `security_moderate`, `security_low`, and
@@ -1607,11 +1652,36 @@ the last update is still watching the service, and a second update in that time 
 **Rollouts** offer one agent release (`version`, `os`, `arch`) automatically. `stage` is `pilot` (only the pilot ring:
 the devices matched by the device group `pilot_group_id`, a stable `pilot_percent` of all devices, or both) or `all`.
 A halted build is also no longer "the newest build": new installs and "update now" without a version skip it
-until its rollout is resumed or removed. `state` is `active`, `paused` (by a person), or `halted` (by itself: as many devices as `max_failures`, default 2,
-failed to update or rolled back, from at least two clients unless the rollout was offered to devices of one client only;
-devices enrolled after the rollout started do not count; `halted_reason` says so, an alert is raised, and devices that already updated stay
-on the new version). With `auto_promote_hours` a pilot becomes `all` by itself once that many hours have passed
-with at least one success and no failure.
+until its rollout is resumed or removed. `state` is `active`, `paused` (by a person), or `halted` (by itself: see
+Pausing after failures). With `auto_promote_hours` a pilot becomes `all` by itself once that many hours have passed
+with at least one success and no failed device that counts (see below; when failures do not pause rollouts: with at
+least one success).
+
+**Pausing after failures** protects the other devices from a bad agent build. The `agent_updates` setting says whether a
+rollout pauses itself (`pause_on_failures`, true unless changed) and after how many failed devices (`max_failures`, 2
+unless changed, 1 to 1000). A rollout's own `max_failures` goes before the setting's number; null, the default, follows
+the setting. When `pause_on_failures` is false, no rollout pauses itself, whatever its own number says.
+
+- A device counts while its last attempt from the rollout failed or was rolled back. It stops counting when the version
+  is offered to it again, and counts again if that attempt fails too.
+- A device that could not download the build does not count: nothing was installed on it. That is a download that could
+  not start (the device could not look up or reach the server), was interrupted, or was answered with an HTTP error,
+  for the agent or its tray helper. The attempt is `failed` with `never_downloaded` true, and has its retries and alert
+  like any other. It does not hold back a pilot's promotion either. When no device can download the build, the rollout
+  stays active and every device is listed as failed.
+- Every other failure counts: a new agent that was rolled back or did not come back, a file that arrived but was refused
+  (hash, signature, version) or could not be saved, and any reason the server does not recognize. A device that
+  downloaded the build and failed once still counts when a later try cannot download it, until the version is installed
+  or the rollout is resumed.
+- The failed devices must belong to at least two clients, unless the rollout was offered to devices of one client only.
+  Devices enrolled after the rollout started do not count, nor do failures from before it was last resumed.
+- The rollout becomes `halted`, `halted_reason` says why, and an alert is raised. Nobody is offered the version any
+  more, also not the devices that would have tried again. Devices that already updated stay on the new version.
+- A change of the setting counts for running rollouts from the next failed update on, together with the failures they
+  already have. A halted rollout stays halted, also when the number is raised or pausing is turned off, until someone
+  resumes it; it then counts from zero.
+- With pausing off, failed updates are recorded and listed as before, each device keeps its own tries and alert, and
+  the rollout goes on.
 
 | Method | Path | Notes |
 |---|---|---|
@@ -1624,14 +1694,14 @@ with at least one success and no failure.
 | POST | `/rmm/agent-rollouts/{id}/resume` | admin. paused or halted -> active; devices that failed are offered the version again without waiting out their backoff |
 | POST | `/rmm/agent-rollouts/{id}/promote` | admin. pilot -> all |
 | DELETE | `/rmm/agent-rollouts/{id}` | admin. Stop offering the version |
-| GET | `/rmm/agent-updates/settings` | `{auto_rollout: off|pilot|all, keep_builds}` |
-| PUT | `/rmm/agent-updates/settings` | admin. `{auto_rollout?, keep_builds?}` (at least one) -> `{auto_rollout, keep_builds, started: ["version"], deleted: ["version"]}`. See Updating agents automatically and Old builds |
+| GET | `/rmm/agent-updates/settings` | `{auto_rollout: off|pilot|all, keep_builds, pause_on_failures, max_failures}` |
+| PUT | `/rmm/agent-updates/settings` | admin. `{auto_rollout?, keep_builds?, pause_on_failures?, max_failures?}` (at least one; the rest stays as it is) -> the settings, with `started: ["version"], deleted: ["version"]`. See Pausing after failures, Updating agents automatically, and Old builds |
 
 **Updating agents automatically** (the `agent_updates` setting, off by default): with `auto_rollout` `pilot` or `all`,
 each platform's newest active agent build that has no rollout gets one, started by the server: when a server update
 registers its bundled builds, when an agent build is uploaded without a rollout (the upload's answer then lists it
 under `auto_rollout`), and when the setting is turned on (`started` lists it). `pilot` is 10% of devices with
-`auto_promote_hours` 24, `all` every device at once; the failure limit is the default 2. A build is started this way
+`auto_promote_hours` 24, `all` every device at once; failures pause it as the setting says. A build is started this way
 once, so a rollout someone stopped stays stopped. The audit log and activity feed say it was started automatically.
 While the setting is off, administrators see a banner when devices run an older agent than a build no rollout offers.
 
@@ -1654,9 +1724,10 @@ the versions). The audit log and the activity feed (`agent.builds_pruned`) name 
 Overview:
 
 - `releases` (agent builds, newest version first): `id, version, os, arch, sha256, size, active, created_at, has_tray,
-  devices_on` (approved devices running it), `offered, started, succeeded, failed, rolled_back` (attempt counts), and
+  devices_on` (approved devices running it), `offered, started, succeeded, failed, rolled_back` (attempt counts),
+  `never_downloaded` (how many of `failed` could not download the build), and
   `rollout` (null or `{id, version, os, arch, stage, state, pilot_group_id, pilot_group_name, pilot_percent,
-  max_failures, auto_promote_hours, halted_reason, started_at, promoted_at, created_by_name}`), and `superseded_by`
+  max_failures (null: as the setting says), auto_promote_hours, halted_reason, started_at, promoted_at, created_by_name}`), and `superseded_by`
   (null, or the newer version every device is offered instead; see Superseded builds).
 - `versions`: the version spread, `[{version, os, devices, online}]` (`unknown` when a device never reported one).
 - `attention`: the latest failed or rolled-back attempts (attempt rows, at most 50).
@@ -1664,8 +1735,9 @@ Overview:
 
 Attempt row: `id, device_id, device_name, client_id, client_name, online, agent_version` (what the device runs now),
 `version` (the target), `from_version, source (rollout|pin|manual), status (offered|started|succeeded|failed|rolled_back),
-reason, offers, failures, offered_at, started_at, finished_at, next_offer_at`. There is one row per device and target
-version; offering the same version again reuses it.
+reason, offers, failures, offered_at, started_at, finished_at, next_offer_at, never_downloaded` (it failed because the
+device could not download the build; see Pausing after failures). There is one row per device and target version; offering
+the same version again reuses it.
 
 `GET /rmm/devices/{id}` adds `agent_update`: `{current_version, newest_version, target_version, source, state, reason,
 requested, policy: {auto, pin_version, window}, last_attempt}`. `state` is `current` (nothing to do; `reason` may say

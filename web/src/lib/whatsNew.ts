@@ -21,6 +21,12 @@ export const WHATS_NEW: WhatsNewRelease[] = [
     version: "0.1.27",
     items: [
       {
+        title: "See why a Windows update fails, and repair it",
+        body: "A device's Overview shows each Windows update that fails with its error code, the likely cause, and what to do, with a button for the repair. In the Windows updates section of a policy, repairs can also run by themselves. Needs the newest agent.",
+        to: "/policies",
+        link: "Open Policies",
+      },
+      {
         title: "See what uses the space on a drive",
         body: "Disk space in a device's Ghost Shell measures a drive or a folder and shows the largest folders and files, which you can delete there. It also empties temporary folders and the recycle bin. Needs agent 0.1.48.",
       },
@@ -57,6 +63,13 @@ export const WHATS_NEW: WhatsNewRelease[] = [
       {
         title: "Chocolatey problems that repair themselves",
         body: "One damaged package file in Chocolatey used to stop every install and update on a device. The agent now repairs it, and checks that Chocolatey works before it removes an old version. When an installer fails, the job says why. Needs agent 0.1.49.",
+      },
+      {
+        title: "Decide when failed updates pause an agent rollout",
+        body: "Agent updates now has a setting for how many failed devices pause a rollout, also for rollouts that start on their own, or to never pause one. It stays at 2 devices until you change it. Devices that could not download the update, for example because they could not reach the server, no longer count.",
+        to: "/admin/agent-updates",
+        link: "Open Agent updates",
+        admin: true,
       },
     ],
   },

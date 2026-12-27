@@ -21,6 +21,7 @@ import {
 } from "./patchTerms";
 import { PatchRules, ScopePicker, scopeReady, type RuleScope } from "./PatchRules";
 import type { DevicePatch, UpdateRow } from "./types";
+import { causeText } from "./updateFailures";
 
 /** How many devices are at each status, in the status order used everywhere. */
 function StatusCounts({ u }: { u: UpdateRow }) {
@@ -240,7 +241,7 @@ function UpdateDrawer({ update, onClose }: { update: UpdateRow | null; onClose: 
                     {p.status === "installed" ? (p.installed_at && <div className="mt-0.5 text-[12px] text-ink-500"><Ago ts={p.installed_at} /></div>)
                       : decidedBy(p.status, p.decided_by) && <div className="mt-0.5 text-[12px] text-ink-500">{decidedBy(p.status, p.decided_by)}</div>}
                     {autoApproveNote(p) && <div className="mt-0.5 text-[12px] text-ink-500" title={autoApproveTip(p)}>{autoApproveNote(p)}</div>}
-                    {p.status === "failed" && <div className="mt-1 max-w-xs rounded bg-red-50 px-2 py-1 text-[12.5px] text-red-800">{p.error || "The installer did not report a reason."}</div>}
+                    {p.status === "failed" && <div className="mt-1 max-w-xs rounded bg-red-50 px-2 py-1 text-[12.5px] text-red-800">{p.cause ? `${causeText(p.cause)}${p.failure_code ? ` (${p.failure_code})` : ""}` : p.error || "The installer did not report a reason."}</div>}
                     {failedTriesNote(p) && <div className="mt-1 max-w-xs text-[12px] text-ink-500">{failedTriesNote(p)}</div>}
                   </td>
                   {(canWrite || canRun) && (

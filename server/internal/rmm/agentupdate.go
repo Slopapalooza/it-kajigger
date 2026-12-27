@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -526,7 +527,8 @@ func (m *module) noteAgentVersion(ctx context.Context, deviceID int64, version s
 		return
 	}
 	var from *string
-	err := m.a.DB.QueryRow(ctx, `update agent_update_attempts set status = 'succeeded', finished_at = now(), reason = null, next_offer_at = null
+	err := m.a.DB.QueryRow(ctx, `update agent_update_attempts set status = 'succeeded', finished_at = now(), reason = null, next_offer_at = null,
+			install_failed_at = null
 		where device_id = $1 and version = $2 and status <> 'succeeded' returning from_version`, deviceID, version).Scan(&from)
 	if err == nil {
 		msg := "Agent updated to " + version
@@ -561,8 +563,23 @@ func (m *module) recheckAfterSettle(deviceID int64) {
 	})
 }
 
+// How an agent's reason begins when the build never reached the device (download_verified in the agent's selfupdate.rs;
+// every agent so far uses these texts). The tray helper is downloaded before anything is installed, too. Migration 0335
+// has the same texts for the attempts from before it.
+const trayDownloadFailure = "the tray helper could not be downloaded: "
+
+var downloadFailures = []string{"the download could not be started", "the download was interrupted", "the download returned "}
+
+// neverDownloaded reports whether an agent's reason says that it could not download the build. A file that arrived but
+// was refused (hash, signature, version, size) is no such case, nor is any reason this does not know.
+func neverDownloaded(reason string) bool {
+	reason = strings.TrimPrefix(reason, trayDownloadFailure)
+	return slices.ContainsFunc(downloadFailures, func(p string) bool { return strings.HasPrefix(reason, p) })
+}
+
 // recordUpdateFailure marks an attempt as failed or rolled back, schedules the retry, raises an alert when
-// the device keeps failing, and stops the rollout when too many devices fail.
+// the device keeps failing, and stops the rollout when too many devices fail. A device that could not download the
+// build is recorded and retried like any other, but does not count toward stopping the rollout.
 func (m *module) recordUpdateFailure(ctx context.Context, deviceID int64, version, status, reason string) {
 	if status != "rolled_back" {
 		status = "failed"
@@ -570,10 +587,13 @@ func (m *module) recordUpdateFailure(ctx context.Context, deviceID int64, versio
 	reason = truncate(reason, 1000) // whole characters only, or the insert fails on invalid UTF-8
 	var failures int
 	var source string
-	// The retry delay follows the failure count after this one.
-	err := m.a.DB.QueryRow(ctx, `update agent_update_attempts set status = $3, reason = $4, failures = failures + 1, finished_at = now()
-		where device_id = $1 and version = $2 and status in ('offered', 'started') returning failures, source`,
-		deviceID, version, status, nz(reason)).Scan(&failures, &source)
+	var counts bool
+	// The retry delay follows the failure count after this one. An agent reports "started" once everything is
+	// downloaded, so an attempt that started was not a failed download, whatever the reason says.
+	err := m.a.DB.QueryRow(ctx, `update agent_update_attempts set status = $3, reason = $4, failures = failures + 1, finished_at = now(),
+			install_failed_at = case when $5 and started_at is null then install_failed_at else now() end
+		where device_id = $1 and version = $2 and status in ('offered', 'started') returning failures, source, install_failed_at is not null`,
+		deviceID, version, status, nz(reason), status == "failed" && neverDownloaded(reason)).Scan(&failures, &source, &counts)
 	if err != nil {
 		return // no open attempt for that version: a stale or repeated report
 	}
@@ -609,7 +629,7 @@ func (m *module) recordUpdateFailure(ctx context.Context, deviceID int64, versio
 			m.refreshUpdateAlert(ctx, deviceID, sev, msg, data, failures == maxUpdateFailures)
 		}
 	}
-	if source == "rollout" {
+	if source == "rollout" && counts {
 		m.checkRolloutHealth(ctx, deviceID, version)
 	}
 	// Jobs that waited for the update can go out now.
@@ -638,28 +658,33 @@ func (m *module) refreshUpdateAlert(ctx context.Context, deviceID int64, severit
 	go m.notify(notification{Severity: now, Title: "Agent update is failing", Message: message, Device: host, ClientID: clientID, DeviceID: deviceID, AlertID: id})
 }
 
-// checkRolloutHealth halts a version's rollout once as many devices as it allows have failed. A rollout is
+// checkRolloutHealth halts a version's rollout once as many devices have failed as the rollout, or else the
+// "agent_updates" setting, allows; never when the setting says that failures do not pause rollouts. A rollout is
 // instance-wide, so one client's devices cannot halt it for everyone (review B-06): the failures must come from at
 // least two clients, unless the rollout was offered to one client only, and devices enrolled after the rollout
-// started do not count.
+// started do not count. Nor do devices that could not download the build (install_failed_at is null).
 func (m *module) checkRolloutHealth(ctx context.Context, deviceID int64, version string) {
+	pause, limit := m.failurePause(ctx)
+	if !pause {
+		return
+	}
 	var id int64
-	var failed, limit int
+	var failed int
 	err := m.a.DB.QueryRow(ctx, `
 		with r0 as (select r.id, r.started_at, r.failures_since from agent_rollouts r, devices me
 				where me.id = $1 and r.version = $2 and r.os = me.os_family and r.arch = coalesce(nullif(me.arch, ''), 'x86_64')),
-			tried as (select a.status, a.finished_at, d.client_id, d.created_at from agent_update_attempts a join devices d on d.id = a.device_id,
+			tried as (select a.status, a.install_failed_at, d.client_id, d.created_at from agent_update_attempts a join devices d on d.id = a.device_id,
 				devices me where me.id = $1 and a.version = $2 and a.source = 'rollout'
 				and d.os_family = me.os_family and coalesce(nullif(d.arch, ''), 'x86_64') = coalesce(nullif(me.arch, ''), 'x86_64')),
 			f as (select count(*) as n, count(distinct t.client_id) as clients from tried t, r0
-				where t.status in ('failed', 'rolled_back') and t.finished_at >= coalesce(r0.failures_since, '-infinity')
+				where t.status in ('failed', 'rolled_back') and t.install_failed_at >= coalesce(r0.failures_since, '-infinity')
 					and t.created_at < r0.started_at),
 			o as (select count(distinct client_id) as clients from tried)
 		update agent_rollouts r set state = 'halted', updated_at = now(),
 			halted_reason = (select n from f) || case when (select n from f) = 1 then ' device' else ' devices' end || ' failed to update or rolled back'
 		from r0, f, o
-		where r.id = r0.id and r.state = 'active' and f.n >= r.max_failures and (f.clients >= 2 or o.clients <= 1)
-		returning r.id, f.n, r.max_failures`, deviceID, version).Scan(&id, &failed, &limit)
+		where r.id = r0.id and r.state = 'active' and f.n >= coalesce(r.max_failures, $3) and (f.clients >= 2 or o.clients <= 1)
+		returning r.id, f.n, coalesce(r.max_failures, $3)`, deviceID, version, limit).Scan(&id, &failed, &limit)
 	if err != nil {
 		return
 	}
@@ -782,25 +807,30 @@ func (m *module) sweepUpdates(ctx context.Context) {
 		}
 	}
 
-	// Promote a pilot that has run long enough with at least one success and no failures.
+	// Promote a pilot that has run long enough with at least one success and, unless the settings say that failures do
+	// not pause a rollout, no failures. Devices that could not download the build do not hold it back.
+	pause, _ := m.failurePause(ctx)
 	prow, err := m.a.DB.Query(ctx, `update agent_rollouts r set stage = 'all', promoted_at = now(), updated_at = now()
 		where r.stage = 'pilot' and r.state = 'active' and r.auto_promote_hours is not null
 			and r.started_at < now() - make_interval(hours => r.auto_promote_hours)
 			and exists (select 1 from agent_update_attempts a join devices d on d.id = a.device_id
 				where a.version = r.version and a.source = 'rollout' and a.status = 'succeeded'
 					and d.os_family = r.os and coalesce(nullif(d.arch, ''), 'x86_64') = r.arch)
-			and not exists (select 1 from agent_update_attempts a join devices d on d.id = a.device_id
+			and (not $1::boolean or not exists (select 1 from agent_update_attempts a join devices d on d.id = a.device_id
 				where a.version = r.version and a.source = 'rollout' and a.status in ('failed', 'rolled_back')
-					and d.os_family = r.os and coalesce(nullif(d.arch, ''), 'x86_64') = r.arch and a.finished_at >= r.failures_since)
-		returning r.version`)
+					and d.os_family = r.os and coalesce(nullif(d.arch, ''), 'x86_64') = r.arch and a.install_failed_at >= r.failures_since))
+		returning r.version`, pause)
 	if err == nil {
-		promoted := false
+		promoted, ended := false, "finished without a failed install"
+		if !pause {
+			ended = "is over"
+		}
 		for prow.Next() {
 			var v string
 			if prow.Scan(&v) == nil {
 				promoted = true
 				m.a.LogActivity(ctx, app.Activity{Kind: "agent.rollout_promoted", Severity: "success",
-					Message: "The pilot of agent " + v + " finished without failures; it is now offered to every device"})
+					Message: "The pilot of agent " + v + " " + ended + "; it is now offered to every device"})
 			}
 		}
 		prow.Close()
@@ -925,38 +955,37 @@ type rolloutInput struct {
 	Stage            string `json:"stage"` // pilot | all
 	PilotGroupID     *int64 `json:"pilot_group_id"`
 	PilotPercent     *int   `json:"pilot_percent"`
-	MaxFailures      *int   `json:"max_failures"`
+	MaxFailures      *int   `json:"max_failures"` // nil: as the "agent_updates" setting says
 	AutoPromoteHours *int   `json:"auto_promote_hours"`
 }
 
 // startRollout creates the rollout for a release, or restarts it with new settings.
-// checkRollout validates a rollout's settings and returns its pilot percentage and failure limit with the defaults
-// applied. It does not need the build, so an upload can check its rollout before storing anything.
-func (m *module) checkRollout(ctx context.Context, in rolloutInput) (percent, maxFail int, err error) {
-	percent, maxFail = 0, 2
+// checkRollout validates a rollout's settings and returns its pilot percentage. It does not need the build, so an
+// upload can check its rollout before storing anything.
+func (m *module) checkRollout(ctx context.Context, in rolloutInput) (percent int, err error) {
 	if in.PilotPercent != nil {
 		percent = *in.PilotPercent
 	}
 	if in.MaxFailures != nil {
-		maxFail = *in.MaxFailures
+		if err := validMaxFailures(*in.MaxFailures); err != nil {
+			return 0, err
+		}
 	}
 	switch {
 	case percent < 0 || percent > 100:
-		return 0, 0, httpx.BadRequest("the pilot percentage must be between 0 and 100")
-	case maxFail < 1 || maxFail > 1000:
-		return 0, 0, httpx.BadRequest("the failure limit must be between 1 and 1000")
+		return 0, httpx.BadRequest("the pilot percentage must be between 0 and 100")
 	case in.AutoPromoteHours != nil && (*in.AutoPromoteHours < 1 || *in.AutoPromoteHours > 720):
-		return 0, 0, httpx.BadRequest("automatic promotion must be between 1 and 720 hours")
+		return 0, httpx.BadRequest("automatic promotion must be between 1 and 720 hours")
 	case in.Stage != "all" && percent == 0 && in.PilotGroupID == nil:
-		return 0, 0, httpx.BadRequest("a pilot needs a device group, a percentage of devices, or both")
+		return 0, httpx.BadRequest("a pilot needs a device group, a percentage of devices, or both")
 	}
 	if in.PilotGroupID != nil {
 		var ok bool
 		if err := m.a.DB.QueryRow(ctx, `select exists (select 1 from device_groups where id = $1)`, *in.PilotGroupID).Scan(&ok); err != nil || !ok {
-			return 0, 0, httpx.BadRequest("that device group does not exist")
+			return 0, httpx.BadRequest("that device group does not exist")
 		}
 	}
-	return percent, maxFail, nil
+	return percent, nil
 }
 
 func (m *module) startRollout(ctx context.Context, in rolloutInput, userID int64) (int64, error) {
@@ -967,7 +996,7 @@ func (m *module) startRollout(ctx context.Context, in rolloutInput, userID int64
 	if !m.releaseExists(ctx, in.Version, in.OS, in.Arch) {
 		return 0, httpx.BadRequest("publish the agent build for that version and platform first")
 	}
-	percent, maxFail, err := m.checkRollout(ctx, in)
+	percent, err := m.checkRollout(ctx, in)
 	if err != nil {
 		return 0, err
 	}
@@ -978,7 +1007,7 @@ func (m *module) startRollout(ctx context.Context, in rolloutInput, userID int64
 		on conflict (version, os, arch) do update set stage = excluded.stage, state = 'active', halted_reason = null,
 			pilot_group_id = excluded.pilot_group_id, pilot_percent = excluded.pilot_percent, max_failures = excluded.max_failures,
 			auto_promote_hours = excluded.auto_promote_hours, started_at = now(), failures_since = now(), promoted_at = excluded.promoted_at, updated_at = now()
-		returning id`, in.Version, in.OS, in.Arch, in.Stage, in.PilotGroupID, percent, maxFail, in.AutoPromoteHours, userID).Scan(&id)
+		returning id`, in.Version, in.OS, in.Arch, in.Stage, in.PilotGroupID, percent, in.MaxFailures, in.AutoPromoteHours, userID).Scan(&id)
 	if err != nil {
 		return 0, err
 	}
@@ -1127,7 +1156,7 @@ func (m *module) uploadRollout(r *http.Request, version, osName, arch string) (*
 		v := int64(*g)
 		in.PilotGroupID = &v
 	}
-	if _, _, err := m.checkRollout(r.Context(), in); err != nil {
+	if _, err := m.checkRollout(r.Context(), in); err != nil {
 		return nil, err
 	}
 	return &in, nil
@@ -1163,6 +1192,8 @@ func (m *module) updatesOverview(w http.ResponseWriter, r *http.Request) error {
 			exists (select 1 from agent_releases t where t.component = 'tray' and t.active and t.version = a.version and t.os = a.os and t.arch = a.arch) as has_tray,
 			(select count(*) from devices d where d.approval = 'approved' and d.os_family = a.os and d.agent_version = a.version and `+scoped+`) as devices_on,
 			`+attempts("offered")+`, `+attempts("started")+`, `+attempts("succeeded")+`, `+attempts("failed")+`, `+attempts("rolled_back")+`,
+			(select count(*) from agent_update_attempts x join devices d on d.id = x.device_id
+				where x.version = a.version and `+neverDownloadedSQL+` and `+scoped+`) as never_downloaded,
 			(select to_jsonb(q) from (`+rolloutSelect+` where r.version = a.version and r.os = a.os and r.arch = a.arch) q) as rollout
 		from agent_releases a where a.component = 'agent' order by a.created_at desc`, allowed)
 	if err != nil {
@@ -1201,8 +1232,12 @@ func (m *module) updatesOverview(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
+// neverDownloadedSQL is true for an attempt x that failed because the device could not download the build, unless an
+// earlier try got further: such a device does not count toward pausing the rollout.
+const neverDownloadedSQL = `(x.status = 'failed' and x.install_failed_at is null)`
+
 const attemptSelect = `select x.id, x.device_id, x.version, x.from_version, x.source, x.status, x.reason, x.offers, x.failures,
-	x.offered_at, x.started_at, x.finished_at, x.next_offer_at,
+	x.offered_at, x.started_at, x.finished_at, x.next_offer_at, ` + neverDownloadedSQL + ` as never_downloaded,
 	coalesce(d.display_name, d.hostname) as device_name, d.client_id, d.online, d.agent_version,
 	(select c.name from clients c where c.id = d.client_id) as client_name
 	from agent_update_attempts x join devices d on d.id = x.device_id`

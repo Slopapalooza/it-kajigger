@@ -149,8 +149,8 @@ func TestRolloutHaltNeedsTwoClients(t *testing.T) {
 		_, _ = a.DB.Exec(ctx, `delete from clients where id = $1`, clientB)
 	})
 	attempt := func(dev int64, status string) {
-		mustDo2(a.DB.Exec(ctx, `insert into agent_update_attempts(device_id, version, source, status, failures, finished_at)
-			values($1, $2, 'rollout', $3, 1, now())`, dev, version, status))
+		mustDo2(a.DB.Exec(ctx, `insert into agent_update_attempts(device_id, version, source, status, failures, finished_at, install_failed_at)
+			values($1, $2, 'rollout', $3, 1, now(), case when $3 = 'failed' then now() end)`, dev, version, status))
 	}
 	state := func() string {
 		var s string
@@ -167,7 +167,7 @@ func TestRolloutHaltNeedsTwoClients(t *testing.T) {
 	// A device enrolled after the rollout started does not count.
 	mustDo2(a.DB.Exec(ctx, `update devices set created_at = now() + interval '1 minute' where id = $1`, devsA[2]))
 	attempt(devsA[2], "failed")
-	mustDo2(a.DB.Exec(ctx, `update agent_update_attempts set status = 'failed' where device_id = $1 and version = $2`, devB, version))
+	mustDo2(a.DB.Exec(ctx, `update agent_update_attempts set status = 'failed', install_failed_at = now() where device_id = $1 and version = $2`, devB, version))
 	m.checkRolloutHealth(ctx, devB, version)
 	if s := state(); s != "halted" {
 		t.Fatalf("failures on two clients left the rollout %s; want halted", s)

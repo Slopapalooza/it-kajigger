@@ -370,7 +370,7 @@ starts over.
 - `software`: `{ items: [{name, version, publisher, install_date ("YYYY-MM-DD" or null), source ("registry"|"choco"|"appx"), package_id, size_bytes, icon}] }`.
   `icon` is the lowercase hex SHA-256 of the program's icon as a PNG, or null (section 2.4).
   This is the full list; the server replaces what it had.
-- `patches`: `{ scanned_at, scans: { os: { state, error }, software: { state, error, not_found[] } }, missing: [{update_id, kind ("os"|"software"), kb, title, severity ("critical"|"important"|"moderate"|"low"|"unspecified"),
+- `patches`: `{ scanned_at, booted_at, failures, scans: { os: { state, error }, software: { state, error, not_found[] } }, missing: [{update_id, kind ("os"|"software"), kb, title, severity ("critical"|"important"|"moderate"|"low"|"unspecified"),
   category, size_bytes, released_at, current_version, new_version, reboot_required, optional}], recently_installed: [{update_id, kind, kb, title, installed_at}] }`.
   `category` is one of `security`, `critical`, `definition`, `rollup`, `service_pack`, `feature_pack`, `upgrade`, `driver`,
   `tool`, `update`, `other`, or `software`. `missing` is the full list of updates not yet installed. OS updates come from the Windows Update Agent
@@ -379,6 +379,8 @@ starts over.
   next cumulative update; the server keeps these apart from their category (policy setting `patching.approvals.optional`).
   It is false for software updates and when the Windows Update Agent lacks the flag. Agents older than this field leave it
   out, which the server reads as false.
+  `booted_at` and `failures` (section 3.4) say when Windows last started and which Windows updates failed, by the device's
+  clock. Agents older than these fields leave them out.
   `scans` (agent 0.1.44 and later) says how far the device could look, for each kind of update. `state` is `complete`
   (every source answered, so `missing` holds everything of that kind), `incomplete` (Windows Update or a package source
   did not answer, Chocolatey is not trusted, or its run did not finish), or `absent` (`software` only: Chocolatey is not
@@ -751,13 +753,25 @@ It counts a `started` update as failed when the device has not reported the new 
 it is offline or back online on its old version without having said why), and an offer that was repeated 36 times
 without the device ever starting on it as failed too.
 
+A device that could not download the build does not count toward the number of failed devices that pauses a rollout
+(`docs/api/rmm.md`, Pausing after failures). The server recognizes it by the `reason` of a `failed` event that no
+`started` came before. It begins with one of these, for the tray helper after `the tray helper could not be downloaded: `:
+
+- `the download could not be started`
+- `the download was interrupted`
+- `the download returned ` and the HTTP status
+
+Agents must keep these texts, and must report `started` only once everything is downloaded and verified. A failure with
+any other reason counts.
+
 Known limits of the update flow:
 
 - Pausing or halting a rollout stops new offers only. An agent that already has the offer still installs it, up to
   an hour later when it is waiting for running jobs. Offers to a stage `all` rollout go out a quarter of a second
   apart, so a large fleet can be fully offered before the first failure is known.
-- Failures with a local cause (jobs that never finish, a download that keeps failing) count toward a rollout's
-  `max_failures` like a build that was rolled back.
+- Failures with a local cause other than a failed download (jobs that never finish, a full disk) count toward the number
+  of failed devices that pauses a rollout, like a build that was rolled back. Administrators set that number, or turn
+  the pause off, under Agent updates.
 - A device that goes offline right after an offer and never returns is not counted as a failure.
 - The recovery task for a restart of the machine (step 7) is only registered by agents from 0.1.18 on, and only
   where the Task Scheduler accepts it. Without it, a restart while the helper is waiting leaves the new binary in
@@ -883,7 +897,8 @@ protects builds only.
 | (any Chocolatey job) | `chocolatey: { license, sources: [{ name, url, priority, username, password }], community }` | Chocolatey for Business settings, added by the server to every `software_install`, `software_uninstall`, `software_upgrade`, `software_replace`, and `patch_scan` once they are set up (never before). The agent applies them before it runs Chocolatey: `license` (the license file's text) is written to `<Chocolatey root>\license\chocolatey.license.xml` after the same folder checks as installing Chocolatey, and `chocolatey.extension` is installed when missing; an empty `license` removes a license the agent placed earlier. Each source is set with `choco source add` (which updates one of that name); sources the agent added earlier and no longer named are removed, and the community source `chocolatey` is enabled or disabled by `community`. Chocolatey keeps a source's password in `<Chocolatey root>\config\chocolatey.config`, protected only with machine-wide DPAPI, which any local user who can read the file can undo; so whenever the settings carry a source user name or password, the agent closes that folder and file to everyone but SYSTEM and Administrators (agent 0.1.42 and later), every time such settings come with a job (Chocolatey run by an ordinary user then cannot read its configuration). The password is also on `choco source add`'s command line while it runs, where process auditing can record it: the feed account should be able to read packages only, ideally one per client. The agent remembers a digest of what it applied (in its data folder, with the sources it added and whether it placed the license), so unchanged settings run nothing. For the install, uninstall, upgrade, and replace jobs a failure to apply them fails the job; a `patch_scan` notes it and scans anyway, and in safe mode applies nothing. |
 | `software_replace` | `{ package, remove: [{ name, version? }], force: false }` | Removes other installs of an app, then installs its Chocolatey package. `remove` names at most 20 programs by the `name` and `version` the `software` inventory reported. The agent finds each in this machine's uninstall registry keys (system components and updates of other products, which the inventory leaves out, are not matched) and runs the command from there, never one from the server: `msiexec /x {product code} /qn /norestart` for a Windows Installer product, else its `QuietUninstallString`, whose program must pass the same trust check as any program the agent runs as SYSTEM. A program installed for one user only, or without a silent uninstall command, is not removed. Exit codes 1641 and 3010 count as removed (restart needed); 1605 (Windows Installer no longer knows the product) as already gone. After an uninstaller returns, the agent waits up to five minutes for the program to leave the machine's list, since some uninstallers hand over to a copy of themselves and return at once; one still listed then counts as not removed. Chocolatey is installed first if missing, before anything is removed. Then `choco install <package>`, or with `force: true` (the package is installed already) `choco install <package> --force --force-dependencies`, which puts back files a removed program shared with it; the install runs even after a removal failed. Fails when the install fails or any program was not removed. Result: `{ removed: ["name version"], not_installed: [...], failed: ["name version: why"], reboot_required }`. Followed by `software` and `patches` inventory. |
 | `patch_scan` | `{ windows_only: false }` | Scan Windows Update and `choco outdated`, then send `patches` inventory. With `windows_only: true` the agent does not run Chocolatey: the server could not send its settings (see below). |
-| `patch_install` | `{ update_ids: ["..."], reboot: { mode: "none"\|"if_required"\|"force", delay_minutes: 15, message }, windows_only: false }` | Windows Update Agent download + install. Final `result`: `{ updates: [{update_id, result: "installed"\|"failed"\|"not_found", hresult, reboot_required}] }`. Followed by `patches` inventory, for Windows updates only when `windows_only` is true. |
+| `patch_install` | `{ update_ids: ["..."], reboot: { mode: "none"\|"if_required"\|"force", delay_minutes: 15, message }, windows_only: false }` | Windows Update Agent download + install. Final `result`: `{ updates: [{update_id, result: "installed"\|"failed"\|"not_found", hresult, code?, ended_at?, feature?, reboot_required}] }` (the optional fields: section 3.4). Followed by `patches` inventory, for Windows updates only when `windows_only` is true. |
+| `update_repair` | `{ repair: "reset_update_files"\|"repair_system_files"\|"free_disk_space" }` | Repairs Windows Update (section 3.4). Followed by `patches` inventory. |
 | `av_scan` | `{ scan_type: "quick"\|"full"\|"custom", path? }` | `Start-MpScan`. A `custom` `path` must be an absolute path on a drive of the device (`C:\Users`); network, device, and relative paths are refused. Followed by `antivirus` and `threats` inventory. |
 | `av_update` | `{ }` | `Update-MpSignature`. Followed by `antivirus` inventory. |
 | `av_threat_action` | `{ threat_key, action: "remove"\|"quarantine"\|"allow" }` | Sets the threat's default action (`Add-MpPreference -ThreatIDDefaultAction...`), prints `Applied: the default action for threat <id> is now <action>.` as soon as it took effect, then (`remove`, `quarantine`) runs `Remove-MpThreat`. A job stopped during `Remove-MpThreat` keeps that line: the default action stays set. |
@@ -1133,6 +1148,84 @@ Capability `bitlocker_resume` (agent 0.1.44 and later).
 
 It shares the lock of `bitlocker_enable` (one of either at a time), and the server queues it only when it holds a
 recovery key for the drive.
+
+### 3.4 Windows updates that fail
+
+Capability `update_repair`. The agents that list it also send the fields below.
+
+**The result of `patch_install`** has per update, besides `hresult`: `code`, the same number as people look it up
+(`"0xC19001E1"`, left out when there was no error); `ended_at`, when its installation ended by the device's clock; and
+`feature: true` for a new version of Windows. Such an update installs during the restart that follows, so `installed` only
+says that it is ready for that restart. Microsoft requires a commit right before it (`IUpdateInstaller4::Commit`), once
+only. The agent makes that call when it restarts the device itself, whether after `patch_install` or for a `reboot` job:
+right away when the restart is at most 5 minutes away, otherwise 5 minutes before it. A restart that someone starts at the
+device is not committed.
+
+**The `patches` inventory** has `booted_at`, when Windows last started, and `failures`: the updates in `missing` whose last
+installation failed, read from the System event log (provider `Microsoft-Windows-WindowsUpdateClient`, events 19, 20, and
+43, the last 60 days). That includes installations Windows started by itself, and those that failed during a restart.
+`failures` is left out when the log could not be read; an empty list means that none failed.
+
+```json
+{ "update_id": "…", "code": "0xC19001E1", "started_at": "2026-12-10T09:30:00Z", "failed_at": "2026-12-10T10:00:30Z",
+  "times": 3, "first_failed_at": "2026-12-03T10:02:00Z",
+  "evidence": { "free_bytes": 75161927680, "reboot_pending": true,
+    "service_off": { "at": "2026-12-10T10:00:21Z", "times": 84 }, "setup_result": "0xC1900101",
+    "setupdiag": { "rule": "DiskSpaceBlockInDownLevel", "failure": "…", "details": "…", "advice": "…" },
+    "blocking_apps": ["…"], "blocking_drivers": ["oem12.inf"], "hold": "…", "log": ["…"], "note": "…" } }
+```
+
+`started_at` is left out when Windows did not write down the start of that try. `times` counts the failures since the
+update was last installed. In `evidence`, what is not known or not the case is left out:
+
+| Key | What it is |
+|---|---|
+| `free_bytes`, `reboot_pending` | Free space on the Windows drive, and whether a restart was pending, when the agent first saw the failure |
+| `service_off` | The Windows Update service was set to disabled `at`, during the installation and at most a minute before the failure. `times` is how often in the 7 days up to the failure, as far as the log goes back |
+| `setup_result` | The code Windows Setup itself ended with |
+| `setupdiag` | What Microsoft's SetupDiag makes of Setup's logs |
+| `blocking_apps`, `blocking_drivers` | What Setup's compatibility report says keeps it from going on |
+| `hold` | Microsoft's safeguard hold for the version being installed |
+| `log` | The last errors in Setup's log, at most 8. They need not be the cause |
+| `note` | Why something could not be read |
+
+All but the first three are for a new version of Windows only. The agent collects the evidence once per failure and keeps it,
+since Windows deletes Setup's files; it uses only files that are newer than the start of that installation. When Setup left
+no SetupDiag result, the agent runs the `SetupDiag.exe` that Setup put in `C:\$WINDOWS.~BT\Sources` (`/NoTel`, so it sends
+nothing to Microsoft). It does so only when Microsoft signed that file and only administrators can change its folder, and never in safe mode.
+
+**`service_off`** comes from event 7040 of the Service Control Manager, in the same log. It says that the start type became
+"disabled", not who did it: usually a program, but a person can, too. `reset_update_files` only stops the service, which leaves
+no such event. It is left out when the log does not show it for certain:
+
+- The start of the installation (event 43) is not on record. The service may have been off already then, which is another problem.
+- The log no longer goes back to the failure's minute. When it goes back less than 7 days, `times` is too low.
+- The language of Windows is not English: Windows writes the start type in its own language, and the agent knows only the
+  English word.
+
+The server then explains the failure as if nothing had been found: `0xC19001E1` alone stays unknown.
+
+**`update_repair`** does one of these. None restarts the device, and it never runs at the same time as `patch_install`.
+
+- `reset_update_files`: stops Windows Update's services, renames `SoftwareDistribution\DataStore`,
+  `SoftwareDistribution\Download`, and `System32\catroot2` to `<name>.itkj-old`, and starts the services again. Windows makes
+  new folders and downloads what it needs again; the list of past updates in Windows' settings starts over. The old
+  downloads are deleted, the other two folders stay until the next reset. When a folder is in use, the renamed ones get
+  their names back and the job fails.
+- `repair_system_files`: `DISM /Online /Cleanup-Image /RestoreHealth`, then `sfc /scannow`.
+- `free_disk_space`: deletes files in `C:\Windows\Temp` that are older than a week, then
+  `DISM /Online /Cleanup-Image /StartComponentCleanup`, without `/ResetBase`, so installed updates can still be uninstalled.
+
+**What the agent leaves alone.** It never changes the start type of a Windows Update service and sets no Windows Update
+policy. Only `reset_update_files` stops those services, for as long as it runs; if the agent itself is stopped
+meanwhile, Windows starts them again when it needs them. With `patching.enabled` false the server starts no scans,
+installations, or repairs by itself; a technician still can. After an uninstall, the folders `reset_update_files` set
+aside stay, and so does what configurations changed (section 16.32). Of those, `compatibility_appraiser_off` can keep
+Windows from offering a new version, and a `registry` part may have written Windows Update policies: take such
+configurations off the device before the agent goes.
+
+A `repair` the agent does not know fails the job. What an error means, and which repair can help, is for the server to say
+(docs/api/rmm.md, "Windows updates that fail").
 
 ## 4. Policy config
 
@@ -1415,8 +1508,8 @@ The agent checks these once a minute and sends an `event` with `kind: "condition
 
 `itkj-agent run --safe` is for development on a machine you care about. In safe mode the agent refuses the
 job kinds `software_install`, `software_uninstall`, `software_upgrade`, `software_replace`, `patch_install`, `av_threat_action`,
-`av_enable`, `reboot`, `shutdown`, `process_kill`, `uninstall_agent`, `bitlocker_enable`, `bitlocker_resume`, and
-`library_fetch` with
+`av_enable`, `reboot`, `shutdown`, `process_kill`, `uninstall_agent`, `bitlocker_enable`, `bitlocker_resume`,
+`update_repair`, and `library_fetch` with
 `status: "failed", error: "refused: agent is in safe mode"`, never changes Defender preferences, and never
 touches the firewall. Scripts still run, as the user who started the agent, except scripts that name library files
 (section 15), which are refused the same way.

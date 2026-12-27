@@ -1,6 +1,7 @@
 // Row shapes returned by the RMM API (docs/api/rmm.md). Only the fields the pages use are typed.
 import type { AvPreferences, PolicyLock } from "@/lib/antivirus";
 import type { ReportState } from "@/lib/antivirusFacts";
+import type { FailureCause } from "./updateFailures";
 
 export type Volume = { name: string; label?: string | null; fs?: string | null; total: number; free: number };
 
@@ -137,6 +138,9 @@ export type DevicePatch = {
   optional?: boolean;
   new_version: string | null; size_bytes: number | null; released_at: string | null; status: string; decided_by: string | null;
   reboot_required: boolean; error: string | null; detected_at: string | null; installed_at: string | null;
+  /** Windows updates that fail: Windows' error code, and what it means (updateFailures.ts). */
+  failure_code?: string | null;
+  cause?: FailureCause;
   /** How many installs failed in a row (failedTriesNote). Servers before 0.1.16 leave it out. */
   failed_tries?: number;
   /** When the last install failed, and the earliest time an install window tries it again (null: the next one). Servers

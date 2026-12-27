@@ -140,6 +140,7 @@ pub const CAPABILITIES: &[&str] = &[
     crate::configs::CAPABILITY_BACKGROUND_ACTIVITY,
     crate::configs::CAPABILITY_REPORT,
     "bitlocker_resume",
+    "update_repair",
 ];
 
 /// Announced in `hello` besides [`CAPABILITIES`] when the agent can relay to the JIT module's broker
@@ -1366,6 +1367,7 @@ pub const SAFE_MODE_REFUSED_KINDS: &[&str] = &[
     "bitlocker_enable",
     "bitlocker_resume",
     "library_fetch",
+    "update_repair",
 ];
 
 /// Every job kind in section 3.
@@ -1390,6 +1392,7 @@ pub const JOB_KINDS: &[&str] = &[
     "bitlocker_enable",
     "bitlocker_resume",
     "library_fetch",
+    "update_repair",
 ];
 
 /// `Debug` names the variables but leaves out their values, which may be secrets.
@@ -1652,8 +1655,34 @@ pub struct PatchInstallResultItem {
     pub result: String,
     #[serde(default)]
     pub hresult: Option<i64>,
+    /// `hresult` as people look it up: `0xC19001E1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
     #[serde(default)]
     pub reboot_required: bool,
+    /// When the installation ended, by this device's clock (RFC 3339).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<String>,
+    /// A new version of Windows (a feature update), which installs during the restart.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub feature: bool,
+}
+
+/// What an `update_repair` job does. A repair this agent does not know fails the job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateRepair {
+    /// Sets Windows Update's own files aside, so it downloads updates again.
+    ResetUpdateFiles,
+    /// Has Windows repair its component store and system files.
+    RepairSystemFiles,
+    /// Deletes old temporary files and replaced Windows components.
+    FreeDiskSpace,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UpdateRepairPayload {
+    pub repair: UpdateRepair,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2378,7 +2407,7 @@ mod tests {
         assert_eq!(v["safe_mode"], true);
         assert_eq!(v["server_url"], "https://rmm.example.com");
         assert_eq!(v["capabilities"][0], "script");
-        assert_eq!(v["capabilities"].as_array().map(|a| a.len()), Some(58));
+        assert_eq!(v["capabilities"].as_array().map(|a| a.len()), Some(59));
         assert!(CAPABILITIES.contains(&"script_fields"));
         for c in crate::configs::CAPABILITIES_STAGE2.iter().chain(&crate::configs::CAPABILITIES_STAGE3) {
             assert!(CAPABILITIES.contains(&c), "{c}");
@@ -3416,12 +3445,39 @@ mod tests {
             update_id: "x".into(),
             result: "installed".into(),
             hresult: Some(0),
+            code: None,
             reboot_required: true,
+            ended_at: None,
+            feature: false,
         };
         assert_eq!(
             serde_json::to_value(&item).expect("item"),
             json!({"update_id": "x", "result": "installed", "hresult": 0, "reboot_required": true})
         );
+        let item = PatchInstallResultItem {
+            result: "failed".into(),
+            hresult: Some(-1047526943),
+            code: Some("0xC19001E1".into()),
+            reboot_required: false,
+            ended_at: Some("2026-12-27T02:50:00Z".into()),
+            feature: true,
+            ..item
+        };
+        assert_eq!(
+            serde_json::to_value(&item).expect("item"),
+            json!({"update_id": "x", "result": "failed", "hresult": -1047526943, "code": "0xC19001E1",
+                "reboot_required": false, "ended_at": "2026-12-27T02:50:00Z", "feature": true})
+        );
+
+        for (name, repair) in [
+            ("reset_update_files", UpdateRepair::ResetUpdateFiles),
+            ("repair_system_files", UpdateRepair::RepairSystemFiles),
+            ("free_disk_space", UpdateRepair::FreeDiskSpace),
+        ] {
+            let p: UpdateRepairPayload = serde_json::from_value(json!({ "repair": name })).expect("repair");
+            assert_eq!(p.repair, repair);
+        }
+        assert!(serde_json::from_value::<UpdateRepairPayload>(json!({ "repair": "format" })).is_err());
 
         let p: AvScanPayload =
             serde_json::from_value(json!({"scan_type": "custom", "path": "C:\\Users"})).expect("scan");
@@ -3465,9 +3521,9 @@ mod tests {
         for kind in SAFE_MODE_REFUSED_KINDS {
             assert!(JOB_KINDS.contains(kind), "{kind}");
         }
-        assert_eq!(SAFE_MODE_REFUSED_KINDS.len(), 14);
-        assert_eq!(JOB_KINDS.len(), 20);
-        assert!(SAFE_MODE_REFUSED_KINDS.contains(&"library_fetch"));
+        assert_eq!(SAFE_MODE_REFUSED_KINDS.len(), 15);
+        assert_eq!(JOB_KINDS.len(), 21);
+        assert!(SAFE_MODE_REFUSED_KINDS.contains(&"library_fetch") && SAFE_MODE_REFUSED_KINDS.contains(&"update_repair"));
     }
 
     #[test]

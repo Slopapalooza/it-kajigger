@@ -215,6 +215,26 @@ pub fn windows_folder() -> LocalPath {
     path::windows(&system())
 }
 
+/// Empties Windows' temporary folder by the rules of `files.empty`, except what is less than a week old, for the
+/// `update_repair` job. Returns how many items went, and their size.
+#[cfg(windows)]
+pub fn empty_windows_temp(_permit: &SystemChange) -> Result<(u64, u64), String> {
+    let path = windows_folder().child("Temp");
+    let p = EmptyParams {
+        path: path.display(),
+        older_than_hours: 7 * 24,
+        seen_at: kajigger_common::timefmt::now_rfc3339(),
+    };
+    let expect = Expect {
+        kind: Some("folder".into()),
+        ..Expect::default()
+    };
+    let job = jobs::Job::detached("files.empty", &path.display());
+    let deleted = &win::empty(&path, &p, &expect, &job).map_err(|e| e.text())?["deleted"];
+    let count = |key: &str| deleted[key].as_u64().unwrap_or_default();
+    Ok((count("files") + count("folders") + count("links"), count("bytes")))
+}
+
 /// Refuses deleting, moving, or renaming a folder that is kept where it is.
 pub fn not_kept(p: &LocalPath) -> Result<(), Problem> {
     match kept_why(p) {
