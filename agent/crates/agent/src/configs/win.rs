@@ -531,8 +531,11 @@ impl System for Windows {
         if r != 0 {
             return Err(WlanError::Other(io::Error::from_raw_os_error(r as i32).to_string()));
         }
+        if list.is_null() {
+            return Err(WlanError::Other("Windows returned no list of adapters".to_string()));
+        }
         let mut out = Vec::new();
-        // SAFETY: Windows returned a list of `dwNumberOfItems` entries.
+        // SAFETY: the list is not null, and Windows returned `dwNumberOfItems` entries in it.
         unsafe {
             let n = (*list).count as usize;
             let first = std::ptr::addr_of!((*list).items) as *const WlanInterfaceInfo;
