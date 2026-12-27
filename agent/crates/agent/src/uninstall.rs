@@ -22,6 +22,8 @@ pub struct Entry {
     pub quiet_uninstall: String,
     /// Who the program says made it.
     pub publisher: String,
+    /// The version it is listed with; may be empty.
+    pub version: String,
 }
 
 /// How an entry is removed.
@@ -166,6 +168,7 @@ fn search(matches: impl Fn(&str, &str, Option<&str>) -> bool) -> Vec<Entry> {
                 windows_installer: key.get_value::<u32, _>("WindowsInstaller").unwrap_or(0) == 1,
                 quiet_uninstall: text("QuietUninstallString"),
                 publisher: clean_text(&text("Publisher"), 256, false),
+                version,
             };
             if !out.contains(&entry) {
                 out.push(entry);
@@ -206,6 +209,7 @@ mod tests {
             windows_installer: msi,
             quiet_uninstall: quiet.into(),
             publisher: String::new(),
+            version: String::new(),
         }
     }
 

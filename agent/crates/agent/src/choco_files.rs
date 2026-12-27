@@ -1,10 +1,11 @@
 //! Packages that fail because of the file they install from, which the agent can put right:
 //!
 //! - **The download changed.** A package names the checksum of a file its publisher keeps replacing at one address
-//!   (Google Chrome: always the newest version). From the day of a new version until the package follows, every device
+//!   (Google Chrome: the current version). From the day of a new version until the package follows, every device
 //!   refuses the download. The agent accepts the file for what it is when the publisher signed it: a valid signature
 //!   of the organization the installed program names as its publisher. It then has Chocolatey run again with that
-//!   file's own checksum. It never switches checksums off.
+//!   file's own checksum. It never switches checksums off. The file is not always newer: publishers also go back, as
+//!   Google did in December 2026 from Chrome 160 to 159. One older than the program on the device is not installed.
 //! - **The script names a file that is not there.** A package brings its installer (MSI) under another name than its
 //!   script uses, and Windows Installer ends with 1619. The agent installs the one MSI the package brings, with the
 //!   options the script gave.
@@ -17,6 +18,7 @@ use anyhow::{bail, Context, Result};
 
 use crate::choco;
 use crate::choco_apps;
+use crate::installer_version;
 use crate::proc::Command;
 use crate::safety::SystemChange;
 use crate::uninstall;
@@ -111,28 +113,76 @@ fn signer(status: &str, subject: &str, expected: &[String]) -> Result<String, St
     ))
 }
 
-/// The publishers of the programs `package` installed on this device, and of [`SIGNERS`].
-fn publishers(root: &Path, package: &str, installed: Option<&str>) -> Vec<String> {
+/// The programs `package` installed on this device, as they are listed now.
+fn programs(root: &Path, package: &str, installed: Option<&str>) -> Vec<uninstall::Entry> {
+    installed
+        .map(|v| choco_apps::programs_of(root, package, v))
+        .unwrap_or_default()
+        .iter()
+        .flat_map(|p| uninstall::find_key(&p.key, &p.name))
+        // A user can write their own list of programs, and any publisher into it.
+        .filter(|e| !e.per_user)
+        .collect()
+}
+
+/// The publishers of `programs`, and of [`SIGNERS`].
+fn publishers(package: &str, programs: &[uninstall::Entry]) -> Vec<String> {
     let mut out: Vec<String> = SIGNERS
         .iter()
         .filter(|(id, _)| id.eq_ignore_ascii_case(package))
         .map(|(_, name)| name.to_string())
         .collect();
-    let programs = installed
-        .map(|v| choco_apps::programs_of(root, package, v))
-        .unwrap_or_default();
-    for program in programs {
-        // A user can write their own list of programs, and any publisher into it.
-        for entry in uninstall::find_key(&program.key, &program.name)
-            .into_iter()
-            .filter(|e| !e.per_user)
-        {
-            if !plain_name(&entry.publisher).is_empty() && !out.contains(&entry.publisher) {
-                out.push(entry.publisher);
-            }
+    for entry in programs {
+        if !plain_name(&entry.publisher).is_empty() && !out.contains(&entry.publisher) {
+            out.push(entry.publisher.clone());
         }
     }
     out
+}
+
+/// Why a changed download is not used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refused {
+    /// To follow "and".
+    Why(String),
+    /// It holds an older version than the device has.
+    Older { file: String, here: String },
+}
+
+impl From<String> for Refused {
+    fn from(why: String) -> Self {
+        Refused::Why(why)
+    }
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Refused::Why(why) => write!(
+                f,
+                "the file it downloads has changed since the package was made, and {why}. This usually means a newer version \
+                 is out and the package has not followed yet: the update works again once it has"
+            ),
+            Refused::Older { file, here } => write!(
+                f,
+                "its publisher now offers an older version ({file}) than this device has ({here}), so there is nothing to \
+                 update to. Nothing was changed. The update works again once the publisher offers a newer version"
+            ),
+        }
+    }
+}
+
+/// Refuses a file with an older version than one of those on the device. A version that is not known, or cannot be
+/// compared, does not count.
+fn not_older(file: Option<String>, here: &[String]) -> Result<(), Refused> {
+    let Some(file) = file else { return Ok(()) };
+    match here.iter().find(|h| installer_version::older(&file, h) == Some(true)) {
+        Some(here) => Err(Refused::Older {
+            file,
+            here: here.clone(),
+        }),
+        None => Ok(()),
+    }
 }
 
 /// A changed download the agent accepts.
@@ -141,19 +191,20 @@ pub struct Accepted {
     pub sha256: String,
 }
 
-/// Looks at a changed download: `Err` says why it is not used, to follow "and".
+/// Looks at a changed download: `Err` says why it is not used.
 pub async fn accept(
     changed: &Changed,
     root: &Path,
     package: &str,
     installed: Option<String>,
-) -> Result<Accepted, String> {
-    let cache = crate::systemp::choco_cache().ok_or("it is not in the agent's own folder")?;
+) -> Result<Accepted, Refused> {
+    let elsewhere = || "it is not in the agent's own folder".to_string();
+    let cache = crate::systemp::choco_cache().ok_or_else(elsewhere)?;
     if !is_in(&changed.file, &cache) {
-        return Err("it is not in the agent's own folder".to_string());
+        return Err(elsewhere().into());
     }
     if !changed.url.to_ascii_lowercase().starts_with("https://") {
-        return Err("it did not come over a secure connection (https)".to_string());
+        return Err("it did not come over a secure connection (https)".to_string().into());
     }
     // Nobody but SYSTEM and administrators can change it between the check and its use.
     let file = crate::platform::trusted_program_path(&changed.file).map_err(|e| format!("it cannot be used: {e}"))?;
@@ -162,8 +213,14 @@ pub async fn accept(
         .map_err(|e| format!("its signature could not be checked: {e:#}"))?;
     let (root, package) = (root.to_path_buf(), package.to_string());
     let looked = tokio::task::spawn_blocking(move || {
-        let expected = publishers(&root, &package, installed.as_deref());
-        let by = signer(&signature.status, &signature.subject, &expected)?;
+        let programs = programs(&root, &package, installed.as_deref());
+        let by = signer(&signature.status, &signature.subject, &publishers(&package, &programs))?;
+        let here: Vec<String> = if installer_version::is_chrome(&package) {
+            installer_version::chrome_here().into_iter().collect()
+        } else {
+            programs.into_iter().map(|p| p.version).collect()
+        };
+        not_older(installer_version::of_file(&file, &package), &here)?;
         let sha256 = sha256_of(&file).map_err(|e| format!("it could not be read: {e}"))?;
         Ok(Accepted { signer: by, sha256 })
     });
@@ -408,6 +465,31 @@ mod tests {
             let got = signer(status, subject, expected).unwrap_err();
             assert!(got.contains(why), "{status} {subject}: {got}");
         }
+    }
+
+    #[test]
+    fn an_older_file_does_not_replace_a_newer_program() {
+        let here = |v: &[&str]| v.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        let file = |v: &str| Some(v.to_string());
+        let refused = not_older(file("159.0.8154.113"), &here(&["160.0.8195.19"])).unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "its publisher now offers an older version (159.0.8154.113) than this device has (160.0.8195.19), so there is \
+             nothing to update to. Nothing was changed. The update works again once the publisher offers a newer version"
+        );
+        assert!(not_older(file("5.1"), &here(&["", "5.2"])).is_err());
+        for (new, old) in [
+            (file("160.0.8195.45"), &["160.0.8195.19"][..]),
+            (file("160.0.8195.19"), &["160.0.8195.19"][..]),
+            // Nothing there yet, or nothing to compare.
+            (file("159.0.8154.113"), &[][..]),
+            (file("5.1"), &["", "five"][..]),
+            (None, &["5.2"][..]),
+        ] {
+            assert_eq!(not_older(new.clone(), &here(old)), Ok(()), "{new:?} {old:?}");
+        }
+        let why = Refused::from("nobody signed the new file".to_string()).to_string();
+        assert!(why.contains("since the package was made, and nobody signed the new file. This usually"));
     }
 
     #[test]

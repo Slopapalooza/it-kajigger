@@ -23,6 +23,7 @@ mod enroll;
 mod ghost;
 mod idle;
 mod install;
+mod installer_version;
 mod inventory;
 mod jit;
 mod jobs;

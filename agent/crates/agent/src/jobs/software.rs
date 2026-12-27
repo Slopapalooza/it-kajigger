@@ -387,14 +387,7 @@ async fn fix_files(
             let found = match choco_files::accept(&changed, root, package, versions.installed.clone()).await {
                 Ok(f) => f,
                 Err(why) => {
-                    apps.package_problem(
-                        ctx,
-                        package,
-                        format!(
-                            "the file it downloads has changed since the package was made, and {why}. This usually means \
-                             a newer version is out and the package has not followed yet: the update works again once it has"
-                        ),
-                    );
+                    apps.package_problem(ctx, package, why.to_string());
                     continue;
                 }
             };

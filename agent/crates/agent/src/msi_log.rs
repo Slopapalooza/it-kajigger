@@ -108,6 +108,15 @@ fn is_numbered(message: &str) -> bool {
         .is_some_and(|w| (4..=5).contains(&w.len()) && w.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// `Error 1720` to `Error 1723`: a step of the package failed. Windows Installer does not know why.
+fn is_step_error(message: &str) -> bool {
+    is_numbered(message)
+        && message
+            .split_whitespace()
+            .nth(1)
+            .is_some_and(|w| ["1720", "1721", "1722", "1723"].contains(&w.trim_end_matches(['.', ':'])))
+}
+
 fn why(log: &str) -> Option<Why> {
     let lines: Vec<&str> = log.lines().map(str::trim_end).collect();
     // "MSI (s) (A8:3C) [10:20:30:400]: Product: Google Chrome -- Error 1722. ...": what a person would have been shown.
@@ -115,10 +124,11 @@ fn why(log: &str) -> Option<Why> {
         .iter()
         .filter_map(|l| Some(l.split_once("Product: ")?.1.split_once(" -- ")?.1.trim()))
         .collect();
-    let message = messages.iter().find(|m| is_numbered(m)).or_else(|| {
-        // Not the closing line, which only says that it failed.
-        messages.iter().find(|m| {
-            ![
+    let numbered = messages.iter().find(|m| is_numbered(m));
+    // The package's own words. Not the closing line, which only says that it failed.
+    let own = messages.iter().find(|m| {
+        !is_numbered(m)
+            && ![
                 "Installation ",
                 "Configuration ",
                 "Removal ",
@@ -127,8 +137,13 @@ fn why(log: &str) -> Option<Why> {
             ]
             .iter()
             .any(|w| m.starts_with(w))
-        })
     });
+    // Google's MSI starts Chrome's setup as a step, and logs what that said while Windows Installer undoes the rest.
+    let message = match numbered {
+        Some(m) if is_step_error(m) => own.or(numbered),
+        Some(_) => numbered,
+        None => own,
+    };
     // "CustomAction DoInstall returned actual error code -2147219198 (note this may not be ...)": its number says more
     // than the 1722 it becomes.
     let step = lines.iter().enumerate().find_map(|(i, l)| {
@@ -238,6 +253,31 @@ mod tests {
         assert_eq!(found.lines.len(), 3, "{:?}", found.lines);
         assert!(found.lines[2].starts_with("CustomAction DoInstall returned"));
         assert!(!format!("{found:?}").contains("secret"));
+    }
+
+    #[test]
+    fn the_packages_own_words_go_before_a_failed_step() {
+        // As Google's MSI logs it when the device has a newer Chrome.
+        let newer = |log: &str| {
+            log.replace("error code -2147219198", "error code 4").replace(
+                "Action ended 10:20:31",
+                "MSI (s) (A8:3C) [10:20:30:900]: Product: Google Chrome -- This computer already has a more recent version of \
+                 Google Chrome.\r\n\r\nAction ended 10:20:31",
+            )
+        };
+        assert_eq!(
+            why(&newer(LOG)).expect("a reason").reason,
+            "This computer already has a more recent version of Google Chrome (its step DoInstall ended with error 4)"
+        );
+        // Another error of Windows Installer's own says more than any other message.
+        let other = newer(LOG).replace(
+            "Error 1722. There is a problem with this Windows Installer package.",
+            "Error 1925. No rights.",
+        );
+        assert!(why(&other)
+            .expect("a reason")
+            .reason
+            .starts_with("Error 1925. No rights."));
     }
 
     #[test]
