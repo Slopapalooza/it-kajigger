@@ -164,6 +164,8 @@ func Mount(pub, priv chi.Router, a *app.App) {
 
 		// Patching, antivirus, software
 		r.Get("/patches", h(m.listPatches))
+		r.Get("/devices/{id}/update-failures", h(m.deviceUpdateFailures))
+		r.Post("/devices/{id}/update-repairs", h(m.repairUpdate))
 		r.Post("/patches/decide", h(m.decidePatches))
 		r.Get("/patch-rules", h(m.listPatchRules))
 		r.Post("/patch-rules", h(m.createPatchRule))

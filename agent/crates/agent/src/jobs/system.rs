@@ -186,6 +186,12 @@ pub async fn power(ctx: &JobCtx, permit: &SystemChange, reboot: bool) -> JobResu
     // The delay Windows is given, so the output, the event, and the result say what will actually happen.
     let delay_seconds = payload.delay_seconds.min(MAX_SHUTDOWN_DELAY);
     let args = shutdown_args(reboot, delay_seconds, &payload.message, payload.force);
+    let in_time = Duration::from_secs(delay_seconds.into());
+    if reboot {
+        if let Some(line) = crate::update_commit::before_restart(&ctx.core, permit, in_time).await {
+            ctx.reporter.line(&line);
+        }
+    }
     match schedule_power_instead(permit, args).await {
         Ok(replaced) => {
             let what = if reboot { "Restart" } else { "Shutdown" };
@@ -196,6 +202,7 @@ pub async fn power(ctx: &JobCtx, permit: &SystemChange, reboot: bool) -> JobResu
             ctx.reporter
                 .line(&format!("{what} scheduled in {delay_seconds} seconds."));
             if reboot {
+                crate::update_commit::restart_scheduled(&ctx.core, in_time);
                 report_reboot(&ctx.core, delay_seconds, "requested by a technician");
             }
             JobResult::done(Outcome::success().with_result(json!({ "delay_seconds": delay_seconds })))

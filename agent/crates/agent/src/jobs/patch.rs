@@ -70,7 +70,10 @@ pub fn summarize(
             update_id: id.clone(),
             result: "not_found".to_string(),
             hresult: None,
+            code: None,
             reboot_required: false,
+            ended_at: None,
+            feature: false,
         });
     }
     let failed = updates.iter().filter(|u| u.result == "failed").count();
@@ -119,10 +122,13 @@ async fn install_updates(ctx: &JobCtx, permit: &SystemChange, payload: &PatchIns
         Err(e) => return JobResult::failed(format!("{e:#}")),
     };
 
+    // Not while a repair sets Windows Update's files aside.
+    let busy = super::update_repair::alone(&ctx.reporter).await;
     let ended = match ctx.run_process(cmd).await {
         Ok(e) => e,
         Err(e) => return JobResult::failed(format!("could not start the update installer: {e}")),
     };
+    drop(busy);
     if ended != Ended::Exited(0) {
         let mut outcome = Outcome::from_ended(ended);
         if let Ended::Exited(_) = ended {
@@ -143,13 +149,21 @@ async fn install_updates(ctx: &JobCtx, permit: &SystemChange, payload: &PatchIns
     };
     let reboot_required = parsed.reboot_required || parsed.updates.iter().any(|u| u.reboot_required);
     let (updates, mut outcome) = summarize(parsed.updates, &rejected);
+    if updates.iter().any(|u| u.feature && u.result == "installed" && u.reboot_required) {
+        crate::update_commit::note_install(&ctx.core);
+    }
 
     let mut reboot_scheduled = false;
     if should_reboot(&payload.reboot, reboot_required) {
         let delay = payload.reboot.delay_minutes.min(7 * 24 * 60) * 60;
+        let in_time = std::time::Duration::from_secs(delay.into());
+        if let Some(line) = crate::update_commit::before_restart(&ctx.core, permit, in_time).await {
+            ctx.reporter.line(&line);
+        }
         match super::system::schedule_power(permit, true, delay, &payload.reboot.message, true).await {
             Ok(()) => {
                 reboot_scheduled = true;
+                crate::update_commit::restart_scheduled(&ctx.core, in_time);
                 ctx.reporter
                     .line(&format!("The device will restart in {} minutes.", delay / 60));
                 super::system::report_reboot(&ctx.core, delay, "updates were installed");
@@ -174,7 +188,10 @@ mod tests {
             update_id: id.into(),
             result: result.into(),
             hresult: Some(0),
+            code: None,
             reboot_required: false,
+            ended_at: None,
+            feature: false,
         }
     }
 

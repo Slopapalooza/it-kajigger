@@ -10,6 +10,7 @@ pub mod patch;
 pub mod script;
 pub mod software;
 pub mod system;
+pub mod update_repair;
 
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
@@ -251,6 +252,7 @@ async fn execute(ctx: &JobCtx, permit: &JobPermit) -> JobResult {
             "bitlocker_enable" => crate::bitlocker::enable::run(ctx, need_permit(permit)?).await,
             "bitlocker_resume" => crate::bitlocker::resume::run(ctx, need_permit(permit)?).await,
             "library_fetch" => crate::library::fetch_job(ctx, need_permit(permit)?).await,
+            "update_repair" => update_repair::run(ctx, need_permit(permit)?).await,
             _ => JobResult::failed(UNSUPPORTED_JOB_KIND),
         })
     };
@@ -456,6 +458,7 @@ mod tests {
                 "av_enable" => json!({"all": true}),
                 "reboot" | "shutdown" => json!({"delay_seconds": 0}),
                 "process_kill" => json!({"pid": 4}),
+                "update_repair" => json!({"repair": "reset_update_files"}),
                 _ => json!({}),
             };
             let frames = run(&core, job(i as u64 + 1, kind, payload)).await;

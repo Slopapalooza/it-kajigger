@@ -23,6 +23,7 @@ import { useDevice } from "./context";
 import { DesktopPreviewCard } from "./DesktopPreview";
 import { GuestLinksCard } from "../GuestLinks";
 import { RemoteSessionsCard } from "./RemoteSessions";
+import { failureRow, RepairButtons, useUpdateFailures } from "./UpdateFailures";
 import VolumesCard, { StopMonitoringDialog } from "./Volumes";
 import { DeviceBackupsCard } from "@/pages/backups";
 
@@ -54,6 +55,7 @@ function HealthIssues() {
   const [stopping, setStopping] = useState<string | null>(null);
   const alerts = useAll<Alert>("rmm-device-alerts", "/rmm/alerts", { device_id: device.id }, { refetchInterval: 15_000 });
   const configs = useDeviceConfigurations(device.id, device.os_family === "windows");
+  const updates = useUpdateFailures(device.id, device.os_family === "windows");
   const failedConfigs = (configs.data?.items ?? []).filter((c) => c.state === "failed");
   const open = alerts.data ?? [];
   // Conditions that normally raise their own alert are only listed separately when no such alert is open.
@@ -92,8 +94,17 @@ function HealthIssues() {
   if (device.active_threats > 0 && !covered.has("threat")) {
     rows.push(<IssueRow key="threats" icon={ShieldAlert} tone="red" title={plural(device.active_threats, "active threat")} detail="Antivirus found threats that have not been remediated." action={view("antivirus")} />);
   }
-  if (device.patches_failed > 0 && !covered.has("patch_failed")) {
-    rows.push(<IssueRow key="patches" icon={AlertOctagon} tone="red" title={`${plural(device.patches_failed, "update")} failed to install`} detail="The Patching tab shows the reason for each failure." action={view("patches", { status: "failed" })} />);
+  // Each failing Windows update with its cause and repair, also when an alert lists it: the alert has neither.
+  const failing = updates.data?.items ?? [];
+  for (const u of failing) {
+    rows.push(
+      <IssueRow key={`update-${u.id}`} icon={AlertOctagon} tone={u.status === "failed" ? "red" : "yellow"} {...failureRow(u)}
+        action={<div className="flex flex-wrap items-center justify-end gap-1.5"><RepairButtons update={u} data={updates.data!} />{view("patches", { status: u.status })}</div>} />,
+    );
+  }
+  const otherFailed = device.patches_failed - failing.filter((u) => u.status === "failed").length;
+  if (otherFailed > 0 && !covered.has("patch_failed")) {
+    rows.push(<IssueRow key="patches" icon={AlertOctagon} tone="red" title={`${plural(otherFailed, failing.length ? "other update" : "update")} failed to install`} detail="The Patching tab shows the reason for each failure." action={view("patches", { status: "failed" })} />);
   }
   if (failedConfigs.length > 0 && !covered.has("configuration")) {
     rows.push(
@@ -106,7 +117,9 @@ function HealthIssues() {
   if (device.reboot_pending && !covered.has("reboot_pending")) {
     rows.push(<IssueRow key="reboot" icon={RotateCw} tone="yellow" title="Restart pending" detail="Windows needs a restart to finish installing updates." action={restart} />);
   }
-  const count = rows.length + open.length;
+  // An update that an open alert lists too is one issue, not two.
+  const alerted = new Set(open.flatMap((a) => a.data?.updates ?? []).map((u) => u.id));
+  const count = rows.length + open.length - failing.filter((u) => alerted.has(u.id)).length;
   return (
     <Card title="Health issues" pad={false} actions={count > 0 ? <span className="rounded-full bg-red-50 px-2 py-0.5 text-[12px] font-semibold text-red-700 tabular-nums">{count}</span> : undefined}>
       {alerts.error ? <div className="p-4"><ErrorNote error={alerts.error} /></div> : alerts.isLoading ? <Loading /> : count === 0 ? (

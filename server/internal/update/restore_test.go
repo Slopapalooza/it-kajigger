@@ -57,7 +57,7 @@ var notLost = strings.Fields(`
 	accounting_payouts agent_releases agent_rollouts agent_update_attempts deploy_id_aliases email_inbound email_outbox
 	enrollment_claims jobs jit_attempts jit_blocked_digests jit_capability_history jit_decisions jit_events jit_halts jit_keys
 	jit_leases jit_qr_challenges jit_requests jit_technician_suspensions library_uploads portal_sessions portal_tokens
-	remote_guest_links remote_sessions remote_support_requests sessions software_icons
+	remote_guest_links remote_sessions remote_support_requests sessions software_icons update_repairs
 	acme_accounts tls_certificates tls_orders signing_certificates signing_list_keys signing_lists ghost_operations
 	ghost_workspaces
 	business_calendars canned_replies choco_catalog custom_fields device_folders enrollment_tokens folder_template folders

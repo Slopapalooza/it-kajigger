@@ -556,6 +556,8 @@ impl Configs {
             return;
         }
         let replaced = crate::jobs::system::replacements();
+        let in_time = Duration::from_secs(delay.into());
+        crate::update_commit::before_restart(core, &permit, in_time).await;
         if let Err(e) = schedule_restart(&permit, delay, &wait.message).await {
             log::warn!(target: "configs", "the restart for configurations could not be scheduled: {e}");
             self.mark_restart(None);
@@ -576,6 +578,7 @@ impl Configs {
                 }
             }
         }
+        crate::update_commit::restart_scheduled(core, in_time);
         log::info!(target: "configs", "a restart in {delay} seconds was scheduled for configuration parts {:?}", wait.item_ids);
         core.emit_event(Event::other(
             EventKind::RebootInitiated,

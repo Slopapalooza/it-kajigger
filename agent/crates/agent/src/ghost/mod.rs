@@ -13,7 +13,7 @@
 
 mod files;
 #[cfg(windows)]
-pub use files::nightly;
+pub use files::{empty_windows_temp, nightly};
 mod journal;
 mod ops;
 mod processes;

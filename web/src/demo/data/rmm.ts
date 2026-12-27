@@ -195,7 +195,7 @@ const policyDefs: PolicyDef[] = [
           drivers: "reject", definitions: "approve", tools: "manual", optional: "manual",
           critical: "approve", important: "manual", moderate: "manual", low: "manual", unspecified: "manual",
         },
-        defer_days: 0, reboot: { mode: "if_required", delay_minutes: 30, message: "Your computer will restart in 30 minutes to finish installing updates." },
+        defer_days: 0, auto_repair: true, reboot: { mode: "if_required", delay_minutes: 30, message: "Your computer will restart in 30 minutes to finish installing updates." },
       },
       third_party: { enabled: true, mode: "managed", schedule: { type: "weekly", days: [3], time: "12:00" }, exclude: [] },
       // Configurations (configurations.ts): browsers and taskbar for every client, the office Wi-Fi bundle for Bluewater only.
@@ -617,8 +617,8 @@ const KB = {
 // Agents report Windows Update's classification by these short keys.
 const agentCategory: Record<string, string> = { "Security Updates": "security", "Update Rollups": "rollup", "Definition Updates": "definition", Drivers: "driver", Updates: "update" };
 const osPatchFailures: Record<number, string> = {
-  [SRA_WS103.id]: "0x800f0922: The update could not be installed. The system reserved partition may be too small for this update.",
-  [HVD_WS101.id]: "0x80073712: A file Windows Update needs is missing or damaged. Run DISM /Online /Cleanup-Image /RestoreHealth, then scan again.",
+  [SRA_WS103.id]: "Installation failed (0x800F0922)",
+  [HVD_WS101.id]: "Installation failed (0x80073712)",
 };
 
 for (const d of devices) {
@@ -703,7 +703,36 @@ for (const d of devices) {
 /** The severity an update counts as (migration 0321): an unrated security update is important, a critical one critical. */
 export const ratedSeverity = (p: PatchRow) => (p.kind === "os" && p.severity === "unspecified" && (p.category === "security" ? "important" : p.category === "critical" && "critical")) || p.severity;
 
-const patchRow = (p: PatchRow) => ({ ...p, rated_severity: ratedSeverity(p), ...deviceRef(devById(p.device_id)!) });
+const failureCode = (p: PatchRow) => (p.status === "failed" && p.kind === "os" && /0x[0-9A-F]{8}/.exec(p.error ?? "")?.[0]) || "";
+const patchRow = (p: PatchRow) => ({
+  ...p, rated_severity: ratedSeverity(p), failure_code: failureCode(p) || null, cause: updateCauses[failureCode(p)], ...deviceRef(devById(p.device_id)!),
+});
+
+/** Causes of the failed Windows updates, in the server's words (server/internal/rmm/update_causes.go). */
+const updateCauses: Record<string, Record<string, unknown>> = {
+  "0x800F0922": {
+    key: "unknown", title: "This error code has more than one cause.", confidence: "unknown",
+    detail: "Microsoft names two: the device could not reach the update servers, or the system partition is too full.",
+    next: "Restart the device and try again. If it fails again, the details on the device's Patching tab can help to find out why.", repairs: ["restart"],
+  },
+  "0x80073712": { key: "component_store", title: "Windows' own files are damaged.", confidence: "likely", next: "Repair the system files, then try again.", repairs: ["repair_system_files"] },
+};
+
+function updateFailures(d: DemoDevice) {
+  const items = patches.filter((p) => p.device_id === d.id && p.status === "failed" && p.kind === "os").map((p) => {
+    const code = failureCode(p);
+    return {
+      id: p.id, update_id: p.update_id, kb: p.kb, title: p.title, status: p.status, error: p.error, code, failed_at: p.last_failed_at, times: p.failed_tries ?? 1, retry_after: p.retry_after,
+      cause: updateCauses[code]!, evidence: { free_bytes: d.metrics?.volumes[0]?.free }, repairs_did_not_help: false,
+      // The chronic one was reset by hand yesterday, which was not its problem.
+      repairs: d !== HVD_WS101 ? [] : [{
+        id: 1, update_id: p.update_id, title: p.title, repair: "reset_update_files", source: "manual", by: PRIYA.name, status: "success", job_id: null, install_job_id: null,
+        created_at: hoursAgo(16), finished_at: hoursAgo(15.9),
+      }],
+    };
+  });
+  return { items, total: items.length, repair_blocked: d.online ? "" : "The device is offline.", active_repair: null };
+}
 
 /** One row per update across devices, as the Patching page lists them. */
 function patchUpdates(rows: PatchRow[]) {
@@ -1978,6 +2007,8 @@ export function register() {
     return { items, total: items.length };
   });
   on("POST", "/rmm/devices/:id/custom-fields/:key/reveal", () => { throw unavailable("Showing secret fields"); });
+  get("/rmm/devices/:id/update-failures", (c) => updateFailures(find(devices, c.params.id!, "device")));
+  on("POST", "/rmm/devices/:id/update-repairs", () => { throw unavailable("Repairing Windows Update"); });
   // Ghost Shell (eligibility, workspaces, panels, and the terminal) lives in ghost.ts.
   on("POST", "/rmm/devices/:id/actions", (c) => { throw actionUnavailable(String(c.body?.action ?? "")); });
   on("POST", "/rmm/devices/:id/run", () => { throw unavailable("Running scripts"); });
