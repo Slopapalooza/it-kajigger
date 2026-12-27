@@ -45,6 +45,7 @@ pub const OPS: &[Op] = &[
     op("files.properties", "files", false),
     op("files.hash", "files", false),
     op("files.download", "files", false),
+    op("files.create_folder", "files", true),
     op("files.rename", "files", true),
     op("files.delete", "files", true),
     op("files.upload", "files", true),
@@ -174,6 +175,7 @@ mod tests {
         assert!(!lookup("registry.search_cancel").unwrap().change);
         assert!(lookup("files.upload").unwrap().change);
         assert!(!lookup("files.download").unwrap().change);
+        assert!(lookup("files.create_folder").unwrap().change);
         assert!(lookup("files.copy").unwrap().change);
         assert!(lookup("files.move").unwrap().change);
         assert!(!lookup("files.summary").unwrap().change);

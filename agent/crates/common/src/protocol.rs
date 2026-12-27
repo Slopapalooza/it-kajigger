@@ -96,6 +96,7 @@ pub const CAPABILITIES: &[&str] = &[
     "ghost_files_tree",
     "ghost_files_scan",
     "ghost_files_saved",
+    "ghost_files_create",
     "snmp_relay",
     "bitlocker_enable",
     "software_icons",
@@ -2377,7 +2378,7 @@ mod tests {
         assert_eq!(v["safe_mode"], true);
         assert_eq!(v["server_url"], "https://rmm.example.com");
         assert_eq!(v["capabilities"][0], "script");
-        assert_eq!(v["capabilities"].as_array().map(|a| a.len()), Some(57));
+        assert_eq!(v["capabilities"].as_array().map(|a| a.len()), Some(58));
         assert!(CAPABILITIES.contains(&"script_fields"));
         for c in crate::configs::CAPABILITIES_STAGE2.iter().chain(&crate::configs::CAPABILITIES_STAGE3) {
             assert!(CAPABILITIES.contains(&c), "{c}");
@@ -2393,6 +2394,7 @@ mod tests {
         assert!(CAPABILITIES.contains(&"ghost_files_tree"));
         assert!(CAPABILITIES.contains(&"ghost_files_scan"));
         assert!(CAPABILITIES.contains(&"ghost_files_saved"));
+        assert!(CAPABILITIES.contains(&"ghost_files_create"));
         assert!(CAPABILITIES.contains(&"ghost"));
         assert!(CAPABILITIES.contains(&"remote"));
         assert!(CAPABILITIES.contains(&"snmp_relay"));

@@ -72,7 +72,7 @@ The fake API lives in `web/src/demo/`:
 | `data/ghost-host.ts` | The pretend computer behind each device: services, processes, printers and queues, event logs |
 | `data/ghost-shell.ts` | The simulated terminal: line editing, the commands it knows, and their output, and the pretend disk it shares with the Files panel |
 | `data/ghost-registry.ts` | Ghost Shell Registry panel: the pretend registry, search, and changes to keys and values |
-| `data/ghost-files.ts` | Ghost Shell Files panel: browsing that disk, properties and hashes, downloads and uploads, copy, move, rename, edit, and delete, and removing user profiles |
+| `data/ghost-files.ts` | Ghost Shell Files panel: browsing that disk, properties and hashes, downloads and uploads, new folders and files, copy, move, rename, edit, and delete, and removing user profiles |
 | `data/ghost-disk.ts` | What fills the pretend drives: Windows, programs, user profiles, temporary files, recycle bins, and what each kind of server keeps |
 | `data/ghost-space.ts` | Ghost Shell Disk space: a scan of that disk, its results by folder, and emptying temporary folders and the recycle bin |
 | `data/psa.ts`, `data/billing.ts` | Tickets and replies, contacts, documentation, time, invoices, quotes, and agreements |

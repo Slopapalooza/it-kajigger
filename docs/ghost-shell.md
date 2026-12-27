@@ -47,6 +47,8 @@ gates in "Order of work", F9 included.
   delete a folder with everything in it after holding the Delete button for two seconds; folder sizes on request; a
   text editor with highlighting for scripts, XML, JSON, INI, and other common types, which saves back only over the
   content it opened. Long copies, moves, and deletes show their progress and can be canceled.
+  Since 2026-12-27: new folders (needs an agent with the capability `ghost_files_create`) and new text files with any
+  extension or none, which open in the editor. Neither ever replaces an item. Not yet tested on a device.
 - **Disk space** (2026-12-26, needs an agent with the capability `ghost_files_scan`): what takes up the space on a
   drive or in a folder, folder by folder, with the largest files and the temporary folders and recycle bin that can be
   emptied (agent-protocol.md 11.4). It belongs to the Files panel, so the policy that allows Files allows it. Unit
@@ -156,7 +158,7 @@ through documented Windows interfaces, not GUI automation (spec 7).
 | Print Management | **Printers**: printers, queues and jobs, drivers, ports, sharing, the spooler's health, and each signed-in user's own printers | Print spooler API; a user's own printers through their tray helper | Pause, resume, cancel jobs, restart the spooler, print a test page, remove a printer (only printers the device lists; a name that is not one of them, such as a printer on another computer, is refused). On a user's own printer, job actions are made by their tray helper with their rights on the print server |
 | Task Manager | **Processes** (extends `list_processes`): tree, command line, owner, CPU, memory, handles | Toolhelp, process APIs | End a process or a tree |
 | Registry Editor | **Registry**: browse, search a key, values | Registry API | Write and delete with the value it expects to replace |
-| File Explorer | **Files**: browse, properties, hashes | File APIs with reparse-point checks | Staged upload, download, rename, delete |
+| File Explorer | **Files**: browse, properties, hashes | File APIs with reparse-point checks | Staged upload, download, new folder, new file, rename, delete |
 | Task Scheduler | **Scheduled tasks** | Task Scheduler COM interface | Run, end, enable, disable |
 | Device Manager | **Devices**: devices with problem codes, drivers, versions | Configuration Manager API | Enable, disable, rescan |
 | Local Users and Groups | **Local accounts** | Net user and group APIs | Reset a password, enable, disable, group membership |

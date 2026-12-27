@@ -397,6 +397,61 @@ fn uploads_move_into_place_only_as_expected() {
 }
 
 #[test]
+fn a_new_folder_never_takes_the_place_of_an_item() {
+    let s = Scratch::new("new-folder");
+    let v = win::new_folder(&s.local("Reports 2027")).unwrap();
+    assert_eq!((v["path"].as_str(), v["kind"].as_str()), (Some(s.text("Reports 2027").as_str()), Some("folder")));
+    assert!(s.path("Reports 2027").is_dir());
+    win::new_folder(&s.local(r"Reports 2027\Q1")).unwrap();
+    assert!(s.path(r"Reports 2027\Q1").is_dir());
+
+    // A name that is taken, by a folder or a file and in any case, is left as it is.
+    std::fs::write(s.path("notes.txt"), b"keep").unwrap();
+    for taken in ["Reports 2027", "REPORTS 2027", "notes.txt"] {
+        match win::new_folder(&s.local(taken)) {
+            Err(Problem::Failed(e)) => assert!(e.contains("already exists"), "{taken}: {e}"),
+            other => panic!("{taken}: {other:?}"),
+        }
+    }
+    assert!(s.path(r"Reports 2027\Q1").is_dir());
+    assert_eq!(std::fs::read(s.path("notes.txt")).unwrap(), b"keep");
+
+    // One folder at a time: the folder it goes into has to be there.
+    assert!(matches!(win::new_folder(&s.local(r"missing\x")), Err(Problem::Failed(_))));
+    assert!(!s.path("missing").exists());
+
+    // Names Windows would trip over, a drive, credential stores, and the way through a link are refused.
+    for bad in ["con", "LPT1.x", "a.", "a "] {
+        assert!(win::new_folder(&s.local("").child(bad)).is_err(), "{bad}");
+    }
+    assert!(win::new_folder(&LocalPath::root('C')).is_err());
+    assert!(matches!(win::new_folder(&s.local("NTDS")), Err(Problem::Refused(_))));
+    std::fs::create_dir(s.path("target")).unwrap();
+    junction(&s.path("j"), &s.path("target"));
+    assert!(matches!(win::new_folder(&s.local(r"j\x")), Err(Problem::Refused(_))));
+    assert!(!s.path(r"target\x").exists());
+}
+
+#[test]
+fn an_empty_file_is_made_from_an_empty_upload() {
+    let s = Scratch::new("new-file");
+    let staging = s.path("staging");
+    let absent = Expect {
+        exists: Some(false),
+        ..Expect::default()
+    };
+    // With an extension, another one, or none.
+    for (i, name) in ["notes.txt", "settings.json", "hosts"].into_iter().enumerate() {
+        let id = format!("new-{i}");
+        transfer::testing::stage(&staging, 9, &id, b"");
+        let staged = transfer::take_staged(9, &id).unwrap();
+        let v = win::place(&staged, &s.local(name), &absent, &id).unwrap();
+        assert_eq!((v["size"].as_u64(), v["replaced"].as_bool()), (Some(0), Some(false)));
+        assert_eq!(std::fs::metadata(s.path(name)).unwrap().len(), 0, "{name}");
+    }
+}
+
+#[test]
 fn transfers_have_a_size_limit() {
     assert!(transfer::upload_limit(MAX_TRANSFER_BYTES).is_ok());
     assert!(transfer::upload_limit(MAX_TRANSFER_BYTES + 1).unwrap_err().contains("256 MiB"));

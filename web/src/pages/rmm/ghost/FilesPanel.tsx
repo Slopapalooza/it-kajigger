@@ -4,7 +4,7 @@
 // together, copied or cut and pasted elsewhere on the device, and text files open in an editor.
 import { useQueryClient } from "@tanstack/react-query";
 import {
-  ArrowDown, ArrowUp, ChartPie, ChevronDown, ChevronRight, ClipboardPaste, Cloud, Copy, Download, File as FileIcon, FileText, Fingerprint, Folder, FolderUp,
+  ArrowDown, ArrowUp, ChartPie, ChevronDown, ChevronRight, ClipboardPaste, Cloud, Copy, Download, File as FileIcon, FilePlus, FileText, Fingerprint, Folder, FolderPlus, FolderUp,
   HardDrive, Info, Link2, Lock, Pencil, RefreshCcw, Ruler, Scissors, ShieldCheck, Trash2, TriangleAlert, Upload, UserX, X,
 } from "lucide-react";
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
@@ -23,6 +23,7 @@ import {
 } from "./files/common";
 import { DeleteDialog } from "./files/DeleteDialog";
 import { JobsStrip, useFileJobs } from "./files/jobs";
+import { NewItemDialog } from "./files/NewItemDialog";
 import { PasteDialog } from "./files/PasteDialog";
 import { ProfileLine, RemoveProfileDialog } from "./files/profiles";
 import { isTextName } from "./files/text";
@@ -68,12 +69,15 @@ export default function FilesPanel({ ws }: { ws: Workspace }) {
   const canChange = ws.write.includes("files");
   // Copies, moves, whole-folder deletes, and folder sizes need an agent with them (ghost_files_tree).
   const tree = ws.files_tree_supported !== false;
+  // Offline, nobody knows what the agent can do; the change itself then says that the device is offline.
+  const canMakeFolder = ws.files_create_supported !== false || !ws.online;
   const newer = " (needs a newer agent)";
   const [transfers, setTransfers] = useState<Transfer[]>([]);
   const [shown, setShown] = useState<FileItem | null>(null);
   const [change, setChange] = useState<ChangeRequest | null>(null);
   const [renaming, setRenaming] = useState<FileItem | null>(null);
   const [uploading, setUploading] = useState(false);
+  const [creating, setCreating] = useState<"file" | "folder" | null>(null);
   const [editing, setEditing] = useState<FileItem | null>(null);
   const [deleting, setDeleting] = useState<FileItem[] | null>(null);
   const [removing, setRemoving] = useState<FileItem | null>(null);
@@ -162,7 +166,7 @@ export default function FilesPanel({ ws }: { ws: Workspace }) {
       <Card pad={false} className="overflow-hidden">
         <PathBar path={path} onGo={go} />
         {path ? (
-          <FolderView ws={ws} path={path} onGo={go} onOpen={open} actions={actions} onUpload={canChange ? () => setUploading(true) : undefined} onSpace={space}
+          <FolderView ws={ws} path={path} onGo={go} onOpen={open} actions={actions} onUpload={canChange ? () => setUploading(true) : undefined} onNew={canChange ? setCreating : undefined} canMakeFolder={canMakeFolder} onSpace={space}
             onRemoveProfile={canChange ? setRemoving : undefined} selected={selected} onSelected={setSelected} clip={tree ? clip : null} canChange={canChange} onPaste={() => setPasting(true)}
             selectionBar={items.length > 0 && (
               <div className="flex min-h-[53px] flex-wrap items-center gap-2 border-b border-brand-100 bg-brand-50/60 px-3 py-2.5 text-[13px]">
@@ -184,6 +188,7 @@ export default function FilesPanel({ ws }: { ws: Workspace }) {
       {shown && <PropertiesDrawer ws={ws} item={shown} canSize={tree} onClose={() => setShown(null)} onDownload={download} onEdit={(it) => { setShown(null); setEditing(it); }} />}
       {renaming && <RenameDialog ws={ws} item={renaming} onClose={() => setRenaming(null)} />}
       {uploading && path && <UploadDialog ws={ws} folder={path} onClose={() => setUploading(false)} />}
+      {creating && path && <NewItemDialog ws={ws} folder={path} kind={creating} onClose={() => setCreating(null)} onCreated={(it) => { if (!it.folder) setEditing(it); }} />}
       {editing && <TextEditor ws={ws} item={editing} canEdit={canChange} onClose={() => setEditing(null)} onDownload={download} />}
       {deleting && <DeleteDialog ws={ws} items={deleting} jobs={jobs.data ?? []} onWorking={onWorking} onClose={() => { setDeleting(null); setSelected(new Map()); }} />}
       {removing && <RemoveProfileDialog ws={ws} it={removing} jobs={jobs.data ?? []} onWorking={onWorking} onClose={() => setRemoving(null)} />}
@@ -289,8 +294,8 @@ function DrivesView({ ws, onGo, onSpace }: { ws: Workspace; onGo: (p: string) =>
   );
 }
 
-function FolderView({ ws, path, onGo, onOpen, actions, onUpload, onSpace, onRemoveProfile, selected, onSelected, clip, canChange, onPaste, selectionBar }: {
-  ws: Workspace; path: string; onGo: (p: string | null) => void; onOpen: (it: FileItem) => void; actions: (it: FileItem) => MenuItem[]; onUpload?: () => void; onSpace?: (p: string) => void;
+function FolderView({ ws, path, onGo, onOpen, actions, onUpload, onNew, canMakeFolder, onSpace, onRemoveProfile, selected, onSelected, clip, canChange, onPaste, selectionBar }: {
+  ws: Workspace; path: string; onGo: (p: string | null) => void; onOpen: (it: FileItem) => void; actions: (it: FileItem) => MenuItem[]; onUpload?: () => void; onNew?: (kind: "file" | "folder") => void; canMakeFolder: boolean; onSpace?: (p: string) => void;
   onRemoveProfile?: (it: FileItem) => void; selected: Selection; onSelected: (s: Selection) => void; clip: Clip | null; canChange: boolean; onPaste: () => void; selectionBar: ReactNode;
 }) {
   const [sort, setSort] = useState<Sort>("name");
@@ -350,6 +355,10 @@ function FolderView({ ws, path, onGo, onOpen, actions, onUpload, onSpace, onRemo
       {selectionBar || <div className="flex min-h-[53px] flex-wrap items-center gap-2 border-b border-ink-100 px-3 py-2.5">
         <SearchInput value={filter} onChange={setFilter} placeholder="Find in this folder" />
         <Button size="sm" icon={RefreshCcw} loading={list.isFetching} onClick={() => void list.refetch()}>Refresh</Button>
+        {onNew && (canMakeFolder
+          ? <Button size="sm" icon={FolderPlus} disabled={!data || !!data.protected} onClick={() => onNew("folder")}>New folder</Button>
+          : <Tooltip content="Needs a newer agent on this device"><span tabIndex={0} className="inline-flex cursor-not-allowed"><Button size="sm" icon={FolderPlus} disabled className="pointer-events-none">New folder</Button></span></Tooltip>)}
+        {onNew && <Button size="sm" icon={FilePlus} disabled={!data || !!data.protected} onClick={() => onNew("file")}>New text file</Button>}
         {onUpload && <Button size="sm" icon={Upload} disabled={!data || !!data.protected} onClick={onUpload}>Upload</Button>}
         {onSpace && <Button size="sm" icon={ChartPie} disabled={!data} onClick={() => onSpace(path)}>What uses the space here</Button>}
         {clip && canChange && (

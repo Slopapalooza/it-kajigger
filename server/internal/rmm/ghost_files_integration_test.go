@@ -103,7 +103,7 @@ func TestGhostFileTransfers(t *testing.T) {
 	asJSON := func(v any) io.Reader { raw, _ := json.Marshal(v); return bytes.NewReader(raw) }
 
 	c := &agentConn{deviceID: deviceID, clientID: clientID, approved: true, version: "0.1.32",
-		caps: map[string]bool{"ghost": true, ghostFilesCap: true, ghostFilesTreeCap: true, ghostFilesScanCap: true},
+		caps: map[string]bool{"ghost": true, ghostFilesCap: true, ghostFilesTreeCap: true, ghostFilesScanCap: true, ghostFilesCreateCap: true},
 		send: make(chan []byte, 256), done: make(chan struct{})}
 	m.hub.add(c)
 	// next waits for the next frame of a type pushed to the agent.
@@ -412,6 +412,46 @@ func TestGhostFileTransfers(t *testing.T) {
 	answer(f, "ok", map[string]any{"path": `C:\Tools\empty.txt`, "size": 0, "sha256": sum(nil), "replaced": false})
 	if rec := <-put; rec.Code != 200 || !strings.Contains(rec.Body.String(), `"ok"`) {
 		t.Errorf("an empty upload: %d %s", rec.Code, rec.Body)
+	}
+
+	// A new file is an empty upload that replaces nothing, recorded as what it is.
+	for _, bad := range []map[string]any{
+		{"path": `C:\Tools\hosts`, "size": 3, "expect": map[string]any{"exists": false}, "purpose": "create"},
+		{"path": `C:\Tools\hosts`, "size": 0, "expect": map[string]any{"kind": "file"}, "purpose": "create"},
+		{"path": `C:\`, "size": 0, "expect": map[string]any{"exists": false}, "purpose": "create"},
+	} {
+		if st, res := call("POST", base+"/files/uploads", bad); st != 400 {
+			t.Errorf("a new file as %v: %d %v", bad, st, res)
+		}
+	}
+	done = async("POST", base+"/files/uploads", asJSON(map[string]any{"path": `C:\Tools\hosts`, "size": 0,
+		"expect": map[string]any{"exists": false}, "purpose": "create"}))
+	f = next("ghost_file")
+	tid, _ = f["transfer_id"].(string)
+	out(tid, map[string]any{"state": "staged", "size": 0, "sha256": sum(nil)})
+	<-done
+	put = async("PUT", fmt.Sprintf("%s/files/uploads/%s", base, tid), bytes.NewReader(nil))
+	f = next("ghost_call")
+	if f["operation"] != "files.upload" || !strings.Contains(fmt.Sprint(f["expect"]), "exists:false") {
+		t.Errorf("new file frame: %v", f)
+	}
+	answer(f, "ok", map[string]any{"path": `C:\Tools\hosts`, "size": 0, "sha256": sum(nil), "replaced": false})
+	if rec := <-put; rec.Code != 200 || !audited("ghost_change", `Create empty file C:\Tools\hosts`) {
+		t.Errorf("a new file must be recorded as one: %d %s", rec.Code, rec.Body)
+	}
+
+	// A new folder is a recorded change.
+	if st, res := call("POST", base+"/call", map[string]any{"operation": "files.create_folder", "params": map[string]any{"path": `C:\`}}); st != 400 {
+		t.Errorf("a new folder without a name: %d %v", st, res)
+	}
+	done = async("POST", base+"/call", asJSON(map[string]any{"operation": "files.create_folder", "params": map[string]any{"path": `C:\Tools\Logs`}}))
+	f = next("ghost_call")
+	if f["operation"] != "files.create_folder" || f["op_id"] == nil {
+		t.Errorf("new folder frame: %v", f)
+	}
+	answer(f, "ok", map[string]any{"path": `C:\Tools\Logs`, "kind": "folder"})
+	if rec := <-done; rec.Code != 200 || !audited("ghost_change", `Create folder C:\Tools\Logs`) {
+		t.Errorf("a new folder must be recorded: %d %s", rec.Code, rec.Body)
 	}
 
 	// Copies, moves, and cancels are checked like every path before they reach the agent.

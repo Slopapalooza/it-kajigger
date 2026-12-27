@@ -49,6 +49,7 @@ func TestDescribeFileChange(t *testing.T) {
 		params, expect map[string]any
 		want           string
 	}{
+		{"files.create_folder", map[string]any{"path": `C:\Data\Reports 2027`}, nil, `Create folder C:\Data\Reports 2027`},
 		{"files.rename", map[string]any{"path": `C:\a.txt`, "new_name": "b.txt"}, nil, `Rename C:\a.txt to b.txt`},
 		{"files.delete", map[string]any{"path": `C:\a.txt`}, map[string]any{"kind": "file"}, `Delete C:\a.txt`},
 		{"files.delete", map[string]any{"path": `C:\Old`}, map[string]any{"kind": "folder"}, `Delete folder C:\Old`},
@@ -93,7 +94,7 @@ func TestFilesOpsAreFiled(t *testing.T) {
 			t.Errorf("%s must be a read of the files panel", name)
 		}
 	}
-	for _, name := range []string{"files.rename", "files.delete", "files.upload", "files.copy", "files.move", "files.empty",
+	for _, name := range []string{"files.create_folder", "files.rename", "files.delete", "files.upload", "files.copy", "files.move", "files.empty",
 		"files.remove_profile"} {
 		if op, ok := ghostOps[name]; !ok || !op.change || op.panel != "files" {
 			t.Errorf("%s must be a change of the files panel", name)
@@ -233,6 +234,22 @@ func TestWholeFolderOperationsNeedTheirCapability(t *testing.T) {
 	}
 }
 
+func TestNewFoldersNeedTheirCapability(t *testing.T) {
+	old := map[string]bool{ghostFilesCap: true, ghostFilesTreeCap: true, ghostFilesScanCap: true, ghostFilesSavedCap: true}
+	var he *httpx.Error
+	if err := filesAgentCan(old, "files.create_folder", false); !errors.As(err, &he) || he.Code != "AgentTooOld" || !strings.Contains(he.Message, "newer agent") {
+		t.Errorf("files.create_folder on an agent without ghost_files_create: %v", err)
+	}
+	if err := filesAgentCan(map[string]bool{ghostFilesCap: true, ghostFilesCreateCap: true}, "files.create_folder", false); err != nil {
+		t.Errorf("files.create_folder on an agent with ghost_files_create: %v", err)
+	}
+	for p, want := range map[string]bool{`C:\`: true, `c:/`: true, `C:\\`: true, `C:\Data`: false, `C:\Data\`: false} {
+		if isDriveRoot(p) != want {
+			t.Errorf("%q: a drive's root is %v", p, !want)
+		}
+	}
+}
+
 func TestDiskSpaceOperationsNeedTheirCapability(t *testing.T) {
 	old := map[string]bool{ghostFilesCap: true, ghostFilesTreeCap: true}
 	scans := map[string]bool{ghostFilesCap: true, ghostFilesTreeCap: true, ghostFilesScanCap: true}
@@ -267,15 +284,18 @@ func TestDiskSpaceOperationsNeedTheirCapability(t *testing.T) {
 	}
 }
 
-func TestWorkspaceSaysWhetherTheAgentScans(t *testing.T) {
+func TestWorkspaceSaysWhatTheAgentCanDo(t *testing.T) {
 	m := &module{hub: newHub()}
 	m.hub.add(&agentConn{deviceID: 1, caps: map[string]bool{ghostFilesCap: true, ghostFilesTreeCap: true}})
-	m.hub.add(&agentConn{deviceID: 2, caps: map[string]bool{ghostFilesCap: true, ghostFilesTreeCap: true, ghostFilesScanCap: true}})
+	m.hub.add(&agentConn{deviceID: 2, caps: map[string]bool{ghostFilesCap: true, ghostFilesTreeCap: true, ghostFilesScanCap: true, ghostFilesCreateCap: true}})
 	for deviceID, want := range map[int64]bool{1: false, 2: true, 3: false} { // 3 is offline
 		row := map[string]any{"device_id": deviceID}
 		m.decorateWorkspace(row, nil)
 		if row["files_scan_supported"] != want {
 			t.Errorf("device %d: files_scan_supported is %v", deviceID, row["files_scan_supported"])
+		}
+		if row["files_create_supported"] != want {
+			t.Errorf("device %d: files_create_supported is %v", deviceID, row["files_create_supported"])
 		}
 	}
 }

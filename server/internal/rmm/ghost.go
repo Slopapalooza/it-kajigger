@@ -81,6 +81,7 @@ var ghostOps = map[string]struct {
 	"files.properties":         {"files", false},
 	"files.hash":               {"files", false},
 	"files.download":           {"files", false},
+	"files.create_folder":      {"files", true},
 	"files.rename":             {"files", true},
 	"files.delete":             {"files", true},
 	"files.upload":             {"files", true},
@@ -478,6 +479,8 @@ func (m *module) decorateWorkspace(row map[string]any, viewer *auth.User) {
 	row["files_tree_supported"] = c != nil && c.caps[ghostFilesTreeCap]
 	// Whether it can measure disk space, empty temporary folders, and remove user profiles (after 0.1.47).
 	row["files_scan_supported"] = c != nil && c.caps[ghostFilesScanCap]
+	// Whether it can make a new folder (after 0.1.49). A new file is an upload, which every agent with the panel takes.
+	row["files_create_supported"] = c != nil && c.caps[ghostFilesCreateCap]
 	if uid, ok := row["user_id"].(int64); ok && viewer != nil {
 		row["is_mine"] = uid == viewer.ID
 	}

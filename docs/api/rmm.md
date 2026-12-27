@@ -1707,7 +1707,7 @@ by default, and a policy that names its panels gained it when its server first s
 in `docs/ghost-shell.md`).
 
 Browsing and changes go through `POST /rmm/ghost/{wid}/call` like every panel: `files.drives`, `files.list`,
-`files.properties`, `files.hash`, `files.summary`, `files.rename`, `files.delete` (with `recursive` for a folder and
+`files.properties`, `files.hash`, `files.summary`, `files.create_folder`, `files.rename`, `files.delete` (with `recursive` for a folder and
 everything in it), `files.copy`, `files.move`, and, for copies, moves, and whole-folder deletes that are still
 running, `files.jobs` and `files.cancel`, with the parameters and results of protocol section 11.2. The server refuses
 a `path` or `to` that is not on a drive letter (`\\server\share`, `\\?\`, a relative path) with 400
@@ -1717,6 +1717,8 @@ a `files.cancel` without a valid `op_id`. It waits up to five minutes for `files
 `running`, and the outcome appears in `GET /rmm/ghost/{wid}/operations` when the device sends it. A recursive delete is
 recorded with the counts it was confirmed with (`Delete folder C:\Old and everything in it (3 files, 1 folders, 0
 links, 12 bytes)`). `files.download` and `files.upload` are refused there: they use the routes below.
+`files.create_folder` needs an agent with the capability `ghost_files_create` (the workspace's
+`files_create_supported`) and answers 409 `AgentTooOld` on an older one.
 
 What takes up the space on a drive goes through `/call` too: `files.scan`, `files.scan_status`, `files.scan_list`,
 `files.scan_largest`, `files.scan_places`, `files.scan_cancel`, and the changes `files.empty` and
@@ -1737,7 +1739,7 @@ older agent `saved` is missing and `files.scan_open` answers 409 `AgentTooOld`. 
 |---|---|---|
 | POST | `/rmm/ghost/{wid}/files/downloads` | `{path, purpose?}`. `purpose: "view"` opens the file for the text editor: the same transfer, audited as `Opened <path> in the text editor (...)` rather than `Downloaded`. The agent opens the file, with every check of a content read, and holds it for a minute. -> `{status: "ok", transfer_id, path, name, size, modified, href, expires_in}`, or the agent's answer `{status: "refused" \| "failed", error}`. |
 | GET | `/rmm/ghost/{wid}/files/downloads/{tid}` | The `href` above, once, within a minute, by the same technician: the file as an attachment (`Content-Length`, `Cache-Control: no-store`). 410 `TransferGone` for a link that was used, expired, or is someone else's. An agent that cannot send the file answers 409 `TransferFailed` before any byte; a failure after the first byte cuts the connection, so the browser marks the file failed. Audited as `ghost_download` with the full SHA-256, or with how far it got. |
-| POST | `/rmm/ghost/{wid}/files/uploads` | `{path, size, expect, purpose?}`. `expect` is required: `{"exists": false}` for a new file, or `{kind, size, modified, sha256?}` of the file it replaces (protocol 11.4). `purpose: "edit"` saves the text editor's content over the file it opened: `expect.sha256` (the content it replaces) is then required (400 without it), and the change is recorded as `Save edits to <path> (<size> bytes, SHA-256 <new>; was <old>)`, so a file that changed on the device meanwhile is never overwritten (`stale`). 413 `TooLarge` over 256 MiB. The agent creates the staging file -> `{status: "ok", transfer_id, href, chunk_bytes}`, or `{status: "failed", error}`. |
+| POST | `/rmm/ghost/{wid}/files/uploads` | `{path, size, expect, purpose?}`. `expect` is required: `{"exists": false}` for a new file, or `{kind, size, modified, sha256?}` of the file it replaces (protocol 11.4). `purpose: "edit"` saves the text editor's content over the file it opened: `expect.sha256` (the content it replaces) is then required (400 without it), and the change is recorded as `Save edits to <path> (<size> bytes, SHA-256 <new>; was <old>)`, so a file that changed on the device meanwhile is never overwritten (`stale`). `purpose: "create"` makes a new, empty file: `size` must be 0 and `expect` `{"exists": false}` (400 otherwise), and the change is recorded as `Create empty file <path>`. 413 `TooLarge` over 256 MiB. The agent creates the staging file -> `{status: "ok", transfer_id, href, chunk_bytes}`, or `{status: "failed", error}`. |
 | PUT | `/rmm/ghost/{wid}/files/uploads/{tid}` | The file's bytes as the body, exactly `size` of them, within a minute of the POST. Streamed to the agent; the server and the agent each hash it, and the file moves into place only when both agree and the target is still as `expect` says. -> the change's answer as `/call` gives it: `{status, error, result, op_id}`, with `result` `{path, size, sha256, replaced, kept_old}`. Recorded in the workspace's changes and audited as `ghost_change` with the SHA-256 before it is sent. A body shorter or longer than `size`, or a stage that does not match, answers 409 `TransferFailed` and is audited as `ghost_upload`. |
 
 A technician has at most eight transfers open at once (409 `TooManyTransfers`). Closing, revoking, or the expiry
