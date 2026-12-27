@@ -685,14 +685,19 @@ impl Core {
         self.collect_and_send_with(section, true).await
     }
 
+    /// Keeps `section` from being collected until the guard is dropped, after a collection in progress.
+    pub async fn hold_inventory(&self, section: Section) -> tokio::sync::MutexGuard<'_, ()> {
+        let index = Section::ALL.iter().position(|s| *s == section).unwrap_or(0);
+        self.inventory_gates[index].lock().await
+    }
+
     /// [`Core::collect_and_send`]; without `third_party`, a patch scan looks for Windows updates only.
     pub async fn collect_and_send_with(&self, section: Section, third_party: bool) -> Result<Value> {
         // One collection per section at a time. Sections do not wait for
         // each other: the software list after an install must not sit behind
         // a Windows Update scan that takes minutes.
-        let index = Section::ALL.iter().position(|s| *s == section).unwrap_or(0);
-        let _gate = self.inventory_gates[index].lock().await;
-        let data =
+        let _gate = self.hold_inventory(section).await;
+        let mut data =
             if section == Section::Remote {
                 // Not a collector: the remote access manager knows what it did.
                 let report =
@@ -725,6 +730,9 @@ impl Core {
             };
         if section == Section::Encryption {
             self.bitlocker.note_inventory(&data);
+        }
+        if section == Section::Patches {
+            crate::update_failures::add_to(self, &mut data).await;
         }
         self.send_volatile(AgentMessage::Inventory(Inventory {
             section,

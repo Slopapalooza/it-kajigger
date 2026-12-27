@@ -137,6 +137,8 @@ rotates the device's local administrator password: "Local administrator password
 | GET | `/rmm/devices/{id}/software?q=` | One row per app (see Software inventory): `name, version, publisher, install_date, source (registry|choco|appx), package_id, size_bytes, icon_hash, managed, package_version, includes[], duplicates[{name, version}], also[{name, version}], replace` |
 | POST | `/rmm/devices/{id}/software/replace` | Needs `devices.run`. `{package, remove: [{name, version}]}` -> `{job_id, online}`: a `software_replace` job that removes the programs, then installs the package (again, when it is installed). See Software inventory |
 | POST | `/rmm/devices/{id}/software/failures/clear` | Needs `devices.run` or `devices.manage`. `{job_id}`: takes a failed install, uninstall, or replace off the Software tab and Software inventory. See Software inventory |
+| GET | `/rmm/devices/{id}/update-failures` | The device's failing Windows updates with their causes, what the device found, and the repairs so far. See "Windows updates that fail" |
+| POST | `/rmm/devices/{id}/update-repairs` | Needs `devices.run`. `{patch_id, repair, then_install?}` -> `{ok, job_id}`: repairs Windows Update on the device. See "Windows updates that fail" |
 | GET | `/rmm/devices/{id}/metrics?hours=24` | points `{ts, cpu, mem, disk, rx, tx}` (percentages; rx/tx in bits per second) |
 | GET | `/rmm/devices/{id}/threats` | see Threats |
 | GET | `/rmm/devices/{id}/policy` | `{policy_id, policy_name, config, policy_config, overrides, layers, sources, antivirus_turns_off, resolved}`: the merged effective policy (see Device folders); `policy_id`/`policy_name` name the strongest policy that applies (null when none does); `antivirus_turns_off` see below |
@@ -1290,7 +1292,7 @@ status, data, ticket_id, ticket_number, triggered_at, acknowledged_at, acknowled
 `GET /rmm/patches` filters `client_id, kind (os|software), status (comma list of pending,approved,rejected,installed,failed), severity (comma list, compared with `rated_severity`), q`. The highest `rated_severity` comes first.
 
 - Without `device_id`: one row per update: `kind, update_id, kb, title, severity (critical|important|moderate|low|unspecified), rated_severity, category, optional, new_version, released_at, devices, pending, approved, rejected, installed, failed, waiting, auto_approve_from, auto_approve_until`, and for third-party updates `icon_hash` (the icon of the installed program whose name starts with the update's title, on the devices listed) when a device reported one.
-- With `device_id` (or `update_id` to list the devices needing one update): `id, device_id, device_name, device_online, client_id, client_name, update_id, kind, kb, title, severity, rated_severity, category, optional, current_version, new_version, size_bytes, released_at, status, decided_by, reboot_required, error, failed_tries, last_failed_at, retry_after, detected_at, installed_at, auto_approve_at`.
+- With `device_id` (or `update_id` to list the devices needing one update): `id, device_id, device_name, device_online, client_id, client_name, update_id, kind, kb, title, severity, rated_severity, category, optional, current_version, new_version, size_bytes, released_at, status, decided_by, reboot_required, error, failure_code, cause, failed_tries, last_failed_at, retry_after, detected_at, installed_at, auto_approve_at`. `failure_code` and `cause` are set on Windows updates that fail (see "Windows updates that fail").
 
 `severity` is Microsoft's rating. `rated_severity` is what the update counts as in approvals, the `patch_failed` alert, and reports:
 an unrated security update counts as `important`, an unrated critical update as `critical`; third-party updates are `unspecified`.
@@ -1327,6 +1329,46 @@ never install so tries once a week, and the policy's `patch_failed` condition ke
 approve it again to try it in the next window without the wait. Install now and Install approved updates install only what is
 approved. A decision, an install, or a newer version of a third-party update sets `failed_tries` back to 0 and clears
 `last_failed_at` and `retry_after`.
+
+### Windows updates that fail
+
+A new version of Windows installs during a restart, so it counts as installed only when the device no longer lists it after
+that restart. When it does, the update becomes `failed`.
+
+`GET /rmm/devices/{id}/update-failures` -> `{items, total, repair_blocked, active_repair}`. It lists the Windows updates with
+status `failed`, and the `pending` and `approved` ones that failed to install, which Windows also tries by itself. An
+update leaves the list when it installs. Per item:
+
+- `id` (as in `/rmm/patches`), `update_id, kb, title, status, error`, `code` (`0xC19001E1`, or empty when Windows gave
+  none), `failed_at, times, retry_after`.
+- `cause`: `{key, title, confidence, detail, next, repairs[]}`. `confidence` is `found` (the device shows it), `likely`
+  (Microsoft's explanation of the code), or `unknown`: the code and the device do not say why, and `next` is only what is
+  worth trying first. `next` says what to do, `repairs` which repairs can help, best first.
+- `evidence`: what the device found (docs/agent-protocol.md, section 3.4).
+- `repairs`: the last 30 days, newest first: `{id, update_id, title, repair, source (manual|policy), by, status
+  (running|restarting|success|failed), error, job_id, install_job_id, created_at, finished_at}`. `repairs_did_not_help` is
+  true when a repair was done and the update failed again afterwards.
+
+`repair_blocked` says why the device takes no repair now (offline, agent too old, or agent in safe mode), or is empty.
+`active_repair` is the one that runs, or null.
+
+`POST /rmm/devices/{id}/update-repairs {patch_id, repair, then_install}`: `repair` is `reset_update_files`,
+`repair_system_files`, `free_disk_space` (docs/agent-protocol.md, section 3.4), or `restart`, which restarts the device with the
+policy's delay and message. With `then_install` the update installs right after the repair, if that worked and the update is
+approved. 409 when `repair_blocked` applies, when Windows updates are being installed, or when another repair runs; 404 when the update is not failing. While a repair runs, `patch_install` with
+Windows updates answers 409 too. A repair is audited and in the device's activity.
+
+`patching.auto_repair` (default false) lets a policy run repairs by itself, in the install window and before its installs:
+
+- Only for a `failed` update that the window would try again (`retry_after` has passed), whose cause is `found` or whose code
+  names it, and only `reset_update_files`, `repair_system_files`, and `restart`. A code that does not say why, such as
+  `0xC19001E1`, starts nothing.
+- `restart` only when `patching.reboot.mode` is not `none`.
+- One repair at a time on a device, never in maintenance mode, and per update in 30 days at most two, each repair once. A repair that a technician ran is not
+  run again either.
+
+The window's updates install after the repair, whether it worked or not, unless four hours have passed.
+
 A policy decides each Windows update by its category, in `patching.approvals`:
 
 - Security updates by severity: `security_critical`, `security_important`, `security_moderate`, `security_low`, and

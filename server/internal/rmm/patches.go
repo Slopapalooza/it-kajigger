@@ -193,7 +193,10 @@ func (m *module) ingestPatches(ctx context.Context, deviceID int64, data json.Ra
 			OS       *patchScan `json:"os"`
 			Software *patchScan `json:"software"`
 		} `json:"scans"`
-		Missing   []missingPatch `json:"missing"`
+		// When Windows started, and which of the missing updates failed last time (update_failures.go).
+		BootedAt  *string           `json:"booted_at"`
+		Failures  []json.RawMessage `json:"failures"`
+		Missing   []missingPatch    `json:"missing"`
 		Installed []struct {
 			UpdateID    string  `json:"update_id"`
 			Kind        string  `json:"kind"`
@@ -221,7 +224,11 @@ func (m *module) ingestPatches(ctx context.Context, deviceID int64, data json.Ra
 			in.Scans.Software = &patchScan{State: "incomplete", Error: "The server could not read its Chocolatey settings, so the answer about third-party updates was not used"}
 		}
 	}
+	if len(in.Failures) > maxPatchReport {
+		return fmt.Errorf("patch report lists %d failed updates; the limit is %d", len(in.Failures), maxPatchReport)
+	}
 	in.ScannedAt = validTimestamp(in.ScannedAt)
+	booted, failures := parseDeviceTime(in.BootedAt), readFailures(in.Failures)
 	okSeverity := map[string]bool{"critical": true, "important": true, "moderate": true, "low": true}
 	return pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
 		// Rule changes wait for reports in progress, and a report started after a rule change reads the new rules:
@@ -239,6 +246,17 @@ func (m *module) ingestPatches(ctx context.Context, deviceID int64, data json.Ra
 		}
 		managed := managedPackages(ep)
 		if err := knownSince(ctx, tx, deviceID, in.Missing); err != nil {
+			return err
+		}
+		// A complete Windows Update search: what it does not list is not missing.
+		osComplete := in.Scans == nil || in.Scans.OS.complete()
+		stillListed := []string{}
+		for _, p := range in.Missing {
+			if p.Kind != "software" {
+				stillListed = append(stillListed, p.UpdateID)
+			}
+		}
+		if err := settleRestarts(ctx, tx, deviceID, booted, stillListed, osComplete, failures); err != nil {
 			return err
 		}
 		osIDs, swIDs := []string{}, []string{}
@@ -264,6 +282,8 @@ func (m *module) ingestPatches(ctx context.Context, deviceID int64, data json.Ra
 			// The update stays failed with the same version: it keeps its count of failed tries and its wait.
 			const keepTries = `device_patches.status = 'failed' and device_patches.new_version is not distinct from excluded.new_version
 				and not (excluded.decided_by = 'rule' and excluded.status = 'rejected')`
+			// Installed, and the restart that finishes it is still to come: Windows may list it until then.
+			const waits = `(device_patches.status = 'installed' and device_patches.await_restart and $17::timestamptz <= device_patches.result_at) is true`
 			// Keep a technician's or earlier decision; only undecided (pending) rows take the new verdict, and with it
 			// when the update approves itself (auto_approve_at, set only while it is pending). A block
 			// rule is the exception: like applyPatchRule, it overrides an approval that has not installed yet.
@@ -276,19 +296,21 @@ func (m *module) ingestPatches(ctx context.Context, deviceID int64, data json.Ra
 					category = excluded.category, current_version = excluded.current_version, new_version = excluded.new_version,
 					released_at = case when device_patches.released_at between '1980-01-01' and now() + interval '1 day' then device_patches.released_at else excluded.released_at end,
 					size_bytes = excluded.size_bytes, reboot_required = excluded.reboot_required, optional = excluded.optional, updated_at = now(),
-					status = case when device_patches.status in ('pending','installed') then excluded.status
+					status = case when `+waits+` then device_patches.status
+						when device_patches.status in ('pending','installed') then excluded.status
 						when excluded.decided_by = 'rule' and excluded.status = 'rejected' and device_patches.status in ('approved','failed') then 'rejected'
 						else device_patches.status end,
-					decided_by = case when device_patches.status in ('pending','installed') then excluded.decided_by
+					decided_by = case when `+waits+` then device_patches.decided_by
+						when device_patches.status in ('pending','installed') then excluded.decided_by
 						when excluded.decided_by = 'rule' and excluded.status = 'rejected' and device_patches.status in ('approved','failed') then 'rule'
 						else device_patches.decided_by end,
 					failed_tries = case when `+keepTries+` then device_patches.failed_tries else 0 end,
 					last_failed_at = case when `+keepTries+` then device_patches.last_failed_at end,
 					retry_after = case when `+keepTries+` then device_patches.retry_after end,
-					auto_approve_at = case when device_patches.status in ('pending','installed') then excluded.auto_approve_at end,
-					installed_at = null`,
+					auto_approve_at = case when device_patches.status in ('pending','installed') and not `+waits+` then excluded.auto_approve_at end,
+					installed_at = case when `+waits+` then device_patches.installed_at end`,
 				deviceID, p.UpdateID, p.Kind, nz(p.KB), p.Title, p.Severity, nz(p.Category), nz(p.CurrentVersion), nz(p.NewVersion),
-				p.SizeBytes, p.ReleasedAt, status, by, p.RebootRequired, p.Optional, waitUntil); err != nil {
+				p.SizeBytes, p.ReleasedAt, status, by, p.RebootRequired, p.Optional, waitUntil, booted); err != nil {
 				return err
 			}
 		}
@@ -300,20 +322,28 @@ func (m *module) ingestPatches(ctx context.Context, deviceID int64, data json.Ra
 			if it.Kind != "software" {
 				it.Kind = "os"
 			}
+			// Windows' history keeps an install that did not survive its restart: one that failed after it, and is still
+			// listed, stays failed.
 			if _, err := tx.Exec(ctx, `insert into device_patches(device_id, update_id, kind, kb, title, status, installed_at)
 				values($1,$2,$3,$4,$5,'installed',coalesce($6::text::timestamptz, now()))
 				on conflict (device_id, kind, update_id) do update set status = 'installed', error = null, `+clearRetrySQL+`,
-					installed_at = coalesce(device_patches.installed_at, excluded.installed_at), updated_at = now()`,
-				deviceID, it.UpdateID, it.Kind, nz(it.KB), nonEmpty(it.Title, it.UpdateID), validTimestamp(it.InstalledAt)); err != nil {
+					installed_at = coalesce(device_patches.installed_at, excluded.installed_at), updated_at = now()
+				where not (device_patches.status = 'failed' and device_patches.update_id = any($7) and device_patches.result_at >= excluded.installed_at) is true`,
+				deviceID, it.UpdateID, it.Kind, nz(it.KB), nonEmpty(it.Title, it.UpdateID), validTimestamp(it.InstalledAt), osIDs); err != nil {
+				return err
+			}
+		}
+		if in.Failures != nil {
+			if err := recordFailures(ctx, tx, deviceID, failures); err != nil {
 				return err
 			}
 		}
 		// Anything we were tracking that a complete search no longer lists was installed or superseded. A search that
 		// did not reach its source says nothing about what it leaves out: those rows stay as they are.
-		osComplete, swComplete, swAbsent := in.Scans == nil, false, false
+		swComplete, swAbsent := false, false
 		notFound := []string{}
 		if in.Scans != nil {
-			osComplete, swComplete, swAbsent = in.Scans.OS.complete(), in.Scans.Software.complete(), in.Scans.Software.absent()
+			swComplete, swAbsent = in.Scans.Software.complete(), in.Scans.Software.absent()
 			notFound = in.Scans.Software.notFound()
 		}
 		if osComplete {
@@ -622,23 +652,24 @@ func (m *module) installApproved(ctx context.Context, deviceID int64, ep *effect
 		return yes
 	}
 	skipped := false
-	if len(osIDs) > 0 && busy("patch_install") {
-		osIDs, skipped = nil, true
+	if len(osIDs) > 0 {
+		repair, err := m.activeRepair(ctx, deviceID)
+		if err != nil {
+			return 0, err
+		}
+		if repair != nil && len(pkgs) == 0 {
+			return 0, httpx.Conflict("a repair for Windows updates is running on this device; install the updates when it is done")
+		}
+		if repair != nil || busy("patch_install") {
+			osIDs, skipped = nil, true
+		}
 	}
 	if len(pkgs) > 0 && busy("software_upgrade") {
 		pkgs, skipped = nil, true
 	}
 	jobs := 0
 	if len(osIDs) > 0 {
-		var reboot map[string]any
-		if ep != nil {
-			reboot = rebootPayload(ep.Cfg.Patching.Reboot)
-		} else {
-			reboot = rebootPayload(nil)
-		}
-		if _, err := m.createJob(ctx, jobSpec{DeviceID: deviceID, Kind: "patch_install", Name: "Install " + plural(len(osIDs), "Windows update"),
-			Source: source, SourceRef: "patch_install", CreatedBy: userID, Timeout: 4 * 3600,
-			Payload: map[string]any{"update_ids": osIDs, "reboot": reboot}}); err != nil {
+		if _, err := m.queueWindowsUpdates(ctx, deviceID, ep, source, userID, osIDs); err != nil {
 			return jobs, err
 		}
 		jobs++
@@ -657,35 +688,54 @@ func (m *module) installApproved(ctx context.Context, deviceID int64, ep *effect
 	return jobs, nil
 }
 
+// queueWindowsUpdates queues the job that installs these Windows updates.
+func (m *module) queueWindowsUpdates(ctx context.Context, deviceID int64, ep *effectivePolicy, source string, userID int64, ids []string) (int64, error) {
+	reboot := rebootPayload(nil)
+	if ep != nil {
+		reboot = rebootPayload(ep.Cfg.Patching.Reboot)
+	}
+	return m.createJob(ctx, jobSpec{DeviceID: deviceID, Kind: "patch_install", Name: "Install " + plural(len(ids), "Windows update"),
+		Source: source, SourceRef: "patch_install", CreatedBy: userID, Timeout: 4 * 3600,
+		Payload: map[string]any{"update_ids": ids, "reboot": reboot}})
+}
+
 // applyPatchResults records per-update outcomes from a patch_install job.
 func (m *module) applyPatchResults(ctx context.Context, deviceID int64, status string, jobErr *string, result json.RawMessage) {
 	var res struct {
 		Updates []struct {
-			UpdateID       string `json:"update_id"`
-			Result         string `json:"result"`
-			HResult        any    `json:"hresult"`
-			RebootRequired bool   `json:"reboot_required"`
+			UpdateID       string  `json:"update_id"`
+			Result         string  `json:"result"`
+			HResult        any     `json:"hresult"`
+			Code           string  `json:"code"` // HResult as 0xC19001E1; older agents leave it and ended_at out
+			RebootRequired bool    `json:"reboot_required"`
+			EndedAt        *string `json:"ended_at"`
 		} `json:"updates"`
 	}
 	_ = json.Unmarshal(result, &res)
 	failed := 0
+	var reasons []string
 	for _, u := range res.Updates {
+		ended := parseDeviceTime(u.EndedAt)
 		switch u.Result {
 		case "installed":
-			_, _ = m.a.DB.Exec(ctx, `update device_patches set status = 'installed', installed_at = now(), error = null, `+clearRetrySQL+`, updated_at = now()
-				where device_id = $1 and kind = 'os' and update_id = $2`, deviceID, u.UpdateID)
+			_, _ = m.a.DB.Exec(ctx, `update device_patches set status = 'installed', installed_at = now(), error = null, `+clearRetrySQL+`, `+clearFailureSQL+`,
+					result_at = $3, await_restart = $4 and $3::timestamptz is not null, updated_at = now()
+				where device_id = $1 and kind = 'os' and update_id = $2`, deviceID, u.UpdateID, ended, u.RebootRequired)
 		case "failed", "not_found":
 			failed++
-			msg := "Installation failed"
+			code := nonEmpty(updateCode(u.Code), updateCode(u.HResult))
+			msg := installError(code)
 			if u.Result == "not_found" {
-				msg = "Update is no longer offered by Windows Update"
+				code, msg = "", notOfferedError
 			}
-			if u.HResult != nil {
-				msg += fmt.Sprintf(" (%v)", u.HResult)
+			// An approved update, or a failed one a scheduled run tried again. The device's next report adds what it found.
+			var title string
+			if err := m.a.DB.QueryRow(ctx, `update device_patches set `+failedRetrySQL+`, error = $3, failure_code = nullif($4, ''), failure_evidence = null,
+					failure_at = coalesce($5, now()), failure_times = coalesce(failure_times, 0) + 1, result_at = coalesce($5, result_at), await_restart = false, updated_at = now()
+				where device_id = $1 and kind = 'os' and update_id = $2 and status in ('approved','failed') returning title`,
+				deviceID, u.UpdateID, msg, code, ended).Scan(&title); err == nil {
+				reasons = append(reasons, title+": "+msg)
 			}
-			// An approved update, or a failed one a scheduled run tried again.
-			_, _ = m.a.DB.Exec(ctx, `update device_patches set `+failedRetrySQL+`, error = $3, updated_at = now()
-				where device_id = $1 and kind = 'os' and update_id = $2 and status in ('approved','failed')`, deviceID, u.UpdateID, msg)
 		}
 	}
 	if len(res.Updates) > 0 {
@@ -694,7 +744,7 @@ func (m *module) applyPatchResults(ctx context.Context, deviceID int64, status s
 			sev = "warning"
 		}
 		m.a.LogActivity(ctx, app.Activity{DeviceID: deviceID, Kind: "patch.installed", Severity: sev,
-			Message: fmt.Sprintf("Windows updates: %d installed, %d failed", len(res.Updates)-failed, failed)})
+			Message: clipText(strings.Join(append([]string{fmt.Sprintf("Windows updates: %d installed, %d failed", len(res.Updates)-failed, failed)}, reasons...), ". "), 1000)})
 	}
 	m.evalConditions(ctx, deviceID, nil)
 }
@@ -747,6 +797,9 @@ func (m *module) listPatches(w http.ResponseWriter, r *http.Request) error {
 		items, err = m.a.QueryMaps(r.Context(), `select p.*, coalesce(d.display_name, d.hostname) as device_name, d.client_id, d.online as device_online,
 				(select c.name from clients c where c.id = d.client_id) as client_name
 			from device_patches p join devices d on d.id = p.device_id where `+cond+" order by "+sevOrder+", p.title, p.id"+limit, args...)
+		if err == nil {
+			err = m.addCauses(r.Context(), items)
+		}
 	} else {
 		if err = m.a.DB.QueryRow(r.Context(), "select count(*) from (select 1 from device_patches p join devices d on d.id = p.device_id where "+cond+" group by p.kind, p.update_id) x", args...).Scan(&total); err != nil {
 			return err

@@ -424,6 +424,8 @@ pub struct AgentState {
     pub refused_policy_reported: Option<u64>,
     /// Since when the policy asks for a nightly disk space scan (Unix seconds; see disk_scan.rs).
     pub disk_scan_since: Option<i64>,
+    /// A feature update that waits for a restart (update_commit.rs).
+    pub update_commit: Option<crate::update_commit::Waiting>,
 }
 
 impl AgentState {

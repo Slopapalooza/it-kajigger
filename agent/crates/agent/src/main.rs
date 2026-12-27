@@ -53,6 +53,8 @@ mod systemp;
 mod tasks;
 mod traylink;
 mod uninstall;
+mod update_commit;
+mod update_failures;
 mod updates;
 
 use std::process::ExitCode;

@@ -72,8 +72,10 @@ Write-Output 'Searching for updates...'
 $found = $searcher.Search('IsInstalled=0 and IsHidden=0')
 $results = @()
 $needsReboot = $false
+function KjCode($n) { '0x{0:X8}' -f ([int64]$n -band 0xFFFFFFFFL) }
 foreach ($id in $ids) {
     $u = $null
+    $feature = $false
     foreach ($c in $found.Updates) { if ([string]$c.Identity.UpdateID -eq $id) { $u = $c; break } }
     if ($null -eq $u) {
         Write-Output ('Not found: ' + $id)
@@ -81,6 +83,7 @@ foreach ($id in $ids) {
         continue
     }
     Write-Output ('Installing: ' + [string]$u.Title)
+    foreach ($c in $u.Categories) { if ([string]$c.CategoryID -eq '3689bdc8-b205-4af4-8d4a-a63924c5e9d5') { $feature = $true } }
     try {
         if (-not $u.EulaAccepted) { $u.AcceptEula() }
         $coll = New-Object -ComObject Microsoft.Update.UpdateColl
@@ -91,8 +94,10 @@ foreach ($id in $ids) {
             $downloader.Updates = $coll
             $dr = $downloader.Download()
             if ($dr.ResultCode -ne 2 -and $dr.ResultCode -ne 3) {
-                Write-Output ('  download failed, result code ' + [string]$dr.ResultCode)
-                $results += @{ update_id = $id; result = 'failed'; hresult = [int64]$dr.HResult; reboot_required = $false }
+                $hr = [int64]$dr.GetUpdateResult(0).HResult
+                if ($hr -eq 0) { $hr = [int64]$dr.HResult }
+                Write-Output ('  download failed: ' + (KjCode $hr))
+                $results += @{ update_id = $id; result = 'failed'; hresult = $hr; reboot_required = $false; ended_at = (KjDate (Get-Date)); feature = $feature }
                 continue
             }
         }
@@ -103,14 +108,14 @@ foreach ($id in $ids) {
         $one = $ir.GetUpdateResult(0)
         $ok = ($one.ResultCode -eq 2 -or $one.ResultCode -eq 3)
         if ($one.RebootRequired) { $needsReboot = $true }
-        if ($ok) { Write-Output '  installed' } else { Write-Output ('  failed, result code ' + [string]$one.ResultCode) }
+        if ($ok) { Write-Output '  installed' } else { Write-Output ('  failed: ' + (KjCode $one.HResult)) }
         $results += @{ update_id = $id; result = $(if ($ok) { 'installed' } else { 'failed' }); hresult = [int64]$one.HResult
-                       reboot_required = [bool]$one.RebootRequired }
+                       reboot_required = [bool]$one.RebootRequired; ended_at = (KjDate (Get-Date)); feature = $feature }
     } catch {
         $hr = $null
         if ($_.Exception.HResult) { $hr = [int64]$_.Exception.HResult }
         Write-Output ('  failed: ' + $_.Exception.Message)
-        $results += @{ update_id = $id; result = 'failed'; hresult = $hr; reboot_required = $false }
+        $results += @{ update_id = $id; result = 'failed'; hresult = $hr; reboot_required = $false; ended_at = (KjDate (Get-Date)); feature = $feature }
     }
 }
 $json = @{ updates = $results; reboot_required = $needsReboot } | ConvertTo-Json -Depth 4 -Compress
@@ -420,7 +425,11 @@ pub struct InstallResult {
 }
 
 pub fn parse_install_result(text: &str) -> Result<InstallResult> {
-    crate::ps::parse_json(text)
+    let mut result: InstallResult = crate::ps::parse_json(text)?;
+    for u in result.updates.iter_mut().filter(|u| u.result == "failed") {
+        u.code = u.hresult.and_then(crate::update_failures::code);
+    }
+    Ok(result)
 }
 
 #[cfg(test)]

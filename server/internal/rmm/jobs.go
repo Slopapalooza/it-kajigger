@@ -451,6 +451,8 @@ func (m *module) afterJob(ctx context.Context, deviceID, jobID int64, kind, name
 	case "software_upgrade":
 		// Updates that fail are marked failed on the device, and alert through the policy's Patch failed condition.
 		m.applySoftwareResults(ctx, deviceID, jobID, status, jobErr, payload)
+	case "update_repair", "reboot":
+		m.advanceRepairs(ctx, deviceID)
 	}
 	// A failed software_install or software_uninstall raises no alert: it is listed on the device's Software tab and
 	// in Software inventory until the package is installed (or removed) after all (software_failures.go).

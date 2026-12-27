@@ -21,6 +21,12 @@ export const WHATS_NEW: WhatsNewRelease[] = [
     version: "0.1.27",
     items: [
       {
+        title: "See why a Windows update fails, and repair it",
+        body: "A device's Overview shows each Windows update that fails with its error code, the likely cause, and what to do, with a button for the repair. In the Windows updates section of a policy, repairs can also run by themselves. Needs the newest agent.",
+        to: "/policies",
+        link: "Open Policies",
+      },
+      {
         title: "See what uses the space on a drive",
         body: "Disk space in a device's Ghost Shell measures a drive or a folder and shows the largest folders and files, which you can delete there. It also empties temporary folders and the recycle bin. Needs agent 0.1.48.",
       },
