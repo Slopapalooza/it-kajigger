@@ -115,7 +115,7 @@ pub fn check_build_version(file: Option<[u16; 4]>, named: &str, allow_downgrade:
 
 /// The fixed file version of a program (from its version resource), read as data: nothing in the file runs.
 #[cfg(windows)]
-fn file_version(path: &Path) -> Option<[u16; 4]> {
+pub(crate) fn file_version(path: &Path) -> Option<[u16; 4]> {
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FIXEDFILEINFO,
     };
@@ -155,7 +155,7 @@ fn file_version(path: &Path) -> Option<[u16; 4]> {
 }
 
 #[cfg(not(windows))]
-fn file_version(_path: &Path) -> Option<[u16; 4]> {
+pub(crate) fn file_version(_path: &Path) -> Option<[u16; 4]> {
     None
 }
 
