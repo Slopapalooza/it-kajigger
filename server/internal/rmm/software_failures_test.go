@@ -67,6 +67,15 @@ func TestSoftwareFailureReason(t *testing.T) {
 	if _, fix := chocoOutOfStep(outOfStep); fix != "notepadplusplus" {
 		t.Errorf("fix package: %q", fix)
 	}
+	// A damaged package file stops Chocolatey for every package (a failed Replace with Chocolatey, 2026-12-26).
+	damaged := "Removing ImageGlass 8.8.4.4...\nInstalling imageglass with Chocolatey...\nChocolatey installed 0/0 packages. \n" +
+		`'C:\ProgramData\chocolatey\lib\DotNet3.5\DotNet3.5.nupkg' is not a valid nupkg file. Error: 'The file is not a valid nupkg. File path: C:\ProgramData\chocolatey\lib\DotNet3.5\DotNet3.5.nupkg'.` + "\n"
+	if got := softwareFailureReason("imageglass", "failed", "installing imageglass failed (exit code 1); removed before that: ImageGlass 8.8.4.4", damaged, "0.1.48"); !strings.HasPrefix(got, "Chocolatey's package file of DotNet3.5 on this device is damaged") {
+		t.Errorf("a damaged package file: %q", got)
+	}
+	if got := chocoDamaged(strings.ReplaceAll(damaged, `\lib\`, `\cache\`)); got != "" {
+		t.Errorf("a download that is no package: %q", got)
+	}
 	ranged := "'foo.install 2.0' is not compatible with 'foo 1.0 constraint: foo.install (>= 1.0 && < 2.0)'"
 	if got, fix := chocoOutOfStep(ranged); !strings.Contains(got, "foo 1.0 requires foo.install (>= 1.0 && < 2.0), but foo.install 2.0 is installed") || fix != "foo" {
 		t.Errorf("range constraint: %q %q", got, fix)

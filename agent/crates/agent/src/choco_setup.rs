@@ -209,7 +209,7 @@ pub async fn apply(ctx: &JobCtx, permit: &SystemChange, choco: &Path, s: &ChocoS
                 .map_err(|e| format!("the license could not be written: {e}"))?;
             ctx.reporter.line("Put the Chocolatey license in place.");
         }
-        let has_extension = matches!(crate::choco::list_installed().await, Ok(Some(list)) if list.iter().any(|p| p.id.eq_ignore_ascii_case(EXTENSION)));
+        let has_extension = matches!(crate::choco::list_installed(Some(permit)).await, Ok(Some(list)) if list.iter().any(|p| p.id.eq_ignore_ascii_case(EXTENSION)));
         if !has_extension {
             ctx.reporter.line("Installing Chocolatey's licensed extension...");
             let cmd =

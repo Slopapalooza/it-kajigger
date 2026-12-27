@@ -36,12 +36,12 @@ pub struct Changed {
 }
 
 /// The parts of a Windows path between its separators.
-fn parts(path: &str) -> Vec<&str> {
+pub fn parts(path: &str) -> Vec<&str> {
     path.split(['\\', '/']).filter(|p| !p.is_empty()).collect()
 }
 
 /// `text` between the first `from` and the next `to` after it.
-fn between<'a>(text: &'a str, from: &str, to: &str) -> Option<&'a str> {
+pub fn between<'a>(text: &'a str, from: &str, to: &str) -> Option<&'a str> {
     text.split_once(from)?.1.split_once(to).map(|(inside, _)| inside)
 }
 
@@ -71,7 +71,7 @@ pub fn changed(output: &str, package: &str) -> Option<Changed> {
 }
 
 /// Whether `file` lies in `folder` and names it without detours.
-fn is_in(file: &Path, folder: &Path) -> bool {
+pub fn is_in(file: &Path, folder: &Path) -> bool {
     let plain = |p: &Path| {
         !p.components()
             .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
@@ -205,7 +205,7 @@ pub struct Missing {
 }
 
 /// Splits a command line at spaces outside quotes, and drops the quotes.
-fn words(line: &str) -> Vec<String> {
+pub fn words(line: &str) -> Vec<String> {
     let mut out = Vec::new();
     let (mut word, mut quoted, mut any) = (String::new(), false, false);
     for c in line.chars() {

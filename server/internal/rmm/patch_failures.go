@@ -109,7 +109,8 @@ const (
 // chocoAppLine is what the agent writes for a package it looked at itself after Chocolatey failed it, which only says that
 // the package's script failed: "Windows app package: imageglass: <reason>" (agent 0.1.46 and later) when it could not put
 // the package's app in place for all users, or could not remove the program it replaces, and "Package problem: zoom:
-// <reason>" (agent 0.1.47 and later) for the file a package installs from.
+// <reason>" for the file a package installs from (agent 0.1.47 and later) or for what Windows Installer's log says about
+// the failure (agent 0.1.49 and later).
 var chocoAppLine = regexp.MustCompile(`(?m)^(?:Windows app package|Package problem): ([A-Za-z0-9][A-Za-z0-9._-]*): ([^\r\n]+)`)
 
 // What Chocolatey prints when a download's checksum is not the one the package names, and when Windows Installer cannot
@@ -301,6 +302,8 @@ func (m *module) applySoftwareResults(ctx context.Context, deviceID, jobID int64
 	switch {
 	case status == "timeout":
 		fallback = "The update run timed out"
+	case chocoDamaged(output) != "":
+		fallback = chocoDamaged(output)
 	case jobErr != nil && *jobErr != "":
 		fallback += ": " + *jobErr
 	case exit != nil:

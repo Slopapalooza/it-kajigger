@@ -11,6 +11,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use kajigger_common::validate::{clean_text, is_valid_package_id, is_valid_package_params, is_valid_package_version};
 
 use crate::choco_first::WorkArea;
+use crate::choco_lib::{Left, Repair};
 use crate::platform::ChangeableBy;
 use crate::proc::{self, Command};
 use crate::safety::SystemChange;
@@ -427,6 +428,152 @@ pub fn parse_failures(output: &str) -> Vec<Failure> {
     out
 }
 
+/// How many damaged package files one run puts right.
+const MAX_DAMAGED: usize = 50;
+/// How often, and after how long, a run looks again at a new file another Chocolatey may be writing.
+const LOOKS_AGAIN: usize = 6;
+const LOOK_AGAIN_AFTER: Duration = Duration::from_secs(5);
+
+/// What a Chocolatey command that only reads printed, and why it could not do its work: a package file it cannot read,
+/// and the reason the agent did not put that right.
+struct ReadRun {
+    out: proc::Captured,
+    damaged: Option<String>,
+}
+
+/// Runs a Chocolatey command that only reads. Chocolatey stops at a damaged package file ([`crate::choco_lib`]); with
+/// a `permit` the agent puts that file right and runs the command again. `say` gets a line about each one.
+async fn run_reading(
+    choco: &Path,
+    args: &[&str],
+    timeout: Duration,
+    permit: Option<&SystemChange>,
+    say: &(impl Fn(&str) + Sync),
+) -> std::io::Result<ReadRun> {
+    let run = || {
+        let cmd = Command::new(choco).args(args.iter().copied());
+        proc::capture(cmd, timeout, 4 * 1024 * 1024)
+    };
+    let repair = |package: String, again: bool| {
+        let work = permit.map(|p| (p.again(), folder_of(choco).to_path_buf()));
+        async move {
+            let Some((permit, root)) = work else {
+                return Err(Left::Because("the agent changes nothing here".to_string()));
+            };
+            tokio::task::spawn_blocking(move || crate::choco_lib::repair(&permit, &root, &package, again))
+                .await
+                .unwrap_or_else(|e| Err(Left::Because(e.to_string())))
+        }
+    };
+    read_through(run, repair, say, LOOK_AGAIN_AFTER).await
+}
+
+/// [`run_reading`] with the command to `run` and the `repair` of a package's file (`true`: the file it made was refused as
+/// well). A new file may only look damaged while another Chocolatey writes it: looked at again after `pause`.
+async fn read_through<R, P>(
+    run: impl Fn() -> R,
+    repair: impl Fn(String, bool) -> P,
+    say: &(impl Fn(&str) + Sync),
+    pause: Duration,
+) -> std::io::Result<ReadRun>
+where
+    R: std::future::Future<Output = std::io::Result<proc::Captured>>,
+    P: std::future::Future<Output = Result<Repair, Left>>,
+{
+    let mut done: Vec<String> = Vec::new();
+    let mut looked = 0;
+    loop {
+        let out = run().await?;
+        let failed = !matches!(out.exit_code, Some(0 | 2));
+        let text = format!("{}\n{}", out.stdout_text(), out.stderr_text());
+        let Some(package) = crate::choco_lib::damaged(&text).filter(|_| failed) else {
+            return Ok(ReadRun { out, damaged: None });
+        };
+        let times = done.iter().filter(|p| p.eq_ignore_ascii_case(&package)).count();
+        let repaired = if times > 1 || done.len() >= MAX_DAMAGED {
+            Err(Left::Because("the agent could not put it right".to_string()))
+        } else {
+            repair(package.clone(), times == 1).await
+        };
+        let why = match repaired {
+            Ok(repair) => {
+                say(&repair.describe(&package));
+                done.push(package);
+                continue;
+            }
+            Err(Left::New) if looked < LOOKS_AGAIN => {
+                looked += 1;
+                tokio::time::sleep(pause).await;
+                continue;
+            }
+            Err(Left::New) => {
+                "it was written less than 15 minutes ago, so another Chocolatey may still be working on it".to_string()
+            }
+            Err(Left::Because(why)) => why,
+        };
+        let damaged =
+            format!("Chocolatey does nothing on this device, because its package file of {package} is damaged: {why}");
+        return Ok(ReadRun {
+            out,
+            damaged: Some(damaged),
+        });
+    }
+}
+
+/// The permit to put damaged package files right while looking at the device; none in safe mode.
+pub fn repair_permit(safe: crate::safety::SafeMode) -> Option<SystemChange> {
+    if safe.is_enabled() {
+        return None;
+    }
+    safe.authorize("repair of Chocolatey's package files").ok()
+}
+
+/// What [`check_packages`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Packages {
+    /// Chocolatey reads all of its packages.
+    Readable,
+    /// It does not work: a package file is damaged, and stays so.
+    Damaged(String),
+    /// It could not list its packages for another reason, which may not stop it from installing one.
+    Unknown(String),
+}
+
+/// Looks whether Chocolatey can read its packages, and puts damaged package files right: before a job changes anything
+/// on the device that only a working Chocolatey can complete.
+pub async fn check_packages(permit: &SystemChange, choco: &Path, say: &(impl Fn(&str) + Sync)) -> Packages {
+    let run = match run_reading(choco, &list_args(choco).await, LIST_TIMEOUT, Some(permit), say).await {
+        Ok(run) => run,
+        Err(e) => return Packages::Unknown(format!("Chocolatey could not be started ({e})")),
+    };
+    match (run.damaged, run.out.exit_code) {
+        (Some(why), _) => Packages::Damaged(why),
+        (None, Some(0 | 2)) => Packages::Readable,
+        (None, None) => Packages::Unknown("Chocolatey did not finish listing its packages".to_string()),
+        (None, Some(code)) => {
+            let text = format!("{}\n{}", run.out.stdout_text(), run.out.stderr_text());
+            let last = text.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+            let last = clean_text(last, 300, false);
+            Packages::Unknown(format!(
+                "Chocolatey could not list its packages (exit code {code}{}{last})",
+                if last.is_empty() { "" } else { ": " }
+            ))
+        }
+    }
+}
+
+const LIST_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// The arguments that list the installed packages.
+async fn list_args(choco: &Path) -> Vec<&'static str> {
+    let mut args = vec!["list", "--limit-output", "--no-color"];
+    // Before version 2, `list` searched the remote feed unless told otherwise.
+    if major_version(choco).await.is_some_and(|v| v < 2) {
+        args.push("--local-only");
+    }
+    args
+}
+
 async fn major_version(choco: &std::path::Path) -> Option<u32> {
     let out = proc::capture(Command::new(choco).arg("--version"), Duration::from_secs(60), 4096)
         .await
@@ -434,21 +581,24 @@ async fn major_version(choco: &std::path::Path) -> Option<u32> {
     parse_major_version(&out.stdout_text())
 }
 
-/// Installed packages, or `None` when Chocolatey is not installed.
-pub async fn list_installed() -> Result<Option<Vec<Package>>> {
+/// For the collectors, which have no job's output to write to.
+fn say_in_log(line: &str) {
+    log::warn!(target: "choco", "{line}");
+}
+
+/// Installed packages, or `None` when Chocolatey is not installed. With a `permit`, damaged package files are put right.
+pub async fn list_installed(permit: Option<&SystemChange>) -> Result<Option<Vec<Package>>> {
     let Some(choco) = find() else { return Ok(None) };
-    let mut cmd = Command::new(&choco).args(["list", "--limit-output", "--no-color"]);
-    // Before version 2, `list` searched the remote feed unless told otherwise.
-    if major_version(&choco).await.is_some_and(|v| v < 2) {
-        cmd = cmd.arg("--local-only");
-    }
-    let out = proc::capture(cmd, Duration::from_secs(180), 4 * 1024 * 1024)
+    let run = run_reading(&choco, &list_args(&choco).await, LIST_TIMEOUT, permit, &say_in_log)
         .await
         .context("could not run choco list")?;
-    if out.exit_code.is_none() {
+    if let Some(why) = run.damaged {
+        bail!("{why}");
+    }
+    if run.out.exit_code.is_none() {
         bail!("choco list timed out");
     }
-    Ok(Some(parse_list(&out.stdout_text())))
+    Ok(Some(parse_list(&run.out.stdout_text())))
 }
 
 /// Whether [`list_outdated`] could ask about every installed package. A list from a source that was not asked in full
@@ -488,8 +638,9 @@ const OUTDATED_TIMEOUT: Duration = Duration::from_secs(600);
 /// The longest reason sent to the server, in characters: room for the commands of [`repair_hint`].
 pub const MAX_REASON: usize = 900;
 
-/// Packages with a newer version available, and whether the package sources were all asked.
-pub async fn list_outdated() -> OutdatedScan {
+/// Packages with a newer version available, and whether the package sources were all asked. With a `permit`, damaged
+/// package files are put right first: Chocolatey finds no update at all while there is one.
+pub async fn list_outdated(permit: Option<&SystemChange>) -> OutdatedScan {
     let choco = match locate() {
         Ok(Some(choco)) => choco,
         Ok(None) => {
@@ -504,16 +655,17 @@ pub async fn list_outdated() -> OutdatedScan {
     // Without `--ignore-unfound`: Chocolatey then lists the packages it found in no source, with the installed
     // version as the available one. A page that answers in place of a source (a filter, a guest network's sign-in)
     // gives no error at all, and this is the only sign of it.
-    let cmd = Command::new(&choco).args(["outdated", "--limit-output", "--no-color"]);
-    let out = match proc::capture(cmd, OUTDATED_TIMEOUT, 4 * 1024 * 1024).await {
-        Ok(out) => out,
+    let args = ["outdated", "--limit-output", "--no-color"];
+    let out = match run_reading(&choco, &args, OUTDATED_TIMEOUT, permit, &say_in_log).await {
+        Ok(ReadRun { damaged: Some(why), .. }) => return OutdatedScan::unknown(why),
+        Ok(run) => run.out,
         Err(e) => return OutdatedScan::unknown(format!("Chocolatey could not be started ({e})")),
     };
     let listed = parse_outdated(&out.stdout_text());
     let nothing_found = !listed.is_empty() && listed.iter().all(Outdated::not_found);
     // Only then does it matter how many packages there are, and `choco list` reads them from the disk.
     let installed = if nothing_found {
-        list_installed().await.ok().flatten().map(|list| list.len())
+        list_installed(permit).await.ok().flatten().map(|list| list.len())
     } else {
         None
     };
@@ -1111,6 +1263,85 @@ mod tests {
             assert!(parse_out_of_step(bad).is_empty(), "{bad}");
         }
         assert!(parse_out_of_step("Chocolatey upgraded 1/1 packages.").is_empty());
+    }
+
+    /// Runs [`read_through`] against a device whose damaged packages are `names`, in the order Chocolatey names them.
+    /// `answer` is what the repair says; one that worked takes the package off the list, unless it is in `stubborn`.
+    async fn read_with(
+        names: &[&str],
+        stubborn: &[&str],
+        answer: impl Fn(usize, bool) -> Result<Repair, Left>,
+    ) -> (ReadRun, Vec<(String, bool)>, Vec<String>) {
+        use std::sync::Mutex;
+        let left = Mutex::new(names.iter().map(|n| n.to_string()).collect::<Vec<_>>());
+        let (asked, said) = (Mutex::new(Vec::new()), Mutex::new(Vec::new()));
+        let run = || {
+            let (exit_code, text) = match left.lock().unwrap().first() {
+                Some(p) => (1, format!("'C:\\choco\\lib\\{p}\\{p}.nupkg' is not a valid nupkg file. Error: 'x'.\r\n")),
+                None => (0, "git|2.45.1\r\n".to_string()),
+            };
+            async move {
+                Ok(proc::Captured {
+                    exit_code: Some(exit_code),
+                    stdout: text.into_bytes(),
+                    stderr: Vec::new(),
+                })
+            }
+        };
+        let repair = |package: String, again: bool| {
+            let mut asked = asked.lock().unwrap();
+            let result = answer(asked.len(), again);
+            let gone = matches!(result, Ok(Repair::SetAside)) || !stubborn.contains(&package.as_str());
+            if result.is_ok() && gone {
+                left.lock().unwrap().retain(|p| *p != package);
+            }
+            asked.push((package, again));
+            async move { result }
+        };
+        let say = |line: &str| said.lock().unwrap().push(line.to_string());
+        let read = read_through(run, repair, &say, Duration::ZERO).await.unwrap();
+        (read, asked.into_inner().unwrap(), said.into_inner().unwrap())
+    }
+
+    #[tokio::test]
+    async fn damaged_package_files_are_put_right_one_after_the_other() {
+        let made = || Ok(Repair::MadeAgain("1.0".into()));
+        let (read, asked, said) = read_with(&["DotNet3.5", "zoom"], &[], |_, _| made()).await;
+        assert_eq!(read.damaged, None);
+        assert_eq!(parse_list(&read.out.stdout_text()).len(), 1, "the list of the last run");
+        assert_eq!(asked, [("DotNet3.5".to_string(), false), ("zoom".to_string(), false)]);
+        assert!(said.len() == 2 && said[0].contains("DotNet3.5 1.0"), "{said:?}");
+
+        // Chocolatey refuses the new file as well: it is set aside.
+        let answer = |_, again| if again { Ok(Repair::SetAside) } else { made() };
+        let (read, asked, _) = read_with(&["zoom"], &["zoom"], answer).await;
+        assert_eq!(read.damaged, None);
+        assert_eq!(asked, [("zoom".to_string(), false), ("zoom".to_string(), true)]);
+
+        // Nothing helps: it ends, and says so.
+        let (read, asked, _) = read_with(&["zoom"], &["zoom"], |_, _| made()).await;
+        assert_eq!(asked.len(), 2);
+        assert!(read.damaged.is_some_and(|d| d.contains("zoom is damaged: the agent could not")));
+    }
+
+    #[tokio::test]
+    async fn a_new_package_file_is_looked_at_again() {
+        // Another Chocolatey finished writing it meanwhile.
+        let made = || Ok(Repair::MadeAgain("1.0".into()));
+        let (read, asked, _) = read_with(&["zoom"], &[], |n, _| if n < 2 { Err(Left::New) } else { made() }).await;
+        assert_eq!((read.damaged, asked.len()), (None, 3));
+        assert!(asked.iter().all(|(_, again)| !again));
+
+        let (read, asked, said) = read_with(&["zoom"], &[], |_, _| Err(Left::New)).await;
+        assert_eq!(asked.len(), LOOKS_AGAIN + 1);
+        assert!(read.damaged.is_some_and(|d| d.contains("less than 15 minutes ago")));
+        assert!(said.is_empty());
+
+        // Safe mode, or a file someone else could change: left alone at once.
+        let refused = |_, _| Err(Left::Because("no".to_string()));
+        let (read, asked, _) = read_with(&["zoom"], &[], refused).await;
+        assert_eq!(asked.len(), 1);
+        assert!(read.damaged.is_some_and(|d| d.ends_with("is damaged: no")));
     }
 
     #[test]

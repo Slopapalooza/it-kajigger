@@ -16,6 +16,7 @@ use crate::choco;
 use crate::choco_apps;
 use crate::choco_files;
 use crate::choco_first;
+use crate::msi_log;
 use crate::proc::{Command, Ended};
 use crate::safety::SystemChange;
 use crate::uninstall;
@@ -121,12 +122,24 @@ fn installed_choco() -> Result<PathBuf, JobResult> {
 
 /// Gets the device ready for a Chocolatey run that runs package scripts.
 ///
-/// First the folders of the account the agent runs as that install scripts put shortcuts in
+/// First Chocolatey itself: a damaged package file stops it whatever the job is about, so the agent puts that right
+/// ([`crate::choco_lib`]), or fails the job here, before anything changed. `Ok(Some(problem))` when Chocolatey could not
+/// list its packages for another reason: a job that removes something first must not go on then.
+///
+/// Then the folders of the account the agent runs as that install scripts put shortcuts in
 /// ([`crate::platform::ensure_account_folders`]): a script fails when one is missing, and a failed package can block
 /// every other install and update ([`run_choco_in_step`]). Then the Chocolatey for Business settings the job carries,
 /// if any (`choco_setup`). A failure there fails the job: the settings may turn the community repository off, and
 /// Chocolatey must not run without them.
-async fn prepare(ctx: &JobCtx, permit: &SystemChange, choco: &std::path::Path) -> Result<(), JobResult> {
+async fn prepare(ctx: &JobCtx, permit: &SystemChange, choco: &std::path::Path) -> Result<Option<String>, JobResult> {
+    let problem = match choco::check_packages(permit, choco, &|line: &str| ctx.reporter.line(line)).await {
+        choco::Packages::Readable => None,
+        choco::Packages::Damaged(why) => return Err(JobResult::failed(why)),
+        choco::Packages::Unknown(why) => {
+            log::warn!(target: "choco", "{why}");
+            Some(why)
+        }
+    };
     let created = tokio::task::spawn_blocking(crate::platform::ensure_account_folders)
         .await
         .unwrap_or_default();
@@ -141,11 +154,12 @@ async fn prepare(ctx: &JobCtx, permit: &SystemChange, choco: &std::path::Path) -
         ));
     }
     let Some(settings) = crate::choco_setup::from_payload(&ctx.job.payload) else {
-        return Ok(());
+        return Ok(problem);
     };
     crate::choco_setup::apply(ctx, permit, choco, &settings)
         .await
-        .map_err(|e| JobResult::failed(format!("the Chocolatey settings could not be applied: {e}")))
+        .map_err(|e| JobResult::failed(format!("the Chocolatey settings could not be applied: {e}")))?;
+    Ok(problem)
 }
 
 async fn run_choco(ctx: &JobCtx, cmd: anyhow::Result<Command>) -> JobResult {
@@ -234,6 +248,16 @@ impl Apps {
     fn is_fixed(&self, package: &str) -> bool {
         self.fixed.iter().any(|p| p.eq_ignore_ascii_case(package))
     }
+    fn is_explained(&self, package: &str) -> bool {
+        explains(&self.problems, package)
+    }
+}
+
+/// Whether one of the `<package>: <reason>` problems is about `package`.
+fn explains(problems: &[String], package: &str) -> bool {
+    problems
+        .iter()
+        .any(|p| p.split_once(": ").is_some_and(|(id, _)| id.eq_ignore_ascii_case(package)))
 }
 
 /// Installs the Windows apps of the packages a run failed, for all users ([`choco_apps`] says why). Packages that
@@ -305,6 +329,41 @@ async fn install_apps(
     Ok(apps)
 }
 
+/// Why Windows Installer failed `package` in a run, from the log it wrote ([`msi_log`]), with the log's lines about it in
+/// the job's output. `None` when it did not fail there, or the log does not say.
+async fn msi_reason(ctx: &JobCtx, output: &str, package: &str) -> Option<String> {
+    let run = msi_log::failed(output, package)?;
+    let cache = crate::systemp::choco_cache()?;
+    let log = run.log.clone();
+    let why = tokio::task::spawn_blocking(move || msi_log::read(&log, &cache))
+        .await
+        .ok()??;
+    if !why.lines.is_empty() {
+        ctx.reporter.line("");
+        ctx.reporter
+            .line(&format!("Windows Installer's log about {package}, up to the step that failed:"));
+        for line in &why.lines {
+            ctx.reporter.line(&format!("  {line}"));
+        }
+    }
+    Some(format!(
+        "Windows Installer ended with exit code {}: {}",
+        run.exit_code, why.reason
+    ))
+}
+
+/// Says why Windows Installer failed packages of a run that nothing else explained.
+async fn explain_msi(ctx: &JobCtx, failures: &[choco::Failure], output: &str, apps: &mut Apps) {
+    for package in failures.iter().filter(|f| !f.out_of_step).map(|f| f.package.as_str()) {
+        if apps.is_fixed(package) || apps.is_explained(package) {
+            continue;
+        }
+        if let Some(why) = msi_reason(ctx, output, package).await {
+            apps.package_problem(ctx, package, why);
+        }
+    }
+}
+
 /// Installs the packages a run failed because of the file they install from, where that is safe ([`choco_files`] says when
 /// and why), and explains the ones it leaves. `own` is the package the job is about, which `again` installs; `None` when
 /// `again` takes any package.
@@ -352,12 +411,15 @@ async fn fix_files(
                 _ => again(&names),
             };
             let cmd = cmd.map(|c| c.args(choco_files::checksum_options(&found.sha256)));
-            let (outcome, _) = run_choco_kept(ctx, cmd).await?;
+            let (outcome, text) = run_choco_kept(ctx, cmd).await?;
             apps.reboot |= reboot_required(&outcome);
             match outcome.status {
                 JobStatus::Success => apps.fixed.push(package.to_string()),
                 JobStatus::Failed => {
-                    let why = outcome.error.unwrap_or_else(|| "Chocolatey failed".to_string());
+                    let why = match msi_reason(ctx, &text, package).await {
+                        Some(why) => why,
+                        None => outcome.error.unwrap_or_else(|| "Chocolatey failed".to_string()),
+                    };
                     apps.package_problem(
                         ctx,
                         package,
@@ -562,13 +624,8 @@ async fn remove_old_program(
 /// The outcome of a run with [`Apps::problems`]: failed, with those as its error, after Chocolatey's own error when
 /// another package failed too (`failures`: the packages that are not fixed).
 fn with_problems(outcome: Outcome, failures: &[choco::Failure], problems: &[String]) -> Outcome {
-    let explained = |package: &str| {
-        problems
-            .iter()
-            .any(|p| p.split_once(": ").is_some_and(|(id, _)| id.eq_ignore_ascii_case(package)))
-    };
     let mut error = problems.join("; ");
-    if failures.iter().any(|f| !explained(&f.package)) {
+    if failures.iter().any(|f| !explains(problems, &f.package)) {
         if let Some(first) = &outcome.error {
             error = format!("{first}; {error}");
         }
@@ -629,6 +686,7 @@ async fn run_choco_in_step(
         if let Err(r) = fix_files(ctx, permit, choco, &failures, &text, own, &again, &mut apps).await {
             return r;
         }
+        explain_msi(ctx, &failures, &text, &mut apps).await;
         reboot |= apps.reboot;
         failures.retain(|f| !apps.is_fixed(&f.package));
         if failures.is_empty() && !apps.fixed.is_empty() {
@@ -874,8 +932,14 @@ pub async fn replace(ctx: &JobCtx, permit: &SystemChange) -> JobResult {
         Ok(p) => p,
         Err(r) => return r,
     };
-    if let Err(r) = prepare(ctx, permit, &choco).await {
-        return r;
+    match prepare(ctx, permit, &choco).await {
+        Ok(None) => {}
+        Ok(Some(problem)) => {
+            return JobResult::failed(format!(
+                "nothing was removed, because the package could not be installed afterwards: {problem}"
+            ))
+        }
+        Err(r) => return r,
     }
     #[cfg(windows)]
     let system_dir = crate::platform::win::system_dir();

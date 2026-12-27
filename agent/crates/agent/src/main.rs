@@ -9,6 +9,7 @@ mod choco;
 mod choco_apps;
 mod choco_files;
 mod choco_first;
+mod choco_lib;
 mod choco_setup;
 mod cli;
 mod conditions;
@@ -27,6 +28,7 @@ mod legacy;
 mod library;
 mod lockdown;
 mod logging;
+mod msi_log;
 mod net;
 mod outbox;
 mod platform;
@@ -113,6 +115,8 @@ fn collect(section: CollectSection, offline: bool) -> Result<()> {
         third_party: true,
         // A developer command prints to the console: key IDs only, never the passwords.
         escrow_recovery_keys: false,
+        // It only looks.
+        safe: safety::SafeMode::new(true),
     };
     let data = runtime.block_on(async {
         match section {
