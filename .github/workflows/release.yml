@@ -13,8 +13,13 @@
 # The public half of the release key, which the images carry, is deploy/release-public-key.txt at the tagged commit.
 # The release notes come from the tag's annotation (git tag -a v1.4.0 -m "...").
 #
-# Every job reads only. The images job may push packages and the draft job may create the release; neither gets
-# both, and the draft job runs no action from outside GitHub. Actions are pinned to commits (Dependabot updates them).
+# A release also says what it is made of and where it was built (docs/verify-a-release.md): bills of materials for
+# the server, the UI, and the agent, attached to the release, and attestations GitHub signs for the images and the
+# Windows builds. The attestations add to the maintainer's signature and never replace it.
+#
+# Every job reads only, with three exceptions that never share a job: the images job may push packages, the attest
+# job may request an identity token and write attestations, and the draft job may create the release. The attest
+# and draft jobs run no action from outside GitHub. Actions are pinned to commits (Dependabot updates them).
 name: release
 
 on:
@@ -171,7 +176,9 @@ jobs:
           cp deploy/bundle/bundle.json dist/bundle.json
           cat deploy/bundle/bundle.json
 
-      # BuildKit, which builds both images the maintainer signs, pinned by digest like everything else.
+      # BuildKit, which builds both images the maintainer signs, pinned by digest like everything else. So is the
+      # scanner that lists each image's contents (sbom, below): the list is stored in the registry with the image,
+      # beside the provenance BuildKit already writes.
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
@@ -189,6 +196,7 @@ jobs:
           file: deploy/Dockerfile
           push: true
           tags: ${{ steps.v.outputs.image }}:${{ steps.v.outputs.version }}
+          sbom: generator=docker/buildkit-syft-scanner:1.13.0@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430
           build-args: |
             VERSION=${{ steps.v.outputs.version }}
             COMMIT=${{ github.sha }}
@@ -203,6 +211,7 @@ jobs:
           target: updater
           push: true
           tags: ${{ steps.v.outputs.updater }}:${{ steps.v.outputs.version }}
+          sbom: generator=docker/buildkit-syft-scanner:1.13.0@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430
           build-args: |
             VERSION=${{ steps.v.outputs.version }}
             COMMIT=${{ github.sha }}
@@ -214,9 +223,140 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  # The draft release: the Windows builds and an unsigned release.json. Runs only the GitHub CLI.
+  # Bills of materials (CycloneDX), from the lock files at the tagged commit: the modules the server program is
+  # compiled from, the packages the UI bundles, and the crates the agent workspace is compiled from. ITKJ Remote
+  # has none yet. Reads only.
+  sbom:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The builder image that deploy/Dockerfile pins by digest holds the Go that compiles the server.
+      - name: Read the Go version that builds the server
+        id: go
+        run: |
+          set -euo pipefail
+          image=$(sed -n 's/^FROM \(golang:[^ ]*\) AS server$/\1/p' deploy/Dockerfile)
+          test -n "$image"
+          version=$(docker run --rm "$image" go env GOVERSION)
+          echo "version=${version#go}" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ steps.go.outputs.version }}
+          cache: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: mkdir sbom
+      # What cmd/kajigger compiles in, Go's own library included, built the way the image builds it.
+      - name: Server
+        working-directory: server
+        env:
+          CGO_ENABLED: "0"
+        run: >-
+          go run github.com/CycloneDX/cyclonedx-gomod/cmd/cyclonedx-gomod@v1.12.0 app -json -licenses -std
+          -main ./cmd/kajigger -output ../sbom/sbom-server.cdx.json
+      # The packages the UI ships. Build tools are left out.
+      - name: Web UI
+        working-directory: web
+        run: npm sbom --omit dev --package-lock-only --sbom-format cyclonedx > ../sbom/sbom-web.cdx.json
+      - name: Agent
+        working-directory: agent
+        run: |
+          set -euo pipefail
+          cargo install cargo-sbom --locked --version 0.10.0
+          cargo sbom --output-format cyclone_dx_json_1_6 > ../sbom/sbom-agent.cdx.json
+      - name: Check that each one lists something
+        run: |
+          set -euo pipefail
+          for f in sbom/sbom-server.cdx.json sbom/sbom-web.cdx.json sbom/sbom-agent.cdx.json; do
+            n=$(jq '.components | length' "$f")
+            echo "$f: $n components"
+            [ "$n" -gt 10 ]
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom
+          path: sbom/*.json
+          if-no-files-found: error
+
+  # Attestations: GitHub signs, through the public Sigstore instance, that this run of this workflow at this commit
+  # produced the images and the Windows builds, and which bill of materials goes with which. Anyone checks one with
+  # "gh attestation verify" (docs/verify-a-release.md). The only job that may request an identity token and write
+  # attestations: it builds nothing, pushes nothing, and runs only GitHub's own actions.
+  attest:
+    needs: [images, sbom]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # the identity Sigstore issues the signing certificate for
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sbom
+          path: sbom
+      - name: "Built by this run: the Windows builds"
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.exe
+            dist/*.dll
+      - name: "Built by this run: the server image"
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ needs.images.outputs.image }}
+          subject-digest: ${{ needs.images.outputs.digest }}
+      - name: "Built by this run: the updater image"
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ needs.images.outputs.updater }}
+          subject-digest: ${{ needs.images.outputs.updater_digest }}
+      # Both images hold the same server program, with the UI inside it.
+      - name: "Made of: the server image, server modules"
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ needs.images.outputs.image }}
+          subject-digest: ${{ needs.images.outputs.digest }}
+          sbom-path: sbom/sbom-server.cdx.json
+      - name: "Made of: the server image, UI packages"
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ needs.images.outputs.image }}
+          subject-digest: ${{ needs.images.outputs.digest }}
+          sbom-path: sbom/sbom-web.cdx.json
+      - name: "Made of: the updater image, server modules"
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ needs.images.outputs.updater }}
+          subject-digest: ${{ needs.images.outputs.updater_digest }}
+          sbom-path: sbom/sbom-server.cdx.json
+      - name: "Made of: the updater image, UI packages"
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ needs.images.outputs.updater }}
+          subject-digest: ${{ needs.images.outputs.updater_digest }}
+          sbom-path: sbom/sbom-web.cdx.json
+      # The agent, the tray, and the admin access module come from one workspace and one lock file.
+      - name: "Made of: the agent workspace's builds"
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/itkj-agent-*.exe
+            dist/itkj-tray-*.exe
+            dist/itkj-jit-*.exe
+            dist/itkj-jit-*.dll
+          sbom-path: sbom/sbom-agent.cdx.json
+
+  # The draft release: the Windows builds, the bills of materials, and an unsigned release.json. Runs only the
+  # GitHub CLI. It waits for the attestations, so a draft exists only when everything a release promises does.
   draft:
-    needs: images
+    needs: [images, sbom, attest]
     runs-on: ubuntu-latest
     permissions:
       contents: write # create the draft release
@@ -228,6 +368,10 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-files
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sbom
           path: dist
 
       - name: Manifest
@@ -289,6 +433,14 @@ jobs:
                     -e 's/^| jit_credprov /| Admin access Credential Provider /; s/^| jit_elevprov /| Admin access elevation provider /' \
                     -e 's/^| remote /| ITKJ Remote module /; s/^| viewer /| ITKJ Remote Viewer /; s/^| support /| ITKJ Remote Support /'
             echo
+            echo "### Check this release"
+            echo
+            echo "\`release.json.sig\` is the maintainer's signature, made offline. GitHub also attests that this workflow built the images and the Windows builds from this tag, and what each is made of; the \`sbom-*.cdx.json\` files list the server's modules, the UI's packages, and the agent's crates. [How to check all of it](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/blob/${GITHUB_REF_NAME}/docs/verify-a-release.md), for example:"
+            echo
+            echo '```sh'
+            echo "gh attestation verify oci://${IMAGE}@${DIGEST} --repo ${GITHUB_REPOSITORY}"
+            echo '```'
+            echo
             echo "### Install or update by hand"
             echo
             echo "Servers with the updater install this from Administration > Server updates. For a new install or a manual update, put these lines in \`deploy/.env\`:"
@@ -301,5 +453,5 @@ jobs:
           flags=(--draft)
           [ "$PRE" = true ] && flags+=(--prerelease)
           gh release create "$GITHUB_REF_NAME" --title "IT-Kajigger $V" --notes-file notes.md "${flags[@]}" \
-            dist/release.json dist/install.sh dist/*.exe dist/*.dll
+            dist/release.json dist/install.sh dist/*.exe dist/*.dll dist/sbom-*.cdx.json
           echo "Draft created. Sign and publish it on the maintainer's computer: deploy/sign-release.sh $GITHUB_REF_NAME"
