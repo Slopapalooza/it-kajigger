@@ -223,7 +223,9 @@ Compliance uses the same rule as the Patching page and **Reports › Device heal
 
 The check looks at every configuration the device should have, also one it has not reported yet:
 
-- One that failed, or that differs from a report-only configuration, makes the device **Not compliant**.
+- One that failed, or that differs from a report-only configuration, makes the device **Not compliant**,
+  also when the failure is [acknowledged](#acknowledging-a-failure): to accept it for compliance, excuse the device. Only an
+  acknowledged BitLocker failure is left out, because **Drive encryption** already reports that drive.
 - One that is not applied yet makes it **Not known**: the device has not reported the current revision, waits for a restart,
   a download, or the network, or its agent is too old for a section. The check names these configurations.
 - A section that waits only for people to sign in counts as applied. The device applies it when they do.
@@ -337,6 +339,7 @@ apply (a network on a desktop without Wi-Fi) does not hide the parts that did.
 | In progress | BitLocker is being turned on, or Windows is encrypting the drive. |
 | Differs | The configuration only reports, and the device has something else than it sets. Nothing was changed. |
 | Failed | The device tried and could not apply it; the reason is shown. **Retry** asks it to try every part again now. To have a device apply its whole policy again, choose **Refresh policy** in its menu, or **Refresh online devices** under **Devices using this policy** in the policy. |
+| Acknowledged | It fails for a reason a technician acknowledged ([more](#acknowledging-a-failure)). |
 | Not applicable | It cannot apply here, such as a Wi-Fi network on a desktop without a Wi-Fi adapter, or a setting this Windows edition ignores. |
 | Overridden | A stronger configuration sets everything this one sets. |
 | Removing | The device is undoing it. |
@@ -344,6 +347,17 @@ apply (a network on a desktop without Wi-Fi) does not hide the parts that did.
 A configuration that has failed on a device for an hour opens an alert on that device, which closes by itself once
 nothing fails there. Failing configurations also show at the top of the device's Overview and of the Configurations
 list.
+
+### Acknowledging a failure
+
+Some failures stay until the hardware is replaced, such as BitLocker on a computer without a TPM. **Acknowledge** next to
+the failure, with a note if you like, takes it out of the failed counts, the device's health issues, and the alert. It also
+no longer holds back a pilot. To acknowledge the same on several devices, select them on the configuration's **Devices** tab.
+
+- A new revision of the configuration does not bring it back. Another reason does, and so does another setting of the same
+  section that fails.
+- Once the section has applied, the acknowledgment is gone: if it fails later, it shows as **Failed**.
+- **Show as failed again** takes the acknowledgment back.
 
 ## Passwords
 

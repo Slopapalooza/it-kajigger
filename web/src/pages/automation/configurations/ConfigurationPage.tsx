@@ -1,7 +1,7 @@
 // One configuration: its settings, the devices it applies to (and how each is doing), the policies that apply it, and
 // its revisions. Tabs live in the URL (?tab=).
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, Copy, History, MonitorSmartphone, MoreHorizontal, Plus, RotateCcw, RotateCw, Settings2, ShieldAlert, SlidersHorizontal, Trash2, X } from "lucide-react";
+import { ArrowLeft, Check, Copy, History, MonitorSmartphone, MoreHorizontal, Plus, RotateCcw, RotateCw, Settings2, ShieldAlert, SlidersHorizontal, Trash2, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import { DataTable, useList, type Column } from "@/components/table";
@@ -19,6 +19,7 @@ import { Chips, DeviceWithClient } from "@/pages/rmm/parts";
 import { DevicePickerDialog, type PickedDevice } from "../DevicePicker";
 import { usePolicies } from "../policy/types";
 import { isJsonEqual, SaveBar, useUnsavedGuard } from "../shared";
+import { useAcknowledge } from "./acknowledge";
 import { BundleEditor, pickSection, refusedText } from "./editor";
 import { devicesNotice, formOf, payloadOf, problemCount, problemsOf, withRefusals, type ConfigForm, type SetForm } from "./forms";
 import { applyOnDevice } from "./overrides";
@@ -126,7 +127,7 @@ function SettingsTab({ c, canEdit, onSaved }: { c: ConfigurationDetail; canEdit:
 
 // ---------------------------------------------------------------- devices
 
-function DevicesTab({ c, canRetry }: { c: ConfigurationDetail; canRetry: boolean }) {
+function DevicesTab({ c, canRetry, onChanged }: { c: ConfigurationDetail; canRetry: boolean; onChanged: () => void }) {
   const scope = useScope();
   const { toast } = useFeedback();
   const [params, setParams] = useSearchParams();
@@ -136,6 +137,10 @@ function DevicesTab({ c, canRetry }: { c: ConfigurationDetail; canRetry: boolean
   const setState = (s: string) => setParams((p) => { const n = new URLSearchParams(p); if (s) n.set("state", s); else n.delete("state"); return n; }, { replace: true });
   const list = useList<ConfigDevice>(`/rmm/configurations/${c.id}/devices`, { ...scope.query, state: state || undefined, pilot: pilot || undefined }, { pageSize: 50, refetchInterval: 30_000 });
   const [busy, setBusy] = useState<number | "all" | null>(null);
+  const [selected, setSelected] = useState<Set<string | number>>(new Set());
+  const acknowledge = useAcknowledge(() => { setSelected(new Set()); void list.refetch(); onChanged(); });
+  useEffect(() => setSelected(new Set()), [state, pilot, list.q, list.page]);
+  const chosen = list.rows.filter((d) => selected.has(d.device_id) && d.state === "failed");
 
   const retry = async (deviceIds: number[]) => {
     setBusy(deviceIds.length === 1 ? deviceIds[0]! : "all");
@@ -163,7 +168,7 @@ function DevicesTab({ c, canRetry }: { c: ConfigurationDetail; canRetry: boolean
       ) : (
         <div className="min-w-0 max-w-xl">
           <span className="flex flex-wrap items-center gap-1.5"><ConfigStateBadge state={d.state} report={d.mode === "report"} />{c.rollout && d.pilot && <Badge tone="blue">Pilot</Badge>}</span>
-          <PartStates parts={d.parts} report={d.mode === "report"} />
+          <PartStates parts={d.parts} report={d.mode === "report"} ack={canRetry ? acknowledge.actions(c.id, { id: d.device_id, name: d.device_name }) : undefined} />
         </div>
       )),
     },
@@ -197,10 +202,21 @@ function DevicesTab({ c, canRetry }: { c: ConfigurationDetail; canRetry: boolean
   ];
   const n = (pilot ? c.rollout?.devices : c.devices) ?? NO_DEVICES;
   return (
+    <>
+    {acknowledge.dialog}
     <DataTable
       columns={columns}
       list={list}
       rowKey={(d) => d.device_id}
+      rowLabel={(d) => d.device_name}
+      selected={canRetry ? selected : undefined}
+      onSelect={canRetry ? setSelected : undefined}
+      bulk={
+        <Button size="sm" icon={Check} disabled={!chosen.length}
+          onClick={() => acknowledge.ask({ configurationId: c.id, devices: chosen.map((d) => ({ id: d.device_id, name: d.device_name })) })}>
+          {chosen.length ? `Acknowledge failures on ${plural(chosen.length, "device")}…` : "None of them fails"}
+        </Button>
+      }
       searchPlaceholder="Search devices…"
       dense
       toolbar={
@@ -215,6 +231,7 @@ function DevicesTab({ c, canRetry }: { c: ConfigurationDetail; canRetry: boolean
               { id: "waiting", label: "Waiting", count: scope.clientId ? null : n.waiting },
               { id: "applied", label: c.mode === "report" ? "As set" : "Applied", count: scope.clientId ? null : n.applied },
               { id: "other", label: "Other", count: scope.clientId ? null : n.other },
+              ...((n.acknowledged ?? 0) > 0 || state === "acknowledged" ? [{ id: "acknowledged", label: "Acknowledged", count: scope.clientId ? null : n.acknowledged ?? 0 }] : []),
             ]}
           />
           {c.rollout && <Checkbox checked={pilot} onChange={setPilot} label="Pilot devices only" />}
@@ -227,6 +244,7 @@ function DevicesTab({ c, canRetry }: { c: ConfigurationDetail; canRetry: boolean
         </EmptyState>
       }
     />
+    </>
   );
 }
 
@@ -591,7 +609,7 @@ function Page({ id }: { id: number }) {
       {tab === "devices" && (
         <>
           <div className="mb-3"><DeviceCountsLine d={n} report={c.mode === "report"} /></div>
-          <DevicesTab c={c} canRetry={canRetry} />
+          <DevicesTab c={c} canRetry={canRetry} onChanged={refresh} />
         </>
       )}
       {tab === "used-by" && <UsedByTab c={c} canEdit={canEdit} onChanged={refresh} onTry={() => setTrying(true)} />}

@@ -982,6 +982,9 @@ func (m *module) ingestConfigurations(ctx context.Context, c *agentConn, data js
 			c.deviceID, kept, cfgServerTypes()); err != nil {
 			return err
 		}
+		if err := syncCfgAcks(ctx, tx, c.deviceID); err != nil {
+			return err
+		}
 		_, err := tx.Exec(ctx, `update devices set configurations_reported_at = now() where id = $1`, c.deviceID)
 		return err
 	})
@@ -1128,10 +1131,10 @@ func (m *module) onConfigurationRestart(ctx context.Context, c *agentConn, sever
 const cfgAlertAfter = time.Hour
 
 // evalConfigAlert opens the device's configuration alert when a configuration has failed for an hour without a break,
-// and resolves it when none has.
+// and resolves it when none has. Acknowledged failures do not count.
 func (m *module) evalConfigAlert(ctx context.Context, deviceID int64) {
 	rows, err := m.a.DB.Query(ctx, `select c.name, bool_or(dc.state_since <= now() - $2::interval) from device_configurations dc
-		join configurations c on c.id = dc.configuration_id where dc.device_id = $1 and dc.state = 'failed' and dc.mode = 'apply'
+		join configurations c on c.id = dc.configuration_id where dc.device_id = $1 and dc.state = 'failed' and dc.mode = 'apply' and not dc.acknowledged
 		group by c.id, c.name order by lower(c.name)`,
 		deviceID, fmt.Sprintf("%d seconds", int(cfgAlertAfter.Seconds())))
 	if err != nil {
@@ -1152,7 +1155,7 @@ func (m *module) evalConfigAlert(ctx context.Context, deviceID int64) {
 		var open bool
 		if m.a.DB.QueryRow(ctx, `select exists(select 1 from alerts where device_id = $1 and condition_key = 'configuration' and status <> 'resolved')`,
 			deviceID).Scan(&open) == nil && open {
-			m.resolveAlert(ctx, deviceID, "configuration", "No configuration on the device has failed for an hour any longer")
+			m.resolveAlert(ctx, deviceID, "configuration", "No configuration on the device has failed for an hour any longer, apart from acknowledged failures")
 		}
 		return
 	}

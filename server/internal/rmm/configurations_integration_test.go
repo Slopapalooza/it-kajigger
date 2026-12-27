@@ -400,6 +400,88 @@ func TestConfigurations(t *testing.T) {
 	if f := frames(); len(f) != 1 || f[0]["type"] != "configurations_retry" || fmt.Sprint(f[0]["ids"]) != fmt.Sprintf("[%d]", weakPart) {
 		t.Fatalf("retry frames: %v", f)
 	}
+	// Acknowledged, the failure is out of the alert, the counts, and Retry, until the part fails for another reason.
+	weakState := func() (part, whole string) {
+		t.Helper()
+		_, res := call("GET", fmt.Sprintf("/devices/%d/configurations", devA), nil)
+		for _, it := range res["items"].([]any) {
+			if im := it.(map[string]any); int64(im["configuration_id"].(float64)) == browserWeak {
+				return partsOf(im)[0]["state"].(string), im["state"].(string)
+			}
+		}
+		t.Fatal("the configuration is gone")
+		return
+	}
+	counts := func() string {
+		t.Helper()
+		_, res := call("GET", fmt.Sprintf("/configurations/%d", browserWeak), nil)
+		d := res["devices"].(map[string]any)
+		return fmt.Sprint(d["failed"], d["other"], d["acknowledged"])
+	}
+	ackPath, undoPath := fmt.Sprintf("/configurations/%d/acknowledge", browserWeak), fmt.Sprintf("/configurations/%d/unacknowledge", browserWeak)
+	onA := map[string]any{"device_ids": []int64{devA}, "part_ids": []int64{weakPart}, "note": "Replaced in March"}
+	code, res = call("POST", ackPath, map[string]any{})
+	want(code, res, 400, "acknowledge without devices")
+	who = limited
+	code, res = call("POST", ackPath, onA)
+	want(code, res, 404, "acknowledge on another client's device")
+	who = admin
+	code, res = call("POST", ackPath, onA)
+	if code != 200 || res["devices"].(float64) != 1 || res["parts"].(float64) != 1 {
+		t.Fatalf("acknowledge: %d %v", code, res)
+	}
+	if part, whole := weakState(); part != "acknowledged" || whole != "acknowledged" || countOpen() != 0 || counts() != "0 1 1" {
+		t.Fatalf("acknowledged: %s %s, %d alerts, counts %s", part, whole, open, counts())
+	}
+	if !strings.Contains(func() string { call("GET", fmt.Sprintf("/devices/%d/configurations", devA), nil); return lastBody }(), "Replaced in March") {
+		t.Fatalf("the note is missing: %s", lastBody)
+	}
+	for state, n := range map[string]float64{"failed": 0, "acknowledged": 1, "other": 1} {
+		code, res = call("GET", fmt.Sprintf("/configurations/%d/devices?state=%s&client_id=%d&q=CFG-A", browserWeak, state, clientA), nil)
+		if code != 200 || res["total"].(float64) != n {
+			t.Fatalf("devices %s: %d %v", state, code, res)
+		}
+	}
+	code, res = call("POST", fmt.Sprintf("/configurations/%d/retry", browserWeak), map[string]any{})
+	if code != 200 || res["sent"].(float64) != 0 {
+		t.Fatalf("retry of acknowledged failures: %d %v", code, res)
+	}
+	report(base...)
+	if part, _ := weakState(); part != "acknowledged" {
+		t.Fatalf("reported again: %s", part)
+	}
+	base[2]["detail"] = "the disk is full"
+	report(base...)
+	if part, _ := weakState(); part != "failed" || countOpen() != 0 || counts() != "1 0 0" {
+		t.Fatalf("a new reason: %s, %d alerts (the hour starts over), counts %s", part, open, counts())
+	}
+	// Both reasons are known now: going back to the first one is no news either.
+	code, res = call("POST", ackPath, onA)
+	want(code, res, 200, "acknowledge the second reason")
+	base[2]["detail"] = "access denied"
+	report(base...)
+	if part, _ := weakState(); part != "acknowledged" {
+		t.Fatalf("back to the first reason: %s", part)
+	}
+	code, res = call("POST", undoPath, map[string]any{"device_ids": []int64{devA}})
+	if part, _ := weakState(); code != 200 || res["parts"].(float64) != 1 || part != "failed" {
+		t.Fatalf("undo: %d %v %s", code, res, part)
+	}
+	// Once the part applied, the same failure is news again.
+	code, res = call("POST", ackPath, onA)
+	want(code, res, 200, "acknowledge again")
+	base[2]["state"] = "applied"
+	report(base...)
+	base[2]["state"] = "failed"
+	report(base...)
+	if part, _ := weakState(); part != "failed" {
+		t.Fatalf("failed again after it applied: %s", part)
+	}
+	mustExec(t, ctx, a.DB, `update device_configurations set state_since = now() - interval '2 hours' where device_id = $1 and state = 'failed'`, devA)
+	m.evalConfigAlert(ctx, devA)
+	if countOpen() != 1 {
+		t.Fatal("no alert for the failure that came back")
+	}
 	base[2]["state"] = "applied"
 	report(base...)
 	if countOpen() != 0 {

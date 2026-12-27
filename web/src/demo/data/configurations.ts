@@ -468,7 +468,19 @@ function partState(d: DemoDevice, rec: Rec, part: Part, allSkipped: boolean, ind
   };
 }
 
-const ORDER = ["failed", "differs", "unsupported", "waiting_secret", "waiting_download", "waiting_network", "waiting_restart", "in_progress", "pending", "removing", "waiting_sign_in", "applied", "overridden", "not_applicable"];
+/** Failures acknowledged in this visit, and one that was before: a PC whose vendor does not support Secure Boot. */
+const acks = new Map<string, { at: string; by_name: string; note: string }>();
+let acksSeeded = false;
+function ackOf(deviceId: number, part: { part_id: number; type: string; state: string }) {
+  if (!acksSeeded) {
+    acksSeeded = true;
+    const pc = deviceByName("HVD-WS-102");
+    for (const r of records) for (const p of r.parts) if (p.type === "bitlocker") acks.set(`${pc.id}:${p.id}`, { at: daysAgo(9), by_name: "Jordan Ellis", note: "Drives the panoramic X-ray; its vendor does not support Secure Boot" });
+  }
+  return part.state === "failed" ? acks.get(`${deviceId}:${part.part_id}`) : undefined;
+}
+
+const ORDER = ["failed", "differs", "unsupported", "waiting_secret", "waiting_download", "waiting_network", "waiting_restart", "in_progress", "pending", "removing", "waiting_sign_in", "applied", "acknowledged", "overridden", "not_applicable"];
 const worst = (states: string[]) => states.reduce((a, b) => (ORDER.indexOf(b) < ORDER.indexOf(a) ? b : a), "not_applicable");
 
 /** Every device a configuration applies to: its worst part state and a row per part. */
@@ -483,7 +495,10 @@ export function deviceRows(r: Rec) {
     const has = given(r, d)!;
     const parts = hit.parts.map(({ part, skipped, by }) => ({
       ...partState(d, r, part, skipped.length > 0 && skipped.length === keysOf(part).length, index, has.mode), skipped_keys: skipped, overridden_by: by,
-    }));
+    })).map((p) => {
+      const ack = ackOf(d.id, p);
+      return ack ? { ...p, state: "acknowledged", acknowledged: ack } : p;
+    });
     rows.push({
       device_id: d.id, device_name: d.hostname, client_id: d.client_id, client_name: d.client_name, online: d.online, agent_supported: !tooOld(d),
       sources: hit.sources, state: worst(parts.map((p) => p.state)), revision: tooOld(d) ? null : d.online || r.pilot ? has.revision : Math.max(1, r.revision - 1), parts,
@@ -493,6 +508,7 @@ export function deviceRows(r: Rec) {
   return rows;
 }
 
+const hasAck = (d: Record<string, any>) => d.parts.some((p: { state: string }) => p.state === "acknowledged");
 const group = (s: string) => (["applied", "differs", "failed"].includes(s) ? s : ["pending", "waiting_sign_in", "waiting_secret", "waiting_download", "waiting_network", "waiting_restart", "in_progress", "removing"].includes(s) ? "waiting" : "other");
 
 /** The device where the domain refused the join account (the first Bluewater workstation that gets the setup bundle). */
@@ -526,7 +542,7 @@ function rolloutOf(r: Rec, n: ConfigDeviceCounts): ConfigRollout | null {
 function row(r: Rec, clientId?: number | null) {
   const rows = deviceRows(r).filter((d) => !clientId || d.client_id === clientId);
   const count = (ds: Record<string, any>[]) => {
-    const n = { applied: 0, waiting: 0, differs: 0, failed: 0, other: 0 };
+    const n = { applied: 0, waiting: 0, differs: 0, failed: 0, other: 0, acknowledged: ds.filter(hasAck).length };
     for (const d of ds) n[group(d.state) as keyof typeof n]++;
     return n;
   };
@@ -694,7 +710,12 @@ function allAdminPasswords(): Record<string, any>[] {
 
 /** A device's configurations by state, for its compliance (compliance.ts). */
 export function configurationStates(d: DemoDevice): { name: string; state: string }[] {
-  return resolved(d).map(({ rec }) => ({ name: rec.name, state: String(deviceRows(rec).find((x) => x.device_id === d.id)?.state) }));
+  return resolved(d).map(({ rec }) => {
+    const one = deviceRows(rec).find((x) => x.device_id === d.id);
+    // An acknowledged failure still counts, except BitLocker's: the encryption check reports it.
+    const fails = one?.parts.some((p: { state: string; type: string }) => p.state === "acknowledged" && p.type !== "bitlocker");
+    return { name: rec.name, state: fails ? "failed" : String(one?.state) };
+  });
 }
 
 const deviceOf = (id: string) => {
@@ -855,7 +876,7 @@ export function register() {
     const clientId = c.query.get("client_id");
     if (clientId) rows = rows.filter((d) => String(d.client_id) === clientId);
     const state = c.query.get("state");
-    if (state) rows = rows.filter((d) => group(d.state) === state);
+    if (state) rows = rows.filter((d) => (state === "acknowledged" ? hasAck(d) : group(d.state) === state));
     if (c.query.get("pilot")) rows = rows.filter((d) => String(d.pilot) === c.query.get("pilot"));
     const text = (c.query.get("q") ?? "").trim().toLowerCase();
     if (text) rows = rows.filter((d) => String(d.device_name).toLowerCase().includes(text));
@@ -873,6 +894,25 @@ export function register() {
     const sent = rows.filter((d) => d.online).length;
     return { sent, skipped: rows.filter((d) => !d.online).map((d) => ({ device_id: d.device_id, device_name: d.device_name, reason: "offline" })) };
   });
+  const ackCall = (undo: boolean) => (c: Ctx) => {
+    const ids = ((c.body?.device_ids ?? []) as number[]).map(Number);
+    const only = ((c.body?.part_ids ?? []) as number[]).map(Number);
+    const hit = new Set<number>();
+    let n = 0;
+    for (const d of deviceRows(recOf(c.params.id!)).filter((x) => ids.includes(x.device_id))) {
+      for (const p of d.parts as { part_id: number; state: string }[]) {
+        if (p.state !== (undo ? "acknowledged" : "failed") || (only.length && !only.includes(p.part_id))) continue;
+        const key = `${d.device_id}:${p.part_id}`;
+        if (undo) acks.delete(key);
+        else acks.set(key, { at: new Date().toISOString(), by_name: "Alex Morgan", note: String(c.body?.note ?? "") });
+        hit.add(d.device_id);
+        n++;
+      }
+    }
+    return { devices: hit.size, parts: n };
+  };
+  on("POST", "/rmm/configurations/:id/acknowledge", ackCall(false));
+  on("POST", "/rmm/configurations/:id/unacknowledge", ackCall(true));
   on("POST", "/rmm/configurations/:id/policies", () => { throw notSaved(); });
   on("DELETE", "/rmm/configurations/:id/policies/:policyId", () => { throw notSaved(); });
   get("/rmm/devices/:id/configurations", (c) => {

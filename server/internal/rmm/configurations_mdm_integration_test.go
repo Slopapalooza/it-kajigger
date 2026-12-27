@@ -417,6 +417,29 @@ func TestConfigurationPilots(t *testing.T) {
 	if err := m.recheckBitlocker(ctx, pilotDev); err != nil || jobs() != 2 || state() != "failed" {
 		t.Fatalf("blocked: %v, %d jobs, state %s", err, jobs(), state())
 	}
+	// Acknowledged, it stays so when the configuration changes, and is a failure again for another reason.
+	shown := func() string {
+		t.Helper()
+		if _, err := m.evalBitlocker(ctx, pilotDev, false); err != nil {
+			t.Fatal(err)
+		}
+		n := call(200, "GET", fmt.Sprintf("/configurations/%d", blID), nil)["devices"].(map[string]any)
+		row := call(200, "GET", fmt.Sprintf("/configurations/%d/devices?q=PILOT", blID), nil)["items"].([]any)[0].(map[string]any)
+		return fmt.Sprintf("%v, %v failed, %v acknowledged", row["state"], n["failed"], n["acknowledged"])
+	}
+	call(200, "POST", fmt.Sprintf("/configurations/%d/acknowledge", blID), map[string]any{"device_ids": []int64{pilotDev}})
+	if s := shown(); s != "acknowledged, 0 failed, 1 acknowledged" {
+		t.Fatalf("acknowledged: %s", s)
+	}
+	changed := call(200, "PATCH", fmt.Sprintf("/configurations/%d", blID), map[string]any{
+		"parts": []any{map[string]any{"id": blPart, "type": "bitlocker", "settings": map[string]any{"method": "XtsAes256"}}}})
+	if s := shown(); num(changed["revision"]) != 2 || s != "acknowledged, 0 failed, 1 acknowledged" {
+		t.Fatalf("after a new revision: %s", s)
+	}
+	mustExec(t, ctx, a.DB, `update devices set encryption = replace(encryption::text, 'Not ready.', 'No TPM was found.')::jsonb where id = $1`, pilotDev)
+	if s := shown(); s != "failed, 1 failed, 0 acknowledged" {
+		t.Fatalf("another reason: %s", s)
+	}
 	encryption(pilotDev, off)
 	if m.noteEncryptionReport(ctx, pilotDev); jobs() != 3 || state() != "in_progress" {
 		t.Fatalf("the report after a refresh: %d jobs, state %s", jobs(), state())

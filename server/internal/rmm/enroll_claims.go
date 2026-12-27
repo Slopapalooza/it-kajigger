@@ -686,6 +686,13 @@ func (m *module) acceptClaim(ctx context.Context, dev *deviceBrief, claimID int6
 		if _, err = tx.Exec(ctx, `delete from device_configurations where device_id = $1 and not (type = any($2))`, dev.ID, cfgServerTypes()); err != nil {
 			return err
 		}
+		// What was acknowledged about the computer before says nothing about this one.
+		if _, err = tx.Exec(ctx, `delete from configuration_acknowledgments where device_id = $1`, dev.ID); err != nil {
+			return err
+		}
+		if err = syncCfgAcks(ctx, tx, dev.ID); err != nil {
+			return err
+		}
 		// Installed ones too: one that is listed as missing again keeps its date.
 		if _, err = tx.Exec(ctx, `update device_patches set missing_since = now() where device_id = $1`, dev.ID); err != nil {
 			return err

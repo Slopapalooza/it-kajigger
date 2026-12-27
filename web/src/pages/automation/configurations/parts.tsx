@@ -1,8 +1,8 @@
 // How configuration states, device counts, users, and sources are shown, on the configuration pages and the device page.
-import { AlertTriangle, ChevronDown, ChevronRight, User } from "lucide-react";
-import { useState } from "react";
+import { AlertTriangle, Check, ChevronDown, ChevronRight, User } from "lucide-react";
+import { useState, type ReactNode } from "react";
 import { Link } from "react-router";
-import { Badge, cx, Tooltip } from "@/components/ui";
+import { Badge, Button, cx, Tooltip } from "@/components/ui";
 import { fmtDate, fmtDateTime, plural, timeAgo } from "@/lib/format";
 import {
   CONFIG_TYPE_ORDER, CONFIG_TYPES, keyLabel, stateOf, typeIcon,
@@ -48,15 +48,42 @@ export function DeviceCountsLine({ d, empty = "None", report }: { d: ConfigDevic
         {differs > 0 && <Tooltip content="Report only: these devices have something else than the configuration sets"><span className="font-medium text-amber-800 tabular-nums">{differs} differ</span></Tooltip>}
         {waiting > 0 && <Tooltip content="Pending, being encrypted, waiting for a sign-in, the server, the network, or a restart, or being undone"><span className="text-ink-500 tabular-nums">{waiting} waiting</span></Tooltip>}
         <span className="text-ink-700 tabular-nums">{applied} {report ? "as set" : "applied"}</span>
-        {other > 0 && <Tooltip content="Not applicable, overridden by a stronger configuration, or the agent is too old"><span className="text-ink-400 tabular-nums">{other} other</span></Tooltip>}
+        {other > 0 && <Tooltip content="Not applicable, acknowledged failures, overridden by a stronger configuration, or the agent is too old"><span className="text-ink-400 tabular-nums">{other} other</span></Tooltip>}
       </div>
     </div>
   );
 }
 
-/** Per-user rows of a user-scope configuration. */
+/** A line that opens to what is not worth showing at once. */
+function Fold({ label, children }: { label: string; children: ReactNode }) {
+  const [open, setOpen] = useState(false);
+  const Icon = open ? ChevronDown : ChevronRight;
+  return (
+    <div className="mt-1">
+      <button type="button" data-noclick aria-expanded={open} onClick={(e) => { e.stopPropagation(); setOpen((o) => !o); }}
+        className="inline-flex items-center gap-1 text-[12.5px] text-ink-500 hover:text-ink-900">
+        <Icon className="size-3.5" aria-hidden />{label}
+      </button>
+      {open && <div className="pl-[18px]">{children}</div>}
+    </div>
+  );
+}
+
+/** Users a user-scope part failed for, and the others folded. */
 export function UsersList({ users }: { users: ConfigUserState[] | null | undefined }) {
-  if (!users?.length) return null;
+  const failed = (users ?? []).filter((u) => u.state === "failed");
+  const rest = (users ?? []).filter((u) => u.state !== "failed");
+  return (
+    <>
+      <UserRows users={failed} />
+      {rest.length === 1 && !failed.length ? <UserRows users={rest} />
+        : rest.length > 0 && <Fold label={failed.length ? plural(rest.length, "other user") : plural(rest.length, "user")}><UserRows users={rest} /></Fold>}
+    </>
+  );
+}
+
+function UserRows({ users }: { users: ConfigUserState[] }) {
+  if (!users.length) return null;
   return (
     <ul className="mt-1.5 space-y-1">
       {users.map((u) => (
@@ -75,17 +102,27 @@ export function UsersList({ users }: { users: ConfigUserState[] | null | undefin
 const keyName = (key: string, part?: { key_labels?: Record<string, string> }) => part?.key_labels?.[key.toLowerCase()] ?? keyLabel(key);
 
 /**
- * Settings with a state of their own (failed, contested, or not applicable here). Applied ones are not repeated, and
+ * Settings with a state of their own (failed or contested; those not applicable here are folded). Applied ones are not repeated, and
  * neither is the only setting of a part (a domain join, a device name) when it says what the part already does.
  */
 export function KeysList({ keys, part }: { keys: ConfigKeyState[] | null | undefined; part?: { state: string; detail: string | null; key_labels?: Record<string, string> } }) {
   const all = keys ?? [];
   const same = (k: ConfigKeyState) => all.length === 1 && k.state === part?.state && (!k.detail || k.detail === part.detail);
   const shown = all.filter((k) => k.state !== "applied" && !same(k));
-  if (!shown.length) return null;
+  const na = shown.filter((k) => k.state === "not_applicable");
+  return (
+    <>
+      <KeyRows keys={shown.filter((k) => k.state !== "not_applicable")} part={part} />
+      {na.length > 0 && <Fold label={`${plural(na.length, "setting")} ${na.length === 1 ? "does" : "do"} not apply here`}><KeyRows keys={na} part={part} /></Fold>}
+    </>
+  );
+}
+
+function KeyRows({ keys, part }: { keys: ConfigKeyState[]; part?: { key_labels?: Record<string, string> } }) {
+  if (!keys.length) return null;
   return (
     <ul className="mt-1.5 space-y-1">
-      {shown.map((k) => (
+      {keys.map((k) => (
         <li key={k.key} className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[12.5px]">
           <span className="font-medium text-ink-800">{keyName(k.key, part)}</span>
           <ConfigStateBadge state={k.state} />
@@ -168,13 +205,35 @@ export function RotationLine({ r }: { r: ConfigRotation }) {
   );
 }
 
+/** Acknowledging a part's failure on the device shown, and taking that back. Absent for those who may not. */
+export type AckActions = { onAcknowledge: (part: ConfigPartState) => void; onUndo: (part: ConfigPartState) => void };
+
+function AckLine({ part, ack }: { part: ConfigPartState; ack?: AckActions }) {
+  if (part.state === "failed" && ack) {
+    return <span data-noclick className="mt-1 block"><Button size="sm" icon={Check} onClick={() => ack.onAcknowledge(part)}>Acknowledge…</Button></span>;
+  }
+  const a = part.acknowledged;
+  if (!a) return null;
+  return (
+    <p className="mt-0.5 text-[12.5px] break-words text-ink-500">
+      Acknowledged {a.by_name ? `by ${a.by_name} ` : ""}<Tooltip content={fmtDateTime(a.at)}><span>{timeAgo(a.at)}</span></Tooltip>{a.note && `: ${a.note}`}
+      {ack && <> · <button type="button" data-noclick onClick={(e) => { e.stopPropagation(); ack.onUndo(part); }} className="font-medium text-brand-700 hover:underline">Show as failed again</button></>}
+    </p>
+  );
+}
+
+/** What an acknowledged part failed with, without the red. */
+const quiet = <T extends { state: string }>(list: T[] | null | undefined) => (list ?? []).map((x) => (x.state === "failed" ? { ...x, state: "acknowledged" } : x));
+
 /** The detail of one part on one device: what failed, warnings, settings with a state of their own, users. */
-function PartDetail({ part }: { part: ConfigPartState }) {
+function PartDetail({ part: given, ack }: { part: ConfigPartState; ack?: AckActions }) {
   const scope = useScope();
+  const part = given.state === "acknowledged" ? { ...given, keys: quiet(given.keys), users: quiet(given.users) } : given;
   return (
     <>
       {part.detail && <p className={cx("mt-0.5 text-[12.5px] break-words", part.state === "failed" ? "text-red-700" : "text-ink-600")}>{part.detail}</p>}
       {part.rotation && <RotationLine r={part.rotation} />}
+      <AckLine part={part} ack={ack} />
       <Warnings warnings={part.warnings} />
       <KeysList keys={part.keys} part={part} />
       <UsersList users={part.users} />
@@ -196,20 +255,34 @@ function PartDetail({ part }: { part: ConfigPartState }) {
   );
 }
 
-const needsLook = (p: ConfigPartState) => p.state === "failed" || p.state === "differs" || (p.keys ?? []).some((k) => k.state === "contested" || k.state === "failed");
+const needsLook = (p: ConfigPartState) => p.state !== "acknowledged" && (p.state === "failed" || p.state === "differs" || (p.keys ?? []).some((k) => k.state === "contested" || k.state === "failed"));
 
 /**
  * The parts of a bundle on one device. One part shows its detail directly; several fold into a line that says how
- * they are doing and opens to a row per part (open from the start when one needs a look).
+ * they are doing and opens to a row per part (open from the start when one needs a look). Parts that do not apply to the
+ * device are folded and not counted.
  */
-export function PartStates({ parts, report }: { parts: ConfigPartState[] | null | undefined; report?: boolean }) {
+export function PartStates({ parts, report, ack }: { parts: ConfigPartState[] | null | undefined; report?: boolean; ack?: AckActions }) {
   const list = parts ?? [];
   const [open, setOpen] = useState(() => list.some(needsLook));
   if (list.length === 0) return null;
-  if (list.length === 1) return <PartDetail part={list[0]!} />;
+  if (list.length === 1) return <PartDetail part={list[0]!} ack={ack} />;
+  const here = list.filter((p) => p.state !== "not_applicable");
+  const na = list.filter((p) => p.state === "not_applicable");
   const applied = list.filter((p) => p.state === "applied").length;
   const failed = list.filter((p) => p.state === "failed").length;
   const differ = list.filter((p) => p.state === "differs").length;
+  const known = list.filter((p) => p.state === "acknowledged").length;
+  const row = (p: ConfigPartState) => (
+    <li key={p.part_id}>
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[13px]">
+        <TypeIcon type={p.type} className="size-3.5 text-ink-400" />
+        <span className="font-medium text-ink-800">{p.label}</span>
+        <ConfigStateBadge state={p.state} report={report} />
+      </div>
+      <PartDetail part={p} ack={ack} />
+    </li>
+  );
   const checked = list.map((p) => p.checked_at).filter(Boolean).sort().pop();
   return (
     <div className="mt-1">
@@ -217,23 +290,17 @@ export function PartStates({ parts, report }: { parts: ConfigPartState[] | null 
         className="inline-flex items-center gap-1 text-[12.5px] text-ink-600 hover:text-ink-900">
         {open ? <ChevronDown className="size-3.5" aria-hidden /> : <ChevronRight className="size-3.5" aria-hidden />}
         <span>
-          {applied} of {plural(list.length, "part")} {report ? "as set" : "applied"}{differ ? <span className="font-medium text-amber-800">, {differ} {differ === 1 ? "differs" : "differ"}</span> : null}{failed ? <span className="font-medium text-red-700">, {failed} failed</span> : null}
+          {here.length ? <>{applied} of {plural(here.length, "part")} {report ? "as set" : "applied"}</> : `None of the ${list.length} parts applies here`}{differ ? <span className="font-medium text-amber-800">, {differ} {differ === 1 ? "differs" : "differ"}</span> : null}{failed ? <span className="font-medium text-red-700">, {failed} failed</span> : null}{known ? `, ${known} acknowledged` : ""}
           {checked && !open && <span className="text-ink-400"> · checked {timeAgo(checked)}</span>}
         </span>
       </button>
       {open && (
-        <ul className="mt-1 space-y-2 border-l-2 border-ink-100 pl-3">
-          {list.map((p) => (
-            <li key={p.part_id}>
-              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[13px]">
-                <TypeIcon type={p.type} className="size-3.5 text-ink-400" />
-                <span className="font-medium text-ink-800">{p.label}</span>
-                <ConfigStateBadge state={p.state} report={report} />
-              </div>
-              <PartDetail part={p} />
-            </li>
-          ))}
-        </ul>
+        <div className="mt-1 border-l-2 border-ink-100 pl-3">
+          {here.length > 0 && <ul className="space-y-2">{here.map(row)}</ul>}
+          {na.length > 0 && (here.length
+            ? <Fold label={`${plural(na.length, "part")} ${na.length === 1 ? "does" : "do"} not apply here`}><ul className="mt-1 space-y-2">{na.map(row)}</ul></Fold>
+            : <ul className="space-y-2">{na.map(row)}</ul>)}
+        </div>
       )}
     </div>
   );

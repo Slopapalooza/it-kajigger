@@ -37,17 +37,18 @@ type dcReport struct {
 	LastDriftAt      *time.Time
 	Rotation         map[string]any // admin_password parts (16.34); nil for others
 	Mode             string         // apply | report, as reported
+	Acked            bool           // it failed only for reasons a technician acknowledged (configurations_ack.go)
 }
 
 const dcReportCols = `dc.part_id, dc.type, dc.revision, dc.state, dc.detail, dc.warnings::text, dc.keys::text, dc.users::text, dc.applied_at,
-	dc.checked_at, dc.drift_corrections, dc.last_drift_at, dc.rotation::text, dc.mode`
+	dc.checked_at, dc.drift_corrections, dc.last_drift_at, dc.rotation::text, dc.mode, dc.acknowledged`
 
 func scanDCReport(scan func(dest ...any) error, extra ...any) (*dcReport, error) {
 	var rep dcReport
 	var warnings, keys, users string
 	var rotation *string
 	dest := append(extra, &rep.PartID, &rep.Type, &rep.Revision, &rep.State, &rep.Detail, &warnings, &keys, &users, &rep.AppliedAt,
-		&rep.CheckedAt, &rep.DriftCorrections, &rep.LastDriftAt, &rotation, &rep.Mode)
+		&rep.CheckedAt, &rep.DriftCorrections, &rep.LastDriftAt, &rotation, &rep.Mode, &rep.Acked)
 	if err := scan(dest...); err != nil {
 		return nil, err
 	}
@@ -138,6 +139,8 @@ func cfgStateRank(state string) int {
 		return 10
 	}
 	switch state {
+	case "acknowledged":
+		return 4
 	case "unsupported":
 		return 3
 	case "overridden":
@@ -157,8 +160,9 @@ func emptyIfNil[T any](s []T) []T {
 
 // cfgPartsView builds the per-part rows of one configuration on one device: the parts the server resolved (rc, nil
 // when none apply), in bundle order, then parts only the agent still reports (being removed). It returns them with the
-// configuration's state (its worst part's), that part's detail, and the lowest revision the agent reported.
-func cfgPartsView(rc *resolvedConfig, reports map[int64]*dcReport, labels map[int64]string) (parts []map[string]any, state, detail string, revision *int) {
+// configuration's state (its worst part's), that part's detail, and the lowest revision the agent reported. A part that
+// failed only for reasons a technician acknowledged (acks, by part) shows as acknowledged.
+func cfgPartsView(rc *resolvedConfig, reports map[int64]*dcReport, acks map[int64]*cfgAck, labels map[int64]string) (parts []map[string]any, state, detail string, revision *int) {
 	parts = []map[string]any{}
 	worst := -1
 	add := func(partID int64, typ, label string, rp *resolvedPart) {
@@ -170,6 +174,16 @@ func cfgPartsView(rc *resolvedConfig, reports map[int64]*dcReport, labels map[in
 		row := map[string]any{"part_id": partID, "type": typ, "label": label, "state": st, "detail": det, "revision": nil,
 			"warnings": []string{}, "keys": []map[string]any{}, "users": []map[string]any{}, "applied_at": nil, "checked_at": nil,
 			"drift_corrections": 0, "last_drift_at": nil, "skipped_keys": []string{}, "overridden_by": []cfgOverride{}}
+		if st == "failed" {
+			from := rep
+			if rp != nil && rp.Problem != "" {
+				from = nil
+			}
+			if ack := acks[partID]; ack.covers(cfgFailReasons(det, from)) {
+				st = "acknowledged"
+				row["state"], row["acknowledged"] = st, map[string]any{"at": ack.At, "by_name": ack.By, "note": ack.Note}
+			}
+		}
 		if rep != nil {
 			row["revision"], row["warnings"], row["keys"], row["users"] = rep.Revision, emptyIfNil(rep.Warnings), emptyIfNil(rep.Keys), emptyIfNil(rep.Users)
 			row["applied_at"], row["checked_at"], row["drift_corrections"], row["last_drift_at"] = rep.AppliedAt, rep.CheckedAt, rep.DriftCorrections, rep.LastDriftAt
@@ -335,9 +349,9 @@ func (m *module) configurationDevices(w http.ResponseWriter, r *http.Request) er
 	}
 	want := q.Get("state")
 	switch want {
-	case "", "applied", "waiting", "differs", "failed", "other":
+	case "", "applied", "waiting", "differs", "failed", "acknowledged", "other":
 	default:
-		return httpx.BadRequest("state must be applied, waiting, differs, failed, or other")
+		return httpx.BadRequest("state must be applied, waiting, differs, failed, acknowledged, or other")
 	}
 	wantPilot := q.Get("pilot")
 	if wantPilot != "" && wantPilot != "true" && wantPilot != "false" {
@@ -408,6 +422,10 @@ func (m *module) configurationDevices(w http.ResponseWriter, r *http.Request) er
 		reports[did][rep.PartID] = rep
 	}
 	rrows.Close()
+	acks, err := m.loadCfgAcks(ctx, "a.configuration_id = $1", id)
+	if err != nil {
+		return err
+	}
 	labels, err := m.cfgPartLabels(r, []int64{id})
 	if err != nil {
 		return err
@@ -424,8 +442,15 @@ func (m *module) configurationDevices(w http.ResponseWriter, r *http.Request) er
 			return err
 		}
 		rc := configIn(list, id)
-		parts, state, detail, revision := cfgPartsView(rc, reports[c.id], labels)
-		if state == "" || want != "" && cfgStateGroup(state) != want {
+		parts, state, detail, revision := cfgPartsView(rc, reports[c.id], acks[c.id], labels)
+		if state == "" {
+			continue
+		}
+		if want == "acknowledged" {
+			if !slices.ContainsFunc(parts, func(p map[string]any) bool { return p["state"] == "acknowledged" }) {
+				continue
+			}
+		} else if want != "" && cfgStateGroup(state) != want {
 			continue
 		}
 		pilot := rc != nil && rc.Pilot
@@ -500,13 +525,17 @@ func (m *module) deviceConfigurations(w http.ResponseWriter, r *http.Request) er
 		reportedOnly[cid] = info
 	}
 	rows.Close()
+	acks, err := m.loadCfgAcks(ctx, "a.device_id = $1", id)
+	if err != nil {
+		return err
+	}
 	labels, err := m.cfgPartLabels(r, order)
 	if err != nil {
 		return err
 	}
 	items := []map[string]any{}
 	add := func(cid int64, name string, current int, rc *resolvedConfig) {
-		parts, state, detail, revision := cfgPartsView(rc, reports[cid], labels)
+		parts, state, detail, revision := cfgPartsView(rc, reports[cid], acks[id], labels)
 		if state == "" {
 			return
 		}
@@ -567,7 +596,7 @@ func (m *module) retryConfiguration(w http.ResponseWriter, r *http.Request) erro
 	var sql string
 	if len(in.DeviceIDs) == 0 {
 		sql = `select distinct d.id, coalesce(d.display_name, d.hostname) from device_configurations dc join devices d on d.id = dc.device_id
-			where dc.configuration_id = $1 and dc.state = 'failed' and ` + cond
+			where dc.configuration_id = $1 and dc.state = 'failed' and not dc.acknowledged and ` + cond
 	} else {
 		args = append(args, in.DeviceIDs)
 		sql = fmt.Sprintf(`select d.id, coalesce(d.display_name, d.hostname) from devices d where d.id = any($%d) and $1::bigint > 0 and %s`, len(args), cond)

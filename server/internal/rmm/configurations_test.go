@@ -394,17 +394,17 @@ func TestConfigurationDeviceState(t *testing.T) {
 	rc = &resolvedConfig{ID: 1, Revision: 3, Parts: []resolvedPart{{ID: 11, Type: "wifi", Label: "Office"}, {ID: 12, Type: "browser", Label: "Chrome and Edge"}}}
 	reports := map[int64]*dcReport{11: {PartID: 11, Type: "wifi", Revision: 3, State: "applied"},
 		12: {PartID: 12, Type: "browser", Revision: 3, State: "failed", Detail: "boom"}, 9: {PartID: 9, Type: "wifi", Revision: 2, State: "removing"}}
-	parts, state, detail, rev := cfgPartsView(rc, reports, map[int64]string{})
+	parts, state, detail, rev := cfgPartsView(rc, reports, nil, map[int64]string{})
 	if len(parts) != 3 || parts[2]["part_id"] != int64(9) || parts[2]["label"] != "Wi-Fi network" || state != "failed" ||
 		detail != "Chrome and Edge: boom" || rev == nil || *rev != 2 {
 		t.Fatalf("view: %v %s %q %v", parts, state, detail, rev)
 	}
 	reports[12].State = "applied"
 	delete(reports, 9)
-	if _, state, _, _ := cfgPartsView(rc, reports, nil); state != "applied" {
+	if _, state, _, _ := cfgPartsView(rc, reports, nil, nil); state != "applied" {
 		t.Fatalf("all applied: %s", state)
 	}
-	if parts, state, detail, _ := cfgPartsView(&resolvedConfig{Revision: 1, Parts: []resolvedPart{{ID: 5, Type: "taskbar", Label: "Taskbar and Start", Unsupported: true}}}, nil, nil); len(parts) != 1 ||
+	if parts, state, detail, _ := cfgPartsView(&resolvedConfig{Revision: 1, Parts: []resolvedPart{{ID: 5, Type: "taskbar", Label: "Taskbar and Start", Unsupported: true}}}, nil, nil, nil); len(parts) != 1 ||
 		state != "unsupported" || strings.HasPrefix(detail, "Taskbar") {
 		t.Fatalf("one part: %s %q", state, detail)
 	}
