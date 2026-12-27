@@ -1,0 +1,44 @@
+# OpenSSF Scorecard: an outside project's checks of how this repository is run (pinned dependencies, token
+# permissions, branch rules, code review, fuzzing, signed releases, and more), scored from 0 to 10. The result is
+# published at https://scorecard.dev/viewer/?uri=github.com/Slopapalooza/it-kajigger, so anyone can read the
+# score and what lowers it.
+#
+# Runs every week, on each push to main, and when a branch rule changes. The results are not sent to code
+# scanning: that list is kept for flaws in the code.
+#
+# Publishing has rules of its own (the Scorecard action's README, "Workflow Restrictions"): no write permission
+# and no environment at the top, and the job runs nothing but the checkout, the Scorecard action, and the upload.
+name: scorecard
+
+on:
+  branch_protection_rule:
+  schedule:
+    - cron: "23 5 * * 2" # Tuesdays, 05:23 UTC
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  analysis:
+    name: Scorecard
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write # proves to the Scorecard service that the result comes from this repository
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5 # v2.6.0
+        with:
+          results_file: results.sarif
+          results_format: sarif
+          publish_results: true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scorecard-results
+          path: results.sarif
+          retention-days: 14
