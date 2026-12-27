@@ -454,6 +454,42 @@ func TestUpdateRepairByPolicy(t *testing.T) {
 }
 
 // The codes stored before this version are rewritten once: the statement of migration 0333 itself, on rows as they were.
+// Another program disabled the Windows Update service during the installation: the page says so, and nothing is repaired.
+func TestUpdateFailureServiceTurnedOff(t *testing.T) {
+	r := newUpdRig(t)
+	now := time.Now()
+	booted := now.Add(-72 * time.Hour)
+	r.scan(booted, []map[string]any{}, nil, win25H2)
+	r.approve(win25H2)
+	ep := r.policy(true, "if_required")
+	cause := func(when, want string) updateCause {
+		t.Helper()
+		list := r.failing()
+		if len(list) != 1 || list[0].Cause.Key != want {
+			t.Fatalf("%s: %+v, want %s", when, list, want)
+		}
+		return list[0].Cause
+	}
+	const suspended = -1047526943 // 0xC19001E1
+	first := now.Add(-3 * time.Hour)
+	r.result(win25H2, "failed", suspended, first, false)
+	cause("only the code", "unknown")
+
+	off := map[string]any{"service_off": map[string]any{"at": rfcTime(first.Add(-9 * time.Second)), "times": 84}}
+	r.scan(booted, []map[string]any{failure(win25H2, "0xC19001E1", first, off)}, nil, win25H2)
+	c := cause("the device's records", "service_turned_off")
+	if c.Confidence != causeFound || len(c.Repairs) != 0 || !strings.Contains(c.Detail, "disabled 9 seconds before the failure, and at least 84 times") {
+		t.Errorf("the cause: %+v", c)
+	}
+	mustExec(t, r.ctx, r.m.a.DB, `update device_patches set retry_after = null where device_id = $1`, r.deviceID)
+	if r.m.startAutoRepair(r.ctx, r.deviceID, ep) || r.open() != "" {
+		t.Errorf("a repair started by itself: %q", r.open())
+	}
+	// What was found for one failure says nothing about the next.
+	r.result(win25H2, "failed", suspended, now, false)
+	cause("a new failure", "unknown")
+}
+
 func TestUpdateFailureOldCodes(t *testing.T) {
 	r := newUpdRig(t)
 	file, err := os.ReadFile("internal/db/migrations/0333_update_failures.sql")

@@ -253,7 +253,7 @@ func (m *module) readFailing(ctx context.Context, cond string, arg any) ([]faili
 			return u, err
 		}
 		_ = json.Unmarshal(evidence, &u.Evidence)
-		f.Code, f.Error, f.Evidence = u.Code, u.Error, u.Evidence
+		f.Code, f.Error, f.FailedAt, f.Evidence = u.Code, u.Error, u.FailedAt, u.Evidence
 		u.Cause = causeOf(f, now)
 		return u, nil
 	})

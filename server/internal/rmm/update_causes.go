@@ -63,7 +63,8 @@ type updateEvidence struct {
 	Note            string          `json:"note,omitempty"`
 }
 
-// serviceOff says that the Windows Update service was turned off right before the failure, and how often in the 7 days up to it.
+// serviceOff says that the Windows Update service was disabled right before the failure, and how often in the 7 days up to it, as
+// far as the device's event log goes back.
 type serviceOff struct {
 	At    string `json:"at"`
 	Times int    `json:"times"`
@@ -102,8 +103,8 @@ var (
 	causeAntivirus = updateCause{Key: "antivirus", Title: "Another program got in the way, usually an antivirus product.",
 		Next: "Restart the device and try again. If it fails again, look at the antivirus product on the device.", Repairs: []string{repairRestart}}
 	// No repair: what turned the service off would do so again.
-	causeTurnedOff = updateCause{Key: "service_turned_off", Title: "Something on the device turned off Windows Update during the installation.",
-		Next: "Look for another management tool or a script that does this, and remove it from the device. Turning off updates in that tool's settings may not be enough. Then try again."}
+	causeTurnedOff = updateCause{Key: "service_turned_off", Title: "Something turned off the Windows Update service during the installation.",
+		Next: "Unless someone did that by hand, look for another management tool or a script on the device. Remove it, or change what it does: turning off updates in its settings may not be enough. Then try again."}
 )
 
 // stoppedCodes say that an installation was stopped from outside: suspended, or because the Windows Update service ended or
@@ -189,12 +190,40 @@ var causeByRule = map[string]updateCause{
 type failureFacts struct {
 	Code     string
 	Error    string
+	FailedAt *time.Time
 	Evidence updateEvidence
 	Feature  bool       // a new version of Windows
 	LastBoot *time.Time // when Windows last started
 }
 
 func gb(b int64) string { return fmt.Sprintf("%.1f GB", float64(b)/(1<<30)) }
+
+// maxServiceOff is how long before a failure the Windows Update service may have been turned off to be its cause.
+const maxServiceOff = time.Minute
+
+// turnedOff says when the Windows Update service was turned off during the installation that failed, and "" when it was not.
+func (f failureFacts) turnedOff() string {
+	off := f.Evidence.ServiceOff
+	if off == nil || f.FailedAt == nil {
+		return ""
+	}
+	at := parseDeviceTime(&off.At)
+	if at == nil {
+		return ""
+	}
+	before := f.FailedAt.Sub(*at)
+	if before < 0 || before > maxServiceOff {
+		return ""
+	}
+	text := "It was disabled right before the failure"
+	if s := int(before.Seconds()); s > 1 {
+		text = fmt.Sprintf("It was disabled %d seconds before the failure", s)
+	}
+	if off.Times > 1 {
+		text += fmt.Sprintf(", and at least %d times in the 7 days up to then", off.Times)
+	}
+	return text + "."
+}
 
 // causeOf explains a failure. What the device found counts before what the code means in general.
 func causeOf(f failureFacts, now time.Time) updateCause {
@@ -214,15 +243,9 @@ func explain(f failureFacts, now time.Time) updateCause {
 		}
 		return c
 	}
-	turnedOff := func() updateCause {
-		times := ""
-		if e.ServiceOff.Times > 1 {
-			times = fmt.Sprintf(", and %d times in the 7 days up to then", e.ServiceOff.Times)
-		}
-		return found(causeTurnedOff, "The Windows Update service was turned off seconds before the failure"+times+".")
-	}
-	if e.ServiceOff != nil && stoppedCodes[f.Code] {
-		return turnedOff()
+	turnedOff := f.turnedOff()
+	if turnedOff != "" && stoppedCodes[f.Code] {
+		return found(causeTurnedOff, turnedOff)
 	}
 	if len(e.BlockingApps) > 0 {
 		return found(causeApp, "Windows Setup names: "+strings.Join(e.BlockingApps, ", ")+".")
@@ -260,8 +283,8 @@ func explain(f failureFacts, now time.Time) updateCause {
 		}
 		return c
 	}
-	if e.ServiceOff != nil {
-		return turnedOff()
+	if turnedOff != "" {
+		return found(causeTurnedOff, turnedOff)
 	}
 	// The code names no cause. What follows is worth trying first, and starts nothing by itself.
 	if f.Feature && e.FreeBytes != nil && *e.FreeBytes < upgradeSpace {

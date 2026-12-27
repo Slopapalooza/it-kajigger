@@ -69,39 +69,55 @@ fn failures_count_from_the_last_time_it_installed() {
     assert!(judge(Vec::new()).is_empty());
 }
 
-/// The times of a real device: a leftover agent turned the service off every two hours, and once during the installation.
+/// What a device had: another program disabled the service again and again, 8 to 11 seconds before each failure, and turned it
+/// on again 2 seconds after it. The script reads only when it was disabled.
 #[test]
 fn the_service_was_turned_off_during_the_installation() {
-    let failure = |started: Option<&str>| Failure {
-        started_at: started.map(Into::into),
-        ..judge(vec![event(FAILED, ID, "0xc19001e1", "2026-12-27T02:50:24Z")]).remove(0)
-    };
-    let every_two_hours = [
-        "2026-12-19T02:50:00Z",
-        "2026-12-26T22:50:14Z",
-        "2026-12-27T00:50:16Z",
-        "2026-12-27T02:50:16Z",
-        "2026-12-27T04:50:17Z",
-    ]
-    .map(String::from);
-    let found =
-        service_off(&every_two_hours, &failure(Some("2026-12-27T02:13:30Z"))).expect("turned off 8 seconds before");
-    assert_eq!(found.at, "2026-12-27T02:50:16Z");
-    // Not the one more than 7 days before, nor the one after the failure.
-    assert_eq!(found.times, 3);
-    assert!(
-        service_off(&every_two_hours, &failure(None)).is_some(),
-        "Windows does not always say when it started"
-    );
+    for seconds in [8, 9, 11] {
+        let off = [
+            "2026-12-01T09:59:00Z".to_string(),
+            "2026-12-07T08:00:00Z".to_string(),
+            "2026-12-10T08:00:00Z".to_string(),
+            format!("2026-12-10T10:00:{:02}Z", 30 - seconds),
+            "2026-12-10T12:00:00Z".to_string(),
+        ];
+        let failure = &judge(vec![
+            event(STARTED, ID, "", "2026-12-10T09:30:00Z"),
+            event(FAILED, ID, "0xc19001e1", "2026-12-10T10:00:30Z"),
+        ])[0];
+        let found = service_off(&off, failure).expect("turned off during the installation");
+        assert_eq!(found.at, off[3]);
+        // Not the one more than 7 days before, nor the one after the failure.
+        assert_eq!(found.times, 3);
+    }
+}
 
-    // Long before the failure, before the installation started, or after the failure: it has nothing to do with it.
-    assert_eq!(service_off(&every_two_hours[..3], &failure(None)), None);
-    assert_eq!(
-        service_off(&every_two_hours, &failure(Some("2026-12-27T02:50:20Z"))),
-        None
-    );
-    assert_eq!(service_off(&every_two_hours[4..], &failure(None)), None);
-    assert_eq!(service_off(&[], &failure(None)), None);
+/// Off already, or turned off at some other time, is not what ended the installation.
+#[test]
+fn a_service_that_was_off_at_another_time_is_no_cause() {
+    let found = |off: &str, events: Vec<Event>| service_off(&[off.to_string()], &judge(events)[0]);
+    let start = |at: &str| event(STARTED, ID, "", at);
+    let failed = |at: &str| event(FAILED, ID, "0x80070422", at);
+    let installation = || vec![start("2026-12-10T10:00:00Z"), failed("2026-12-10T10:30:00Z")];
+
+    assert!(found("2026-12-10T10:29:00Z", installation()).is_some());
+    for (when, off) in [
+        ("before it started", "2026-12-10T09:59:58Z"),
+        ("more than a minute before the failure", "2026-12-10T10:28:59Z"),
+        ("after the failure", "2026-12-10T10:30:02Z"),
+    ] {
+        assert_eq!(found(off, installation()), None, "{when}");
+    }
+    // It was off already when a short try began.
+    let short = vec![start("2026-12-10T10:00:05Z"), failed("2026-12-10T10:00:10Z")];
+    assert_eq!(found("2026-12-10T10:00:01Z", short), None);
+    // Nothing says when it started, or only when the try before it did.
+    let off = "2026-12-10T10:59:55Z";
+    assert_eq!(found(off, vec![failed("2026-12-10T11:00:00Z")]), None);
+    let mut two = installation();
+    two.push(failed("2026-12-10T11:00:00Z"));
+    assert_eq!(judge(two.clone())[0].started_at, None);
+    assert_eq!(found(off, two), None);
 }
 
 #[test]

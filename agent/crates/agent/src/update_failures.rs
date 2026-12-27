@@ -187,11 +187,12 @@ pub struct Evidence {
 }
 
 /// The Windows Update service was turned off during an installation. Some management tools do that for a moment, again and again.
+/// Windows does not say who did it: a person can, too. The agent never does (`jobs::update_repair` only stops the service).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ServiceOff {
     pub at: String,
-    /// How often in the 7 days up to the failure, this time included.
+    /// How often in the 7 days up to the failure, this time included. The event log may not go back that far.
     pub times: u32,
 }
 
@@ -276,12 +277,14 @@ fn judge(mut events: Vec<Event>) -> Vec<Failure> {
         let (Some(first), Some(last)) = (failures.first(), failures.last()) else {
             continue;
         };
+        // Windows does not always say when it started: the start of the try before is not the start of this one.
+        let before = failures.iter().rev().nth(1).map_or("", |e| e.at.as_str());
         out.push(Failure {
             update_id: id.to_string(),
             code: code_from_text(&last.code),
             started_at: events
                 .iter()
-                .rfind(|e| e.event == STARTED && e.at <= last.at)
+                .rfind(|e| e.event == STARTED && e.at <= last.at && e.at.as_str() > before)
                 .map(|e| e.at.clone()),
             failed_at: last.at.clone(),
             times: failures.len() as u32,
@@ -293,13 +296,14 @@ fn judge(mut events: Vec<Event>) -> Vec<Failure> {
 }
 
 /// Whether the Windows Update service was turned off right before `failure`, during that installation. `off` has when it was.
+/// Only for an installation whose start is known: otherwise the service may have been off already, which is another problem.
 fn service_off(off: &[String], failure: &Failure) -> Option<ServiceOff> {
     let within =
         |at: &str, seconds: i64| seconds_between(at, &failure.failed_at).is_some_and(|s| (0..=seconds).contains(&s));
-    let started = failure.started_at.as_deref().unwrap_or_default();
+    let started = failure.started_at.as_deref()?;
     let at = off
         .iter()
-        .filter(|at| within(at, SERVICE_OFF_BEFORE) && at.as_str() >= started)
+        .filter(|at| within(at, SERVICE_OFF_BEFORE) && at.as_str() > started)
         .max()?;
     Some(ServiceOff {
         at: at.clone(),

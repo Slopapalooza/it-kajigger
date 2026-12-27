@@ -1153,20 +1153,21 @@ installation failed, read from the System event log (provider `Microsoft-Windows
 `failures` is left out when the log could not be read; an empty list means that none failed.
 
 ```json
-{ "update_id": "…", "code": "0xC19001E1", "started_at": "2026-12-26T20:12:09Z", "failed_at": "2026-12-26T20:41:52Z",
-  "times": 3, "first_failed_at": "2026-12-18T20:39:10Z",
-  "evidence": { "free_bytes": 78490116096, "reboot_pending": true,
-    "service_off": { "at": "2026-12-26T20:41:44Z", "times": 84 }, "setup_result": "0xC1900101",
+{ "update_id": "…", "code": "0xC19001E1", "started_at": "2026-12-10T09:30:00Z", "failed_at": "2026-12-10T10:00:30Z",
+  "times": 3, "first_failed_at": "2026-12-03T10:02:00Z",
+  "evidence": { "free_bytes": 75161927680, "reboot_pending": true,
+    "service_off": { "at": "2026-12-10T10:00:21Z", "times": 84 }, "setup_result": "0xC1900101",
     "setupdiag": { "rule": "DiskSpaceBlockInDownLevel", "failure": "…", "details": "…", "advice": "…" },
     "blocking_apps": ["…"], "blocking_drivers": ["oem12.inf"], "hold": "…", "log": ["…"], "note": "…" } }
 ```
 
-`times` counts the failures since the update was last installed. In `evidence`, what is not known or not the case is left out:
+`started_at` is left out when Windows did not write down the start of that try. `times` counts the failures since the
+update was last installed. In `evidence`, what is not known or not the case is left out:
 
 | Key | What it is |
 |---|---|
 | `free_bytes`, `reboot_pending` | Free space on the Windows drive, and whether a restart was pending, when the agent first saw the failure |
-| `service_off` | The Windows Update service was set to disabled `at`, during the installation and at most a minute before the failure, which ends an installation. `times` is how often in the 7 days up to the failure. From event 7040 of the Service Control Manager, which has the word in the language of Windows: only English is recognized |
+| `service_off` | The Windows Update service was set to disabled `at`, during the installation and at most a minute before the failure. `times` is how often in the 7 days up to the failure, as far as the log goes back |
 | `setup_result` | The code Windows Setup itself ended with |
 | `setupdiag` | What Microsoft's SetupDiag makes of Setup's logs |
 | `blocking_apps`, `blocking_drivers` | What Setup's compatibility report says keeps it from going on |
@@ -1178,6 +1179,17 @@ All but the first three are for a new version of Windows only. The agent collect
 since Windows deletes Setup's files; it uses only files that are newer than the start of that installation. When Setup left
 no SetupDiag result, the agent runs the `SetupDiag.exe` that Setup put in `C:\$WINDOWS.~BT\Sources` (`/NoTel`, so it sends
 nothing to Microsoft). It does so only when Microsoft signed that file and only administrators can change its folder, and never in safe mode.
+
+**`service_off`** comes from event 7040 of the Service Control Manager, in the same log. It says that the start type became
+"disabled", not who did it: usually a program, but a person can, too. `reset_update_files` only stops the service, which leaves
+no such event. It is left out when the log does not show it for certain:
+
+- The start of the installation (event 43) is not on record. The service may have been off already then, which is another problem.
+- The log no longer goes back to the failure's minute. When it goes back less than 7 days, `times` is too low.
+- The language of Windows is not English: Windows writes the start type in its own language, and the agent knows only the
+  English word.
+
+The server then explains the failure as if nothing had been found: `0xC19001E1` alone stays unknown.
 
 **`update_repair`** does one of these. None restarts the device, and it never runs at the same time as `patch_install`.
 

@@ -20,7 +20,7 @@ export type FailingUpdate = {
   cause: FailureCause;
   evidence: {
     free_bytes?: number; reboot_pending?: boolean; setup_result?: string; hold?: string; note?: string;
-    /** The Windows Update service was turned off right before the failure, and how often in the 7 days up to it. */
+    /** The Windows Update service was disabled right before the failure, and how often in the 7 days up to it, as far as the event log goes back. */
     service_off?: { at: string; times: number };
     setupdiag?: { rule: string; failure?: string; details?: string; advice?: string };
     blocking_apps?: string[]; blocking_drivers?: string[]; log?: string[];

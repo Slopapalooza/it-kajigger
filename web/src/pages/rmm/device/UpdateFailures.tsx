@@ -124,7 +124,7 @@ export function FailureNote({ update, data }: { update: FailingUpdate; data: Upd
   const facts: [string, ReactNode][] = [
     ["Error code", update.code],
     ["Last failure", update.failed_at ? fmtDateTime(update.failed_at) : null],
-    ["Windows Update turned off", e.service_off && fmtDateTime(e.service_off.at) + (e.service_off.times > 1 ? `, ${e.service_off.times} times in the 7 days up to then` : "")],
+    ["Windows Update turned off", e.service_off && fmtDateTime(e.service_off.at) + (e.service_off.times > 1 ? `, at least ${e.service_off.times} times in the 7 days up to then` : "")],
     ["Windows Setup ended with", e.setup_result && e.setup_result !== update.code ? e.setup_result : null],
     ["Apps in the way", e.blocking_apps?.join(", ")],
     ["Drivers in the way", e.blocking_drivers?.join(", ")],
@@ -150,8 +150,8 @@ export function FailureNote({ update, data }: { update: FailingUpdate; data: Upd
       </div>
       {open && (
         <div className="mt-2 space-y-2 border-t border-red-100 pt-2">
-          <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1">
-            {facts.filter(([, v]) => v).map(([k, v]) => <div key={k} className="contents"><dt className="text-ink-500">{k}</dt><dd className="break-words whitespace-pre-line">{v}</dd></div>)}
+          <dl className="space-y-1">
+            {facts.filter(([, v]) => v).map(([k, v]) => <div key={k} className="flex flex-wrap gap-x-3"><dt className="text-ink-500">{k}</dt><dd className="min-w-0 break-words whitespace-pre-line">{v}</dd></div>)}
           </dl>
           {!!e.log?.length && (
             <div>

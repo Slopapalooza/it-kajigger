@@ -182,8 +182,9 @@ async fn repair_system_files(ctx: &JobCtx, permit: &SystemChange) -> Result<serd
     }
     // What it could not repair need not be what the update fails on: the next try shows that.
     if code != 0 {
-        ctx.reporter
-            .line(&format!("System File Checker ended with code {code}. Its details are in C:\\Windows\\Logs\\CBS\\CBS.log."));
+        ctx.reporter.line(&format!(
+            "System File Checker ended with code {code}. Its details are in C:\\Windows\\Logs\\CBS\\CBS.log."
+        ));
     }
     if restart {
         ctx.reporter.line("The device has to restart to finish the repair.");
@@ -229,9 +230,12 @@ async fn free_disk_space(ctx: &JobCtx, permit: &SystemChange) -> Result<serde_js
         .line("Deleting temporary files of Windows that are older than a week...");
     match empty_windows_temp(permit).await {
         Ok(line) => ctx.reporter.line(&line),
-        Err(e) => ctx.reporter.line(&format!("The temporary files were left as they are: {e}")),
+        Err(e) => ctx
+            .reporter
+            .line(&format!("The temporary files were left as they are: {e}")),
     }
-    ctx.reporter.line("Removing Windows components that updates have replaced...");
+    ctx.reporter
+        .line("Removing Windows components that updates have replaced...");
     let restart = dism(ctx, permit, "/StartComponentCleanup").await?;
     let after = crate::update_failures::free_bytes();
     if let (Some(before), Some(after)) = (before, after) {
@@ -242,7 +246,11 @@ async fn free_disk_space(ctx: &JobCtx, permit: &SystemChange) -> Result<serde_js
 
 fn freed_line(before: u64, after: u64) -> String {
     let gb = |b: u64| format!("{:.1} GB", b as f64 / f64::from(1u32 << 30));
-    format!("{} are free now, {} more than before.", gb(after), gb(after.saturating_sub(before)))
+    format!(
+        "{} are free now, {} more than before.",
+        gb(after),
+        gb(after.saturating_sub(before))
+    )
 }
 
 #[cfg(windows)]
@@ -265,8 +273,19 @@ mod tests {
 
     #[test]
     fn the_reset_only_touches_what_microsoft_names() {
-        // Nothing that changes a service's settings or permissions, registers files, or resets the network.
-        for word in ["sc.exe", "sdset", "Set-Service", "regsvr32", "netsh", "Restart-Computer", "shutdown"] {
+        // Nothing that changes a service's settings or permissions, registers files, or resets the network. A service that is only
+        // stopped leaves no event 7040, so the agent never takes its own repair for another program that disables Windows Update.
+        for word in [
+            "sc.exe",
+            "sdset",
+            "Set-Service",
+            "StartupType",
+            "CurrentControlSet",
+            "regsvr32",
+            "netsh",
+            "Restart-Computer",
+            "shutdown",
+        ] {
             assert!(!RESET_SCRIPT.contains(word), "{word}");
         }
         assert!(RESET_SCRIPT.is_ascii());
@@ -281,7 +300,10 @@ mod tests {
     #[test]
     fn system_file_checker_is_read_in_its_own_encoding() {
         let text = "\r\nBeginning system scan.\r\n\rVerification 5% complete.\rVerification 100% complete.\r\n\r\nWindows Resource Protection did not find any integrity violations.\r\n";
-        let expected = ["Beginning system scan.", "Windows Resource Protection did not find any integrity violations."];
+        let expected = [
+            "Beginning system scan.",
+            "Windows Resource Protection did not find any integrity violations.",
+        ];
         let wide: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
         assert_eq!(sfc_lines(&wide), expected);
         assert_eq!(sfc_lines(text.as_bytes()), expected);
@@ -290,8 +312,14 @@ mod tests {
 
     #[test]
     fn freed_space_reads_well() {
-        assert_eq!(freed_line(10 << 30, 13 << 30), "13.0 GB are free now, 3.0 GB more than before.");
+        assert_eq!(
+            freed_line(10 << 30, 13 << 30),
+            "13.0 GB are free now, 3.0 GB more than before."
+        );
         // Other programs write files meanwhile.
-        assert_eq!(freed_line(10 << 30, 9 << 30), "9.0 GB are free now, 0.0 GB more than before.");
+        assert_eq!(
+            freed_line(10 << 30, 9 << 30),
+            "9.0 GB are free now, 0.0 GB more than before."
+        );
     }
 }

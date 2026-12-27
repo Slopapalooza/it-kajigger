@@ -32,6 +32,11 @@ func TestCauseOf(t *testing.T) {
 	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
 	at := func(days int) *time.Time { b := now.AddDate(0, 0, -days); return &b }
 	free := func(gb int64) *int64 { b := gb << 30; return &b }
+	failed := now.Add(-time.Hour)
+	// The service was turned off that many seconds before the failure.
+	off := func(seconds, times int) *serviceOff {
+		return &serviceOff{At: failed.Add(-time.Duration(seconds) * time.Second).Format(time.RFC3339), Times: times}
+	}
 	for _, c := range []struct {
 		name       string
 		facts      failureFacts
@@ -65,15 +70,22 @@ func TestCauseOf(t *testing.T) {
 			"driver", causeLikely, "", ""},
 		{"SetupDiag's words for an unknown code", failureFacts{Code: "0xC19001E1", Evidence: updateEvidence{SetupDiag: &setupDiagFound{Rule: "FindDownlevelFailure", Failure: "Last phase: x"}}},
 			"unknown", causeUnknown, "", "Last phase: x"},
-		{"the service was turned off", failureFacts{Code: "0xC19001E1", Feature: true, LastBoot: at(123),
-			Evidence: updateEvidence{FreeBytes: free(6), Hold: "56318982", ServiceOff: &serviceOff{Times: 84}}},
-			"service_turned_off", causeFound, "", "seconds before the failure, and 84 times in the 7 days"},
-		{"turned off once", failureFacts{Code: "0x80070422", Evidence: updateEvidence{ServiceOff: &serviceOff{Times: 1}}},
-			"service_turned_off", causeFound, "", "seconds before the failure. Look for"},
-		{"turned off, but the code names another cause", failureFacts{Code: "0x80073712", Evidence: updateEvidence{ServiceOff: &serviceOff{Times: 84}}},
+		{"the service was turned off", failureFacts{Code: "0xC19001E1", FailedAt: &failed, Feature: true, LastBoot: at(123),
+			Evidence: updateEvidence{FreeBytes: free(6), Hold: "56318982", ServiceOff: off(8, 84)}},
+			"service_turned_off", causeFound, "", "It was disabled 8 seconds before the failure, and at least 84 times in the 7 days up to then. Unless someone did that by hand"},
+		{"turned off once", failureFacts{Code: "0x80070422", FailedAt: &failed, Evidence: updateEvidence{ServiceOff: off(11, 1)}},
+			"service_turned_off", causeFound, "", "disabled 11 seconds before the failure. Unless"},
+		{"turned off in the same second", failureFacts{Code: "0xC19001E1", FailedAt: &failed, Evidence: updateEvidence{ServiceOff: off(0, 1)}},
+			"service_turned_off", causeFound, "", "right before the failure."},
+		{"turned off, but the code names another cause", failureFacts{Code: "0x80073712", FailedAt: &failed, Evidence: updateEvidence{ServiceOff: off(8, 84)}},
 			"component_store", causeLikely, repairSystem, ""},
-		{"turned off, and a code nobody explains", failureFacts{Code: "0x80070643", Evidence: updateEvidence{ServiceOff: &serviceOff{Times: 84}}},
+		{"turned off, and a code nobody explains", failureFacts{Code: "0x80070643", FailedAt: &failed, Evidence: updateEvidence{ServiceOff: off(9, 84)}},
 			"service_turned_off", causeFound, "", ""},
+		{"turned off long before", failureFacts{Code: "0xC19001E1", FailedAt: &failed, Evidence: updateEvidence{ServiceOff: off(61, 84)}},
+			"unknown", causeUnknown, "", "Restart the device"},
+		{"turned off after the failure", failureFacts{Code: "0xC19001E1", FailedAt: &failed, Evidence: updateEvidence{ServiceOff: off(-2, 84)}},
+			"unknown", causeUnknown, "", "Restart the device"},
+		{"the service was off already", failureFacts{Code: "0x80070422", FailedAt: &failed}, "service_off", causeLikely, "", "Turn the Windows Update service on again"},
 		{"it came back", failureFacts{Error: cameBackError}, "came_back", causeUnknown, "", ""},
 		{"no longer offered", failureFacts{Error: notOfferedError}, "not_offered", causeFound, "", ""},
 	} {
@@ -111,6 +123,10 @@ func TestCauseCatalog(t *testing.T) {
 	}
 	for rule, c := range causeByRule {
 		check(rule, c)
+	}
+	// What turned Windows Update off would do so again after a repair.
+	if check("turned off", causeTurnedOff); len(causeTurnedOff.Repairs) > 0 || causeTurnedOff.auto != "" {
+		t.Errorf("a repair for %+v", causeTurnedOff)
 	}
 	if _, ok := causeByCode["0xC19001E1"]; ok {
 		t.Error("0xC19001E1 names no cause")
