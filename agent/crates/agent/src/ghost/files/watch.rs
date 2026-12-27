@@ -140,6 +140,8 @@ mod tests {
             "it waited until the pipe was closed"
         );
         late.join().unwrap();
-        assert!(waiting().as_ref().unwrap().is_empty());
+        // Other tests may have calls on the list at the same time.
+        let key = THIS_THREAD.with(|h| h.as_ref().unwrap().as_raw_handle() as usize);
+        assert!(!waiting().as_ref().unwrap().contains_key(&key));
     }
 }

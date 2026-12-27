@@ -4,11 +4,16 @@
 //!
 //! The sums are always complete for what has been read so far. Adding a folder's own numbers adds them to every folder
 //! above it, so a scan can be looked at while it runs.
+//!
+//! A finished scan is written to a file (`saved.rs`): `write` and `read` here, with `pack.rs` for the bytes. The folders
+//! get new numbers there, without the gaps of those that are gone.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 
 use serde_json::{json, Value};
+
+use super::pack::{self, Reader, Writer};
 
 /// No node.
 const NONE: u32 = u32::MAX;
@@ -48,6 +53,17 @@ impl Usage {
         self.files += o.files;
         self.folders += o.folders;
         self.links += o.links;
+    }
+
+    /// The sum, unless it is more than the numbers hold.
+    fn plus(&self, o: &Usage) -> Option<Usage> {
+        Some(Usage {
+            allocated: self.allocated.checked_add(o.allocated)?,
+            size: self.size.checked_add(o.size)?,
+            files: self.files.checked_add(o.files)?,
+            folders: self.folders.checked_add(o.folders)?,
+            links: self.links.checked_add(o.links)?,
+        })
     }
 
     fn sub(&mut self, o: &Usage) {
@@ -288,6 +304,72 @@ impl Tree {
     pub fn below(&self, node: u32, folder: u32) -> bool {
         self.up(node).any(|n| n == folder)
     }
+
+    /// How many folders the tree keeps apart.
+    pub fn len(&self) -> usize {
+        self.nodes.len() - self.free.len()
+    }
+
+    /// Writes the folders, each one after the one it is in, and returns the numbers they have there.
+    pub fn write(&self, w: &mut Writer) -> Numbers {
+        let mut numbers = Numbers(vec![NONE; self.nodes.len()]);
+        w.number(self.len() as u64);
+        let mut given = 0;
+        let mut next = vec![(ROOT, 0)];
+        while let Some((at, above)) = next.pop() {
+            let n = &self.nodes[at as usize];
+            let merged = self.merged.get(&at);
+            w.number(u64::from(above));
+            w.text(&n.name);
+            w.number(u64::from(n.read) | u64::from(merged.is_some()) << 1);
+            w.usage(&n.own);
+            if let Some(m) = merged {
+                w.usage(m);
+            }
+            numbers.0[at as usize] = given;
+            next.extend(self.children(at).map(|(id, _)| (id, given)));
+            given += 1;
+        }
+        numbers
+    }
+
+    /// Reads what [`Tree::write`] wrote. The totals are summed up anew.
+    pub fn read(r: &mut Reader, max: usize) -> Option<Tree> {
+        let count = r.count(3 + pack::USAGE)?;
+        if count == 0 || count > max {
+            return None;
+        }
+        let mut t = Tree::new(max);
+        for i in 0..count {
+            let above = r.below(i.max(1))?;
+            let name = r.text()?;
+            let id = if i == 0 { ROOT } else { t.push(name, above) };
+            let flags = r.number()?;
+            let own = r.usage()?;
+            let merged = if flags & 2 != 0 { Some(r.usage()?) } else { None };
+            let n = &mut t.nodes[id as usize];
+            n.read = flags & 1 != 0;
+            n.own = own;
+            n.total = own.plus(&merged.unwrap_or_default())?;
+            if let Some(m) = merged {
+                t.merged.insert(id, m);
+            }
+        }
+        for i in (1..count).rev() {
+            let (above, total) = (t.nodes[i].parent as usize, t.nodes[i].total);
+            t.nodes[above].total = t.nodes[above].total.plus(&total)?;
+        }
+        Some(t)
+    }
+}
+
+/// The numbers the folders of a tree got when it was written, by the ones they have.
+pub struct Numbers(Vec<u32>);
+
+impl Numbers {
+    fn of(&self, node: u32) -> Option<u64> {
+        self.0.get(node as usize).filter(|n| **n != NONE).map(|n| u64::from(*n))
+    }
 }
 
 /// Whether a folder's name is a user's ID (`S-1-5-21-...`), as in the recycle bin.
@@ -348,6 +430,33 @@ impl Largest {
         v.sort_by(|a, b| b.allocated.cmp(&a.allocated).then_with(|| a.name.cmp(&b.name)));
         v
     }
+
+    pub fn write(&self, w: &mut Writer, numbers: &Numbers) {
+        let files: Vec<(u64, &LargeFile)> = self
+            .heap
+            .iter()
+            .filter_map(|f| Some((numbers.of(f.0.folder)?, &f.0)))
+            .collect();
+        w.number(files.len() as u64);
+        for (folder, f) in files {
+            w.number(f.allocated);
+            w.number(folder);
+            w.text(&f.name);
+        }
+    }
+
+    /// `folders` is how many the tree has.
+    pub fn read(r: &mut Reader, max: usize, folders: usize) -> Option<Largest> {
+        let mut l = Largest::new(max);
+        for _ in 0..r.count(3)? {
+            l.offer(LargeFile {
+                allocated: r.number()?,
+                folder: r.below(folders)?,
+                name: r.text()?.into(),
+            });
+        }
+        Some(l)
+    }
 }
 
 /// Files with several names (hard links): the name that counts, and where the others are. The name that was met first
@@ -405,6 +514,40 @@ impl Shared {
         }
         self.others.get(&id).and_then(|f| f.first().copied())
     }
+
+    /// Writes the files that have further names. The others are most of them, and need no entry: a folder that is read
+    /// again counts its files anew.
+    pub fn write(&self, w: &mut Writer, numbers: &Numbers) {
+        w.number(self.others.len() as u64);
+        for (id, folders) in &self.others {
+            w.id(*id as u64);
+            match self.counted.get(id).and_then(|(f, name)| Some((numbers.of(*f)?, name))) {
+                Some((folder, name)) => {
+                    w.number(folder + 1);
+                    w.id(*name);
+                }
+                None => w.number(0),
+            }
+            let folders: Vec<u64> = folders.iter().filter_map(|f| numbers.of(*f)).collect();
+            w.number(folders.len() as u64);
+            folders.into_iter().for_each(|f| w.number(f));
+        }
+    }
+
+    pub fn read(r: &mut Reader, folders: usize) -> Option<Shared> {
+        let mut s = Shared::default();
+        for _ in 0..r.count(10)? {
+            let id = r.id()? as i64;
+            if let Some(folder) = r.below(folders + 1)?.checked_sub(1) {
+                s.counted.insert(id, (folder, r.id()?));
+            }
+            let others = (0..r.count(1)?).map(|_| r.below(folders)).collect::<Option<Vec<u32>>>()?;
+            if !others.is_empty() {
+                s.others.insert(id, others);
+            }
+        }
+        Some(s)
+    }
 }
 
 /// A sum beside the tree, for what only some folders have.
@@ -435,6 +578,25 @@ impl Aside {
 
     pub fn total(&self) -> Usage {
         self.total
+    }
+
+    pub fn write(&self, w: &mut Writer, numbers: &Numbers) {
+        let by: Vec<(u64, &Usage)> = self.by.iter().filter_map(|(f, u)| Some((numbers.of(*f)?, u))).collect();
+        w.number(by.len() as u64);
+        for (folder, u) in by {
+            w.number(folder);
+            w.usage(u);
+        }
+    }
+
+    pub fn read(r: &mut Reader, folders: usize) -> Option<Aside> {
+        let mut a = Aside::default();
+        for _ in 0..r.count(1 + pack::USAGE)? {
+            let (folder, u) = (r.below(folders)?, r.usage()?);
+            a.total = a.total.plus(&u)?;
+            a.by.insert(folder, u);
+        }
+        Some(a)
     }
 }
 
@@ -710,5 +872,132 @@ mod tests {
         assert_eq!((a.total().allocated, a.total().files), (100, 3));
         a.release(|_| true);
         assert_eq!(a.total(), Usage::default());
+    }
+
+    /// A tree with folders that are gone, one that was not read, and one with content that has no folder of its own;
+    /// with it what a scan keeps beside the tree.
+    fn a_whole_scan() -> (Tree, Largest, Shared, Aside) {
+        let (mut t, a, b, c) = sample();
+        let old = t.add_child(ROOT, "old").unwrap();
+        t.set_own(old, own(7, 1, 0));
+        let unread = t.add_child(c, "unread").unwrap();
+        t.add_merged(b, &own(20_000, 9, 4));
+        t.remove(old); // its number is free, and the next one is behind it
+        assert!(t.known(unread).is_none());
+
+        let mut l = Largest::new(10);
+        for (allocated, folder, name) in [(900, b, "big.iso"), (20, b, "deep\\er\\x.bin"), (80, a, "Ünï.txt")] {
+            l.offer(LargeFile { allocated, folder, name: name.into() });
+        }
+        let mut s = Shared::default();
+        assert!(s.counts(1, a, 11) && s.counts(2, a, 12) && s.counts(-3, b, 13));
+        assert!(!s.counts(1, b, 21) && !s.counts(1, c, 31) && !s.counts(-3, c, 33));
+        assert_eq!(s.release(|f| f == b), [-3], "it counts nowhere now, and has another name");
+        let mut h = Aside::default();
+        h.add(c, &own(50, 1, 0));
+        h.add(a, &own(60, 2, 0));
+        (t, l, s, h)
+    }
+
+    fn written(t: &Tree, l: &Largest, s: &Shared, h: &Aside) -> Vec<u8> {
+        let mut w = Writer::default();
+        let numbers = t.write(&mut w);
+        l.write(&mut w, &numbers);
+        s.write(&mut w, &numbers);
+        h.write(&mut w, &numbers);
+        w.0
+    }
+
+    type Read = (Tree, Largest, Shared, Aside);
+
+    fn read(bytes: &[u8]) -> Option<Read> {
+        let mut r = Reader(bytes);
+        let t = Tree::read(&mut r, 100)?;
+        let folders = t.len();
+        let all = (Largest::read(&mut r, 10, folders)?, Shared::read(&mut r, folders)?, Aside::read(&mut r, folders)?);
+        r.0.is_empty().then_some((t, all.0, all.1, all.2))
+    }
+
+    #[test]
+    fn a_scan_reads_as_it_was_written() {
+        let (t, l, s, h) = a_whole_scan();
+        let (t2, l2, mut s2, mut h2) = read(&written(&t, &l, &s, &h)).unwrap();
+        assert_eq!(t2.len(), 5, "without the one that is gone");
+        let mut seen = 0;
+        let mut look = vec![(ROOT, ROOT)];
+        while let Some((x, y)) = look.pop() {
+            seen += 1;
+            assert_eq!((t.known(x), t.total(x), t.merged(x)), (t2.known(y), t2.total(y), t2.merged(y)));
+            let (below, below2): (Vec<_>, Vec<_>) = (t.children(x).collect(), t2.children(y).collect());
+            assert_eq!(below.iter().map(|c| c.1).collect::<Vec<_>>(), below2.iter().map(|c| c.1).collect::<Vec<_>>());
+            look.extend(below.iter().zip(&below2).map(|(x, y)| (x.0, y.0)));
+        }
+        assert_eq!(seen, 5);
+        let at = |p: &[&str]| t2.find(&p.iter().map(|n| n.to_string()).collect::<Vec<_>>()).unwrap();
+        let (a, b, c) = (at(&["a"]), at(&["a", "b"]), at(&["C"]));
+
+        let files = |t: &Tree, l: &Largest| -> Vec<(u64, Vec<String>, String)> {
+            l.sorted(|_| true).into_iter().map(|f| (f.allocated, t.parts(f.folder), f.name.to_string())).collect()
+        };
+        assert_eq!(files(&t2, &l2), files(&t, &l));
+        assert_eq!(files(&t2, &l2).len(), 3);
+
+        // The first file still counts in `a` and is known in the two others; the third waits to be counted again.
+        assert!(s2.elsewhere(1, 21) && !s2.elsewhere(1, 11));
+        assert_eq!(s2.heir(-3), Some(c));
+        assert_eq!(s2.release(|f| f == a), [1]);
+        assert_eq!(s2.heir(1), Some(c), "the names in `b` went with its release");
+        assert!(s2.counts(2, b, 99), "a file with one name has no entry");
+        assert_eq!(h2.total(), h.total());
+        h2.release(|f| f == c);
+        assert_eq!(h2.total(), own(60, 2, 0));
+
+        // It goes on as the first one would have.
+        let mut t2 = t2;
+        t2.remove(b);
+        assert_eq!(sum(&t2, a), (100, 2, 1));
+        assert!(t2.add_child(a, "new").is_some());
+    }
+
+    #[test]
+    fn a_damaged_file_is_not_read() {
+        let (t, l, s, h) = a_whole_scan();
+        let good = written(&t, &l, &s, &h);
+        for end in 0..good.len() {
+            assert!(read(&good[..end]).is_none(), "cut off after {end}");
+        }
+        // With any byte changed it is read or refused, and nothing else happens.
+        for i in 0..good.len() {
+            for flip in [0x01, 0x80, 0xff] {
+                let mut bad = good.clone();
+                bad[i] ^= flip;
+                if let Some((t, l, _, _)) = read(&bad) {
+                    l.sorted(|f| t.below(f.folder, ROOT));
+                }
+            }
+        }
+        // A folder that comes before the one it is in, and sums that are more than the numbers hold.
+        let mut w = Writer::default();
+        w.number(2);
+        for (above, name) in [(0, ""), (1, "a")] {
+            w.number(above);
+            w.text(name);
+            w.number(1);
+            w.usage(&own(1, 1, 0));
+        }
+        assert!(Tree::read(&mut Reader(&w.0), 100).is_none());
+        let mut huge = Tree::new(10);
+        huge.set_own(ROOT, own(u64::MAX, 1, 1));
+        let mut w = Writer::default();
+        huge.write(&mut w);
+        assert!(Tree::read(&mut Reader(&w.0), 10).is_some());
+        w.0[0] = 2;
+        w.number(0);
+        w.text("a");
+        w.number(1);
+        w.usage(&own(1, 0, 0));
+        assert!(Tree::read(&mut Reader(&w.0), 10).is_none());
+        // More folders than a scan keeps.
+        assert!(Tree::read(&mut Reader(&good), 4).is_none());
     }
 }

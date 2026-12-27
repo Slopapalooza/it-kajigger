@@ -1718,8 +1718,15 @@ What takes up the space on a drive goes through `/call` too: `files.scan`, `file
 `files.remove_profile` (protocol section 11.4, "Disk space" to "User profiles"). They need an agent with the
 capability `ghost_files_scan`: the workspace's `files_scan_supported` says whether the device has it, and the calls
 answer 409 `AgentTooOld` when it does not. A scan runs on the device and is polled with `files.scan_status`; the server
-keeps none of it. When the device no longer has the scan, the answer is `failed` with `result.gone` true. `files.empty` is recorded with the folder and the age it was given,
-`files.remove_profile` with the folder and the user's SID.
+keeps none of it. When the device no longer has the scan, the answer is `failed` with `result.gone` true.
+`files.empty` is recorded with the folder and the age it was given, `files.remove_profile` with the folder and the
+user's SID.
+
+Devices keep their finished scans: `files.scan_status` lists them in `saved`, and `files.scan_open` with `{path}`
+opens the latest one that has the path in it. This needs the capability `ghost_files_saved` (agent 0.1.49); on an
+older agent `saved` is missing and `files.scan_open` answers 409 `AgentTooOld`. In a policy's `ghost` section,
+`nightly_scan` (true when left out) has devices scan their drives every night, and `nightly_scan_time` (`"HH:MM"`,
+03:00 when left out) says when, on the device's clock. A time in another form is a 400.
 
 | Method | Path | Body / notes |
 |---|---|---|

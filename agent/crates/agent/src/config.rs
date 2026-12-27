@@ -422,6 +422,8 @@ pub struct AgentState {
     /// The policy version whose refusal was last reported: the server sends the same policy again and again, and hears
     /// about it once.
     pub refused_policy_reported: Option<u64>,
+    /// Since when the policy asks for a nightly disk space scan (Unix seconds; see disk_scan.rs).
+    pub disk_scan_since: Option<i64>,
 }
 
 impl AgentState {

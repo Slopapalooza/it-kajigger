@@ -31,6 +31,9 @@ pub struct PolicyConfig {
     /// rest of the policy still applies.
     #[serde(deserialize_with = "crate::protocol::lenient")]
     pub desktop_preview: DesktopPreviewPolicy,
+    /// The nightly disk space scan (section 11.4). A section that does not parse counts as absent.
+    #[serde(deserialize_with = "crate::protocol::lenient")]
+    pub disk_scan: DiskScanPolicy,
     /// Just-in-time admin (JIT admin): the module the agent installs and relays for (`docs/jit-admin.md` 4.1).
     /// Parsed strictly like `remote`: a section that does not parse refuses the whole policy, so a damaged
     /// document can never read as "turned off" and remove the module.
@@ -88,6 +91,36 @@ impl DesktopPreviewPolicy {
     }
     pub fn interval(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.interval_minutes() * 60)
+    }
+}
+
+/// The nightly disk space scan (section 11.4). Off unless the policy turns it on, as the server does by itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiskScanPolicy {
+    pub enabled: bool,
+    /// `HH:MM` on the device's clock.
+    pub time: String,
+}
+
+impl Default for DiskScanPolicy {
+    fn default() -> Self {
+        DiskScanPolicy {
+            enabled: false,
+            time: "03:00".into(),
+        }
+    }
+}
+
+impl DiskScanPolicy {
+    /// The time in minutes after midnight; three in the morning when it is not a time.
+    pub fn minutes(&self) -> u32 {
+        let part = |s: &str, end: u32| {
+            let digits = s.len() == 2 && s.bytes().all(|b| b.is_ascii_digit());
+            s.parse().ok().filter(|n: &u32| digits && *n < end)
+        };
+        let time = self.time.split_once(':').and_then(|(h, m)| Some(part(h, 24)? * 60 + part(m, 60)?));
+        time.unwrap_or(3 * 60)
     }
 }
 
@@ -750,6 +783,25 @@ mod tests {
         assert!(!p.desktop_preview.enabled);
         let p = PolicyConfig::from_value(&json!({"desktop_preview": null})).expect("null");
         assert!(!p.desktop_preview.enabled);
+    }
+
+    #[test]
+    fn nightly_disk_scans_are_off_unless_turned_on() {
+        let p = PolicyConfig::from_value(&json!({})).expect("empty");
+        assert!(!p.disk_scan.enabled);
+        assert_eq!(p.disk_scan.minutes(), 180);
+        let p = PolicyConfig::from_value(&json!({"disk_scan": {"enabled": true, "time": "23:45"}})).expect("on");
+        assert!(p.disk_scan.enabled);
+        assert_eq!(p.disk_scan.minutes(), 23 * 60 + 45);
+        for odd in ["", "4", "24:00", "12:60", "+4:00", "04:00:00", "4:00", "noon"] {
+            let scan = DiskScanPolicy { enabled: true, time: odd.into() };
+            assert_eq!(scan.minutes(), 180, "{odd}");
+        }
+        // A section that does not parse leaves the scans off and the rest of the policy intact.
+        let p = PolicyConfig::from_value(&json!({"disk_scan": {"enabled": 1}, "agent": {"heartbeat_seconds": 30}}))
+            .expect("rest of the policy");
+        assert!(!p.disk_scan.enabled);
+        assert_eq!(p.agent.heartbeat_seconds, 30);
     }
 
     #[test]

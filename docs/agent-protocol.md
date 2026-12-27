@@ -260,8 +260,8 @@ connection started ends with it.
 { "type": "hello", "agent_version": "0.1.0", "os_family": "windows", "hostname": "BLUE-APP01",
   "policy_version": 7, "isolation_actual": false, "safe_mode": false, "server_url": "https://rmm.example.com",
   "capabilities": ["script", "choco", "windows_update", "defender", "lockdown", "tray", "run_as_user", "remote", "ghost",
-                   "ghost_user_context", "ghost_files", "ghost_files_tree", "ghost_files_scan", "snmp_relay", "bitlocker_enable",
-                   "software_icons", "desktop_preview", "server_address", "software_replace", "choco_business",
+                   "ghost_user_context", "ghost_files", "ghost_files_tree", "ghost_files_scan", "ghost_files_saved",
+                   "snmp_relay", "bitlocker_enable", "software_icons", "desktop_preview", "server_address", "software_replace", "choco_business",
                    "file_library", "script_fields", "jit", "configurations", "config.wifi", "config.browser", "config.taskbar"] }
 ```
 
@@ -289,6 +289,8 @@ recursive delete as a plain one.
 bin, and removing user profiles: `files.scan`, `files.scan_status`, `files.scan_list`, `files.scan_largest`,
 `files.scan_places`, `files.scan_cancel`, `files.empty`, and `files.remove_profile`. The server refuses those the same
 way for an agent that did not announce it.
+`ghost_files_saved` (agent 0.1.49 and later) means the device keeps its finished disk space scans: `files.scan_open`,
+`saved` in `files.scan_status`, and the nightly scan (`disk_scan` in the policy, section 11.4).
 `software_replace` (agent 0.1.34 and later) means the agent runs the `software_replace` job (section 3); the server
 creates that job only for an agent that announced it, or, while the device is offline, whose last reported version is
 0.1.34 or later. `choco_business` (agent 0.1.35 and later) means the agent applies the `chocolatey` settings that
@@ -1138,6 +1140,7 @@ are ignored; `agent.trust_signing_certificate` (section 10) and `antivirus.on_th
   "lockdown": { ...4.1... },
   "conditions": [ ...4.3, agent-evaluated types only... ],
   "desktop_preview": { ...section 13, present only while previews are on... },
+  "disk_scan": { ...section 11.4, "The nightly scan", present only while it is on... },
   "jit": { ...section 14.1, present only while the JIT admin module is on... },
   "library": { ...section 15.2... },
   "configurations": { ...section 16.1... }
@@ -2050,7 +2053,8 @@ Changes carry an operation ID and are journaled.
 | `files.jobs` | | `{}` | | `{ jobs: [{ op_id, operation, path, phase, current, total_items, done_items, total_bytes, done_bytes, seconds, canceling }] }`: the workspace's copies, moves, and whole-folder deletes that are running. |
 | `files.cancel` | | `{ op_id }` | | `{ op_id, canceled }`. Asks one of the workspace's jobs to stop after the current item. |
 | `files.scan` | | `{ path }` | | `{ scan }` (section 11.4). Starts measuring what takes up the space in a folder or on a whole drive, and answers at once. It replaces the workspace's previous scan. |
-| `files.scan_status` | | `{ }` | | `{ scan }`: the workspace's scan as it is now, or `{ scan: null }`. |
+| `files.scan_open` | | `{ path }` | | `{ scan }`: the latest saved scan that has `path` in it, now the workspace's scan (section 11.4, "Saved scans"). |
+| `files.scan_status` | | `{ }` | | `{ scan, saved }`: the workspace's scan as it is now, or `null`, and the device's saved scans (section 11.4). |
 | `files.scan_list` | | `{ scan_id, path?, offset?, limit?, sort? ("allocated"\|"size"\|"files"\|"modified"\|"name"), desc? }` | | `{ scan_id, path, parent, protected, kept, system, usage, items: [item], total, offset, truncated }`: one folder of the scan (the scan's own when `path` is left out), largest first unless `sort` says otherwise. An `item` is one of `files.list` plus `usage`, `counted_elsewhere`, `kept`, and `system`. `limit` is 200 by default, at most 1,000. |
 | `files.scan_largest` | | `{ scan_id, path?, limit? }` | | `{ scan_id, path, items: [item], truncated }`: the largest files in `path` and below, by the space they take up. `limit` is 100 by default, at most 500. `truncated` says that the agent stopped before it had that many (section 11.4). |
 | `files.scan_places` | | `{ scan_id }` | | `{ scan_id, seen_at, places: [{ path, kind ("windows_temp"\|"user_temp"\|"recycle_bin"), user, usage, min_hours }] }`: the folders of the scan that `files.empty` takes and that hold anything, largest first. `user` is the profile's folder name for `user_temp`, otherwise `null`. |
@@ -2274,7 +2278,7 @@ The scan runs on the device in the background, one folder after another with sho
   "usage": { "allocated": 213909504000, "size": 220117073920, "files": 412233, "folders": 88120, "links": 61 },
   "hard_links": { "files": 91022, "allocated": 7516192768 }, "cloud_only": { "files": 1204, "folders": 0, "size": 9126805504 },
   "unreadable": [{ "path": "C:\\...", "why": "access is denied" }], "unreadable_count": 1, "truncated": null,
-  "settling": false } }
+  "settling": false, "nightly": false } }
 ```
 
 - **What is measured.** `allocated` is the space on the disk, which is what deleting frees; `size` is the length of the
@@ -2306,12 +2310,53 @@ The scan runs on the device in the background, one folder after another with sho
   `cloud_only`, and `unreadable` say follows. When many files with several names were deleted, counting them under
   their other names goes on after the answer: `settling` is `true` until that is done, and `usage` a little too low.
   What others change on the device shows after the next scan.
-- **How long it lives.** A workspace has one scan, in the agent's memory only. It goes away when the workspace closes,
-  expires, or is replaced, when another one starts, or after 30 minutes in which nobody asked for it and no change of
-  the workspace ran. A `scan_id` the
-  agent no longer holds is answered `failed` with `result: { "gone": true }`. The agent holds at most three scans; one
-  more is `refused`, as is a scan for a workspace that was replaced meanwhile. A scan stops after two hours
+- **How long it lives.** A workspace has one scan at a time, in the agent's memory. It goes away when the workspace
+  closes, expires, or is replaced, when another one starts or is opened, or after 30 minutes in which nobody asked for
+  it and no change of the workspace ran. A `scan_id` the agent no longer holds is answered `failed` with
+  `result: { "gone": true }`; a finished scan can be opened again from its saved copy. The agent holds at most three
+  scans; one more is `refused`, as is a scan for a workspace that was replaced meanwhile. A scan stops after two hours
   (`truncated` says so).
+
+**Saved scans.** Agents that list `ghost_files_saved` keep finished scans in their data folder (`disk-space`, which only
+SYSTEM and administrators can read), so that the next workspace does not have to scan again. The results never go to
+the server, except as answers to a workspace. `files.scan_status` lists them, the latest first:
+
+```json
+{ "scan": null, "saved": [{ "path": "C:\\", "started_at": "2026-12-26T08:21:04.1174210Z",
+  "finished_at": "2026-12-26T08:33:47.5520413Z", "nightly": true, "truncated": null,
+  "usage": { "allocated": 213909504000, "size": 220117073920, "files": 412233, "folders": 88120, "links": 61 } }] }
+```
+
+- **What is saved.** Every scan that ends as `done`, except one that lost part of what it had read. A scan that was
+  canceled or failed is not saved. Each folder has one saved scan, the one that started last. A later scan of a drive
+  takes the place of the older ones of its folders. A device keeps up to 12 scans of drives and 3 of folders, each for
+  30 days, and saves none that would leave less than 256 MB free.
+- **`files.scan_open`** makes the latest saved scan that has `path` in it the workspace's scan, with a new `scan_id`. It
+  keeps the times of the original. When the workspace's own scan has `path` in it and is as late, that one is the
+  answer. It is `failed` when nothing is saved for `path`, and while a scan of the workspace is running.
+- **Changes** of any workspace are taken into saved scans too: at once in those that a workspace has open, and in the
+  others when they are opened, with `settling` as `true` until they are counted. Changes from before the agent last
+  started are not: an item that is gone since is missing from its folder's list, and its space is still in the sums.
+- **When a saved scan is not used.** The file has a checksum and the drive's serial number. One that is damaged, comes
+  from an agent with another format, or was made on another disk with the same letter is left out.
+
+**The nightly scan** keeps the saved scans current. The policy asks for it with
+
+```json
+"disk_scan": { "enabled": true, "time": "03:00" }
+```
+
+which the server sends while Ghost Shell is on with the Files panel and the policy does not turn the scan off. `time`
+is on the device's clock. Each device adds its own fixed share of an hour, taken from its ID, so that virtual machines
+on one host do not all read their disks at once. The agent scans the fixed drives one after another, the Windows drive
+first, at Windows' background priority. The results have `nightly: true`.
+
+- It may start in the three hours after its time, whether or not somebody uses the device. A device that was off then
+  scans later, once nobody has used it for 15 minutes or nobody is signed in.
+- It does not start on battery, in safe mode, before the device is approved, or in the first 10 minutes after the
+  agent started.
+- It ends after five hours. When a technician scans the same drive, their scan goes first and the nightly one is tried
+  again later.
 
 **Emptying temporary folders and the recycle bin** (`files.empty`). The agent takes only these folders, `refused` for
 any other:

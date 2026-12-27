@@ -26,7 +26,7 @@ export type DevicePolicy = {
   antivirus_turns_off?: Record<string, string>;
   /** Sections with server-side defaults, filled in. */
   resolved?: {
-    ghost?: { enabled: boolean; read: string[]; write: string[]; terminal: "system" | "off"; require_code: boolean; notice: "tray" | "none"; hours: number };
+    ghost?: { enabled: boolean; read: string[]; write: string[]; terminal: "system" | "off"; require_code: boolean; notice: "tray" | "none"; hours: number; nightly_scan?: boolean; nightly_scan_time?: string };
     desktop_preview?: { enabled: boolean; interval_minutes: number; notify_user: boolean; keep: number };
   };
 };

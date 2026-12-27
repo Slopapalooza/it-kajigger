@@ -16,15 +16,19 @@ type Usage = { allocated: number; size: number; files: number; folders: number; 
 type Scan = {
   id: string; root: Path; state: "running" | "done" | "canceled"; started: number; ms: number; ended: number | null;
   /** What a canceled scan had read. */
-  read: Set<Entry> | null; asked: number;
+  read: Set<Entry> | null; asked: number; nightly?: boolean;
 };
 /** Each workspace's scan: one, forgotten half an hour after someone last asked for it. */
 const scans = new Map<number, Scan>();
+/** Finished scans each device has saved. Every fixed drive has one from last night, like on a device that was on. */
+const saved = new Map<number, Scan[]>();
 const IDLE = 30 * 60_000;
 const HOUR = 3600_000;
 
 export const isSpaceRead = (op: string) => op.startsWith("files.scan");
 export const dropScan = (wsId: number) => void scans.delete(wsId);
+
+const newId = () => `s-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
 
 // ---------------------------------------------------------------- measuring
 
@@ -67,8 +71,35 @@ function measure(c: Ctx, s: Scan): Measured {
   return { root, nodes, at };
 }
 
+/** The scans a device has saved, the latest first. */
+function savedOn(d: DemoDevice): Scan[] {
+  let all = saved.get(d.id);
+  if (!all) {
+    // At its own minute after three in the morning, by the technician's clock.
+    const night = new Date();
+    night.setHours(3, (d.id * 37) % 60, 0, 0);
+    if (night.getTime() > Date.now() - HOUR) night.setDate(night.getDate() - 1);
+    let start = night.getTime();
+    all = volumes(d).map((v) => {
+      const ms = 60_000 + (v.total - v.free) / 1.5e9 * 1000;
+      const s: Scan = { id: "", root: { drive: v.name[0]!.toUpperCase(), parts: [] }, state: "done", started: start, ms, ended: start + ms, read: null, asked: 0, nightly: true };
+      start += ms;
+      return s;
+    });
+    saved.set(d.id, all);
+  }
+  return all.sort((a, b) => b.started - a.started);
+}
+
+/** Saves a scan in place of the older ones of its folder and of those in it. */
+function save(d: DemoDevice, s: Scan) {
+  const others = savedOn(d).filter((o) => !isWithin(o.root, s.root));
+  const folders = others.filter((o) => o.root.parts.length);
+  saved.set(d.id, [s, ...others.filter((o) => !s.root.parts.length || !o.root.parts.length || folders.indexOf(o) < 2)]);
+}
+
 /** The workspace's scan as it is now. */
-function current(wsId: number): Scan | null {
+function current(d: DemoDevice, wsId: number): Scan | null {
   const s = scans.get(wsId);
   if (!s) return null;
   if (Date.now() - s.asked > IDLE) {
@@ -76,7 +107,10 @@ function current(wsId: number): Scan | null {
     return null;
   }
   s.asked = Date.now();
-  if (s.state === "running" && Date.now() - s.started >= s.ms) Object.assign(s, { state: "done", ended: s.started + s.ms });
+  if (s.state === "running" && Date.now() - s.started >= s.ms) {
+    Object.assign(s, { state: "done", ended: s.started + s.ms });
+    save(d, s);
+  }
   return s;
 }
 
@@ -94,8 +128,12 @@ function scanJson(c: Ctx, s: Scan) {
     drive: v ? { size: v.total, free: v.free, file_system: v.fs } : null, usage: m.root.usage,
     hard_links: { files: twins.length, allocated: twins.reduce((n, x) => n + onDisk(x.e), 0) },
     cloud_only: { files: cloud.length, folders: 0, size: cloud.reduce((n, x) => n + (x.e.size ?? 0), 0) },
-    unreadable: denied.slice(0, 50).map((n) => ({ path: show(n.path), why: "access is denied" })), unreadable_count: denied.length, truncated: null, settling: false,
+    unreadable: denied.slice(0, 50).map((n) => ({ path: show(n.path), why: "access is denied" })), unreadable_count: denied.length, truncated: null, settling: false, nightly: !!s.nightly,
   };
+}
+
+function savedJson(c: Ctx, s: Scan) {
+  return { path: show(s.root), started_at: exact(s.started), finished_at: exact(s.ended!), nightly: !!s.nightly, truncated: null, usage: measure(c, s).root.usage };
 }
 
 /** An item as `files.list` has it, with what the scan knows. */
@@ -125,7 +163,7 @@ export function spaceRefusal(op: string, params: Record<string, any>) {
   if (["files.scan_list", "files.scan_largest", "files.scan_places", "files.scan_cancel"].includes(op) && !/^[A-Za-z0-9_-]{1,64}$/.test(String(params.scan_id ?? ""))) {
     throw new DemoError(400, "say which scan it is about (scan_id)");
   }
-  if (op === "files.scan" || op === "files.empty" || (["files.scan_list", "files.scan_largest"].includes(op) && params.path != null)) serverPathCheck(params.path);
+  if (op === "files.scan" || op === "files.scan_open" || op === "files.empty" || (["files.scan_list", "files.scan_largest"].includes(op) && params.path != null)) serverPathCheck(params.path);
   if (op !== "files.empty") return;
   const hours = params.older_than_hours;
   if (!Number.isInteger(hours) || hours < 0 || hours > 8760) throw new DemoError(400, "say how old an item must be to go, in whole hours from 0 to 8760 (older_than_hours)");
@@ -146,15 +184,26 @@ export function spaceRead(d: DemoDevice, op: string, params: Record<string, any>
     const dir = folder(c, p);
     if (isOutcome(dir)) return dir;
     const s: Scan = {
-      id: `s-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`, root: parse(dir.path) as Path, state: "running", started: Date.now(), ms: 0, ended: null,
+      id: newId(), root: parse(dir.path) as Path, state: "running", started: Date.now(), ms: 0, ended: null,
       read: null, asked: Date.now(),
     };
     s.ms = 1500 + Math.min(6500, measure(c, s).nodes.length * 5);
     scans.set(wsId, s);
     return ok({ scan: scanJson(c, s) });
   }
-  const s = current(wsId);
-  if (op === "files.scan_status") return ok({ scan: s && scanJson(c, s) });
+  const s = current(d, wsId);
+  if (op === "files.scan_status") return ok({ scan: s && scanJson(c, s), saved: savedOn(d).map((x) => savedJson(c, x)) });
+  if (op === "files.scan_open") {
+    const p = parse(params.path);
+    if (typeof p === "string") return refused(p);
+    if (s?.state === "running") return failed(`a scan of ${show(s.root)} is still running in this workspace; wait until it is done, or stop it`);
+    const of = savedOn(d).find((x) => isWithin(p, x.root));
+    if (!of) return failed(`the device has no saved scan of ${show(p)}`);
+    if (s?.state === "done" && isWithin(p, s.root) && s.started >= of.started) return ok({ scan: scanJson(c, s) });
+    const opened: Scan = { ...of, id: newId(), asked: Date.now() };
+    scans.set(wsId, opened);
+    return ok({ scan: scanJson(c, opened) });
+  }
   if (!s || s.id !== params.scan_id) return { status: "failed", error: "the device no longer has this scan; scan again", result: { gone: true } };
   if (op === "files.scan_cancel") {
     const running = s.state === "running";

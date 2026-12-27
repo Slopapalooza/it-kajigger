@@ -645,11 +645,19 @@ impl Scans {
     fn of(workspaces: &'static [i64]) -> Scans {
         Scans(workspaces, SCANNING.lock().unwrap_or_else(|e| e.into_inner()))
     }
+
+    /// With a folder for saved scans; the other tests save none.
+    fn saved_in(workspaces: &'static [i64], dir: &Scratch) -> Scans {
+        let scans = Scans::of(workspaces);
+        win::scan::saved::init(dir.path("saved"));
+        scans
+    }
 }
 
 impl Drop for Scans {
     fn drop(&mut self) {
         self.0.iter().for_each(|w| win::scan::end_workspace(*w));
+        win::scan::saved::forget();
     }
 }
 
@@ -791,6 +799,171 @@ fn a_scan_belongs_to_its_workspace_and_its_folder() {
     assert_eq!(win::scan::status(7204)["scan"]["scan_id"], newer["scan"]["scan_id"]);
     super::end_scan(7204, &newer);
     assert!(win::scan::status(7204)["scan"].is_null());
+}
+
+/// Waits until the saved scans are as `ready` wants them.
+fn saved_when(ready: impl Fn(&[Value]) -> bool) -> Vec<Value> {
+    for _ in 0..1000 {
+        let saved = win::scan::status(0)["saved"].as_array().unwrap().clone();
+        if ready(&saved) {
+            return saved;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("the saved scans did not get there: {}", win::scan::status(0)["saved"]);
+}
+
+/// Waits until everything that changed is in the workspace's scan.
+fn settled(workspace: i64) -> Value {
+    for _ in 0..1000 {
+        let scan = win::scan::status(workspace)["scan"].clone();
+        if scan["settling"] == false {
+            return scan;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("the scan did not settle");
+}
+
+fn files_in(dir: &Scratch) -> Vec<String> {
+    let entries = std::fs::read_dir(dir.path("saved")).unwrap();
+    entries.map(|e| e.unwrap().file_name().into_string().unwrap()).collect()
+}
+
+/// What an answer says apart from which scan it is from.
+fn without_id(mut v: Value) -> Value {
+    v.as_object_mut().unwrap().remove("scan_id");
+    v
+}
+
+#[test]
+fn a_finished_scan_outlives_its_workspace() {
+    let store = Scratch::new("store");
+    let _scans = Scans::saved_in(&[7301, 7302, 7303], &store);
+    let s = Scratch::new("saved");
+    std::fs::create_dir_all(s.path(r"a\b")).unwrap();
+    std::fs::write(s.path(r"a\f1.bin"), vec![1u8; 2 * MIB]).unwrap();
+    std::fs::write(s.path(r"a\b\f2.bin"), vec![2u8; 3 * MIB]).unwrap();
+    std::fs::hard_link(s.path(r"a\f1.bin"), s.path(r"a\b\again.bin")).unwrap();
+
+    assert!(matches!(win::scan::open(7301, 1, &s.local("")), Err(Problem::Failed(e)) if e.contains("no saved scan")));
+    let v = scan(7301, &s.local(""));
+    let saved = saved_when(|s| s.len() == 1);
+    assert_eq!(saved[0]["path"], s.text(""));
+    assert_eq!(saved[0]["usage"], v["usage"]);
+    assert_eq!(saved[0]["finished_at"], v["finished_at"]);
+    assert_eq!((&saved[0]["nightly"], &saved[0]["truncated"]), (&json!(false), &Value::Null));
+    // While the workspace has the scan, opening it again changes nothing.
+    assert_eq!(win::scan::open(7301, 1, &s.local("a")).unwrap()["scan"]["scan_id"], v["scan_id"]);
+    let list = |w: i64, v: &Value, at: &str| without_id(win::scan::list(w, &ask(v, Some(&s.text(at)))).unwrap());
+    let largest = |w: i64, v: &Value| without_id(win::scan::largest(w, &ask(v, None)).unwrap());
+    let before = (list(7301, &v, ""), list(7301, &v, r"a\b"), largest(7301, &v));
+    win::scan::end_workspace(7301);
+    assert!(win::scan::status(7301)["scan"].is_null());
+
+    // Another workspace opens it, also after the agent started anew, by any folder in it.
+    win::scan::saved::init(store.path("saved"));
+    let o = win::scan::open(7302, 1, &s.local(r"a\b")).unwrap()["scan"].clone();
+    assert_ne!(o["scan_id"], v["scan_id"]);
+    for same in ["path", "state", "started_at", "finished_at", "seconds", "usage", "hard_links", "cloud_only", "unreadable", "truncated"] {
+        assert_eq!(o[same], v[same], "{same}");
+    }
+    assert_eq!((list(7302, &o, ""), list(7302, &o, r"a\b"), largest(7302, &o)), before);
+    assert_eq!(o["hard_links"]["files"], 1);
+
+    // What is deleted now is taken in, and the file follows: also for the name that counted a file with two.
+    std::fs::remove_file(s.path(r"a\f1.bin")).unwrap();
+    win::scan::changed(&[], &s.local(r"a\f1.bin"));
+    let now = settled(7302);
+    assert_eq!((&now["usage"]["files"], &now["hard_links"]["files"]), (&json!(2), &json!(0)));
+    let saved = saved_when(|s| s[0]["usage"] == now["usage"]);
+    assert_eq!(saved[0]["finished_at"], v["finished_at"], "it is still the scan from then");
+    win::scan::end_workspace(7302);
+
+    // A change made while nobody has the scan waits for whoever opens it.
+    std::fs::remove_dir_all(s.path(r"a\b")).unwrap();
+    win::scan::changed(&[&s.local(r"a\b")], &s.local(r"a\b"));
+    assert_eq!(win::scan::status(0)["saved"][0]["usage"], now["usage"]);
+    win::scan::open(7303, 1, &s.local("")).unwrap();
+    let now = settled(7303);
+    assert_eq!((&now["usage"]["files"], &now["usage"]["folders"]), (&json!(0), &json!(1)));
+    saved_when(|s| s[0]["usage"] == now["usage"]);
+    assert_eq!(files_in(&store).len(), 1);
+}
+
+#[test]
+fn only_whole_and_later_scans_are_saved() {
+    let store = Scratch::new("store");
+    let _scans = Scans::saved_in(&[7401, 7402], &store);
+    let s = Scratch::new("later");
+    for d in ["a", "b", "c", "d"] {
+        std::fs::create_dir_all(s.path(d)).unwrap();
+        std::fs::write(s.path(d).join("f.bin"), vec![1u8; 5000]).unwrap();
+    }
+    let paths = |saved: &[Value]| saved.iter().map(|v| v["path"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+
+    // Of folders, the last three.
+    for d in ["a", "b", "c", "d"] {
+        scan(7401, &s.local(d));
+        saved_when(|v| paths(v).contains(&s.text(d)));
+    }
+    assert_eq!(paths(&saved_when(|v| v.len() == 3)), [s.text("d"), s.text("c"), s.text("b")]);
+    // One of the folder they are in has all they have.
+    let older = scan(7401, &s.local(""));
+    assert_eq!(paths(&saved_when(|v| v.len() == 1)), [s.text("")]);
+    // An older scan that changed does not take the place of a later one.
+    let later = scan(7402, &s.local(""));
+    let saved = saved_when(|v| v.len() == 1 && v[0]["started_at"] == later["started_at"]);
+    std::fs::remove_file(s.path(r"a\f.bin")).unwrap();
+    win::scan::end_workspace(7402);
+    win::scan::changed(&[], &s.local(r"a\f.bin"));
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    assert_eq!(win::scan::status(0)["saved"], json!(saved));
+    // The workspace with the older one gets the later one when it asks.
+    let o = win::scan::open(7401, 1, &s.local("")).unwrap()["scan"].clone();
+    assert_eq!((&o["started_at"], &older["started_at"] == &o["started_at"]), (&later["started_at"], false));
+    assert_eq!(settled(7401)["usage"]["files"], 3);
+
+    // A file that was cut off, one of another version, and one that never got its place are deleted.
+    saved_when(|v| v[0]["usage"]["files"] == 3);
+    win::scan::end_workspace(7401);
+    let file = store.path("saved").join(&files_in(&store)[0]);
+    let good = std::fs::read(&file).unwrap();
+    std::fs::write(&file, &good[..good.len() - 1]).unwrap();
+    std::fs::write(file.with_extension("new"), &good).unwrap();
+    std::fs::write(file.with_file_name("other.scan"), b"ITKJDSK\x02whatever this is").unwrap();
+    win::scan::saved::init(store.path("saved"));
+    assert_eq!(files_in(&store).len(), 1);
+    assert!(matches!(win::scan::open(7401, 1, &s.local("")), Err(Problem::Failed(e)) if e.contains("no saved scan")));
+    assert!(files_in(&store).is_empty() && win::scan::status(0)["saved"] == json!([]));
+}
+
+#[test]
+fn the_nightly_scan_makes_way_for_a_technician() {
+    let store = Scratch::new("store");
+    let _scans = Scans::saved_in(&[7501], &store);
+    let s = Scratch::new("nightly");
+    let drive = s.local("").drive;
+    assert!(win::scan::nightly_drives().contains(&drive), "the temporary folder is on a disk of this computer");
+
+    let night = win::scan::Nightly::start(drive).unwrap();
+    assert_eq!(night.ended(), None);
+    win::scan::purge();
+    assert!(win::scan::status(7501)["scan"].is_null(), "it is no workspace's");
+    // A scan of any folder on the drive ends it, and it is not saved.
+    let v = scan(7501, &s.local(""));
+    assert_eq!(night.ended(), Some(true));
+    assert_eq!(v["nightly"], false);
+    let saved = saved_when(|v| !v.is_empty());
+    assert_eq!((saved.len(), &saved[0]["path"]), (1, &json!(s.text(""))));
+
+    // A finished scan of a workspace is not in its way. It ends when nobody holds it.
+    let night = win::scan::Nightly::start(drive).unwrap();
+    assert_eq!(night.ended(), None);
+    assert_eq!(win::scan::status(7501)["scan"]["scan_id"], v["scan_id"]);
+    drop(night);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(files_in(&store).len(), 1);
 }
 
 /// The same numbers as a scan made now.

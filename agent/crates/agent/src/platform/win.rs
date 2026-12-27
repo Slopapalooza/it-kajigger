@@ -248,6 +248,16 @@ fn session_string(session_id: u32, class: WTS_INFO_CLASS) -> String {
     }
 }
 
+/// Whether the device runs on its battery. Not when Windows does not know.
+pub fn on_battery() -> bool {
+    use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    // SAFETY: a zeroed plain structure Windows fills in.
+    let mut status: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer.
+    let ok = unsafe { GetSystemPowerStatus(&mut status) } != 0;
+    ok && status.ACLineStatus == 0
+}
+
 /// Sessions that have a signed-in user (active or disconnected).
 pub fn user_sessions() -> Vec<SessionInfo> {
     let mut out = Vec::new();

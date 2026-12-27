@@ -17,6 +17,7 @@ mod configs;
 mod core;
 mod defender;
 mod desktop_preview;
+mod disk_scan;
 mod enroll;
 mod ghost;
 mod idle;

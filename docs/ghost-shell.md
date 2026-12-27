@@ -51,6 +51,8 @@ gates in "Order of work", F9 included.
   drive or in a folder, folder by folder, with the largest files and the temporary folders and recycle bin that can be
   emptied (agent-protocol.md 11.4). It belongs to the Files panel, so the policy that allows Files allows it. Unit
   tests on both sides and Windows tests of the agent's code; not yet tested end to end on a device.
+  Since agent 0.1.49 the device keeps its finished scans, and scans its drives every night at about 3:00, so the view
+  opens with the last result. The policy's Ghost Shell section sets the time or turns the nightly scan off.
 - **User profiles** (2026-12-26, with Disk space): the profile folders in `C:\Users` show whose they are and when they
   were last used, in Files and in Disk space, and a profile nobody uses anymore can be removed there: Windows' record
   of it, its folder, and everything in it. The user's account stays. Not yet tested on a real profile.
@@ -202,10 +204,11 @@ never pretend to be the Windows tool.
   store is never copied or deleted. Links inside are deleted as links and never copied, so a delete or a copy never
   reaches through one.
 - **Disk space** is measured on the device, with pauses that leave it to whoever is working there, by listing folders;
-  no file is opened for its content. The agent holds the result in memory for one workspace: it ends with the
-  workspace, after 30 minutes without a question, or with the next scan, and nothing is stored on the server. The sums
-  follow links nowhere and count a file with several names once. They only show where to look: a delete from there is
-  the same change as in the Files panel, checked against the device as it is at that moment.
+  no file is opened for its content. Finished scans stay on the device for up to 30 days, in the agent's data folder,
+  which only SYSTEM and administrators can read: they hold the names of folders and of the largest files. Nothing is
+  stored on the server. The sums follow links nowhere and count a file with several names once. They only show where
+  to look: a delete from there is the same change as in the Files panel, checked against the device as it is at that
+  moment.
 - **Emptying** takes only Windows' temporary folder, users' temporary folders, and the recycle bin, never a folder the
   technician names. Items from the last 24 hours stay in the temporary folders, also when they were only moved there
   since (in a moved folder that was worked in afterwards, each item goes by its own times), as does anything newer

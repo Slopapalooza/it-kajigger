@@ -3,8 +3,20 @@
 /// Seconds since the last input in any signed-in session; `None` when nobody is signed in or it is not known.
 #[cfg(windows)]
 pub async fn seconds() -> Option<u64> {
+    kajigger_common::idle::combined(&sessions().await?)
+}
+
+/// Whether nobody has used the device for at least this long, or nobody is signed in. Not when it is not known.
+#[cfg(windows)]
+pub async fn unused_for(least: std::time::Duration) -> bool {
+    let Some(sessions) = sessions().await else { return false };
+    sessions.is_empty() || kajigger_common::idle::combined(&sessions).is_some_and(|s| s >= least.as_secs())
+}
+
+#[cfg(windows)]
+async fn sessions() -> Option<Vec<kajigger_common::idle::SessionIdle>> {
     use crate::platform::win;
-    use kajigger_common::idle::{combined, SessionIdle};
+    use kajigger_common::idle::SessionIdle;
 
     let sessions = tokio::task::spawn_blocking(|| {
         let console = win::console_session();
@@ -25,7 +37,7 @@ pub async fn seconds() -> Option<u64> {
         };
         idle.push(SessionIdle { connected: active, idle_ms });
     }
-    combined(&idle)
+    Some(idle)
 }
 
 #[cfg(not(windows))]

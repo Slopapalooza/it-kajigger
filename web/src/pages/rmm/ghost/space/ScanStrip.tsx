@@ -16,7 +16,7 @@ export function ScanStrip({ scan, onStop }: { scan: Scan; onStop: () => Promise<
   if (!text && scan.settling) {
     return (
       <div className="flex items-center gap-2 border-b border-ink-100 px-4 py-2 text-[12.5px] text-ink-600">
-        <Spinner className="size-3.5 shrink-0 text-ink-400" />Files with several names are being counted again after a change. The numbers are a little low until then.
+        <Spinner className="size-3.5 shrink-0 text-ink-400" />What changed since the scan is being counted. The numbers are a little off until then.
       </div>
     );
   }

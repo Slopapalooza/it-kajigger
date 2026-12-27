@@ -504,6 +504,16 @@ impl Core {
         result
     }
 
+    /// [`Core::with_state`] for a change that seldom has anything to do: `change` says whether it did.
+    pub fn with_state_if(&self, change: impl FnOnce(&mut AgentState) -> bool) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = change(&mut guard);
+        if changed {
+            guard.save(&self.paths.state_file());
+        }
+        changed
+    }
+
     // ------------------------------------------------------- connection
 
     pub fn is_connected(&self) -> bool {

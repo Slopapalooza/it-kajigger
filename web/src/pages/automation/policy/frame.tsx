@@ -201,10 +201,12 @@ export function Setting<T = unknown>({ path, label, help, hint, stack, children,
   );
 }
 
-export function BoolSetting({ path, label, help, hint, fallback }: { path: string; label: ReactNode; help?: ReactNode; hint?: ReactNode; fallback?: boolean }) {
+/** `yesNo` for a label that says what is done ("Scan the disks every night"), where On and Off would read two ways. */
+export function BoolSetting({ path, label, help, hint, fallback, yesNo }: { path: string; label: ReactNode; help?: ReactNode; hint?: ReactNode; fallback?: boolean; yesNo?: boolean }) {
+  const [yes, no] = yesNo ? ["Yes", "No"] : ["On", "Off"];
   return (
-    <Setting<boolean> path={path} label={label} help={help} hint={hint} fallback={fallback}>
-      {(v, set, disabled) => <Switch checked={!!v} onChange={set} disabled={disabled} label={<span className="w-6 text-[13px] text-ink-600">{v ? "On" : "Off"}</span>} />}
+    <Setting<boolean> path={path} label={label} help={help} hint={hint} fallback={fallback} describe={yesNo ? (v) => (v ? "Yes" : "No") : undefined}>
+      {(v, set, disabled) => <Switch checked={!!v} onChange={set} disabled={disabled} label={<span className="w-6 text-[13px] text-ink-600">{v ? yes : no}</span>} />}
     </Setting>
   );
 }
@@ -275,9 +277,9 @@ export function TextSetting({ path, label, help, hint, placeholder, multiline, t
   );
 }
 
-export function TimeSetting({ path, label, help }: { path: string; label: ReactNode; help?: ReactNode }) {
+export function TimeSetting({ path, label, help, fallback }: { path: string; label: ReactNode; help?: ReactNode; fallback?: string }) {
   return (
-    <Setting<string> path={path} label={label} help={help}>
+    <Setting<string> path={path} label={label} help={help} fallback={fallback}>
       {(v, set, disabled) => <TimeInput value={v} disabled={disabled} onChange={(t) => set(t || undefined)} />}
     </Setting>
   );

@@ -35,6 +35,8 @@ const (
 	ghostFilesTreeCap = "ghost_files_tree"
 	// ghostFilesScanCap: the disk space scan (files.scan*), files.empty, and files.remove_profile.
 	ghostFilesScanCap = "ghost_files_scan"
+	// ghostFilesSavedCap: finished scans are saved on the device (files.scan_open), and the nightly scan.
+	ghostFilesSavedCap = "ghost_files_saved"
 	fileTransferMax   = 256 << 20 // the agent's limit, both ways
 	fileChunkBytes    = 192 << 10 // the most a ghost_file data frame carries
 	fileWindow        = 8         // chunks in flight beyond the last acknowledgment
@@ -340,6 +342,8 @@ func filesAgentCan(caps map[string]bool, operation string, recursive bool) error
 		why = "copying, moving, and deleting whole folders need a newer agent on this device (0.1.35 or later)"
 	case needsFilesScan(operation) && !caps[ghostFilesScanCap]:
 		why = "measuring disk space, emptying temporary folders, and removing user profiles need a newer agent on this device (later than 0.1.47)"
+	case operation == "files.scan_open" && !caps[ghostFilesSavedCap]:
+		why = "opening a saved disk space scan needs a newer agent on this device (later than 0.1.48)"
 	default:
 		return nil
 	}
@@ -362,7 +366,7 @@ func needsFilesTree(operation string, recursive bool) bool {
 func needsFilesScan(operation string) bool {
 	switch operation {
 	case "files.scan", "files.scan_status", "files.scan_list", "files.scan_largest", "files.scan_places", "files.scan_cancel",
-		"files.empty", "files.remove_profile":
+		"files.scan_open", "files.empty", "files.remove_profile":
 		return true
 	}
 	return false
@@ -391,12 +395,15 @@ func filesScanCall(operation string, params json.RawMessage) (time.Duration, err
 		}
 	}
 	switch operation {
-	case "files.scan", "files.empty", "files.remove_profile":
+	case "files.scan", "files.scan_open", "files.empty", "files.remove_profile":
 		if p.Path == nil {
 			return 0, httpx.BadRequest("a path is needed")
 		}
 		if err := checkLocalPath(*p.Path); err != nil {
 			return 0, err
+		}
+		if operation == "files.scan_open" {
+			return fileScanWait, nil // it is read from the device's disk
 		}
 	case "files.scan_list", "files.scan_largest":
 		// Without a path it is the scan's own folder.

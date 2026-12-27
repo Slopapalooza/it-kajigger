@@ -3,7 +3,7 @@ import { Link } from "react-router";
 import { Checkbox } from "@/components/ui";
 import { useIsAdmin, useScope } from "@/lib/scope";
 import { PANEL_LABEL, PANELS, type Panel } from "@/pages/rmm/ghost/api";
-import { BoolSetting, ChoiceSetting, NumberSetting, PanelHeader, Section, Setting, useSectionValue, WindowsOnlyNote } from "../frame";
+import { BoolSetting, ChoiceSetting, NumberSetting, PanelHeader, Section, Setting, TimeSetting, useSectionValue, WindowsOnlyNote } from "../frame";
 
 /** The panels that have actions that change something; the Events panel only reads. */
 const CHANGE_PANELS = PANELS.filter((p) => p !== "events");
@@ -43,6 +43,33 @@ function WritePanels() {
       panels={CHANGE_PANELS}
       within={read}
     />
+  );
+}
+
+/** The nightly scan only serves the Disk space view, which comes with the Files panel. */
+function NightlyScan() {
+  const on = useSectionValue<boolean>("enabled") ?? true;
+  const files = (useSectionValue<Panel[]>("read") ?? PANELS).includes("files");
+  const nightly = useSectionValue<boolean>("nightly_scan") ?? true;
+  return (
+    <>
+      <BoolSetting
+        path="nightly_scan"
+        label="Scan the disks every night"
+        help="Disk space then shows at once what fills a drive, without a scan first. The results stay on the device."
+        hint={on && !files ? "Needs the Files panel, which is closed here, so nothing is scanned." : "Needs agent 0.1.49 or later."}
+        fallback
+        yesNo
+      />
+      {nightly && (
+        <TimeSetting
+          path="nightly_scan_time"
+          label="Start of the nightly scan"
+          help="On the device's clock. Each device starts up to an hour later, so that virtual machines on one host do not all read their disks at once. A device that is off then scans when nobody has used it for 15 minutes, and none scans on battery."
+          fallback="03:00"
+        />
+      )}
+    </>
   );
 }
 
@@ -94,6 +121,7 @@ export default function GhostShellSection() {
           fallback="none"
         />
         <NumberSetting path="hours" label="Workspace length" help="How long a workspace stays open before the technician has to renew it. At most 12 hours." min={1} max={12} suffix="hours" fallback={4} />
+        <NightlyScan />
       </Section>
     </>
   );
