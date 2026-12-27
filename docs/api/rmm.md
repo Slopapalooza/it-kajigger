@@ -1343,7 +1343,9 @@ update leaves the list when it installs. Per item:
   none), `failed_at, times, retry_after`.
 - `cause`: `{key, title, confidence, detail, next, repairs[]}`. `confidence` is `found` (the device shows it), `likely`
   (Microsoft's explanation of the code), or `unknown`: the code and the device do not say why, and `next` is only what is
-  worth trying first. `next` says what to do, `repairs` which repairs can help, best first.
+  worth trying first. `next` says what to do, `repairs` which repairs can help, best first. The key `service_turned_off`
+  never has a repair: something on the device, often another management tool, turned off the Windows Update service during the
+  installation, and would do so again.
 - `evidence`: what the device found (docs/agent-protocol.md, section 3.4).
 - `repairs`: the last 30 days, newest first: `{id, update_id, title, repair, source (manual|policy), by, status
   (running|restarting|success|failed), error, job_id, install_job_id, created_at, finished_at}`. `repairs_did_not_help` is

@@ -16,6 +16,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"kajigger/internal/auth"
 )
 
 const (
@@ -28,6 +30,7 @@ type updRig struct {
 	ctx      context.Context
 	m        *module
 	deviceID int64
+	userID   int64
 	conn     *agentConn
 }
 
@@ -38,6 +41,8 @@ func newUpdRig(t *testing.T) *updRig {
 	mustDo(t, m.a.DB.QueryRow(ctx, `insert into clients(name) values('Update failures '||$1) returning id`, stamp).Scan(&clientID))
 	mustDo(t, m.a.DB.QueryRow(ctx, `insert into devices(client_id, machine_id, agent_key_hash, hostname, role, os_family, approval, online, last_boot_at)
 		values($1, 'updfail-'||$2, 'x', 'UPDFAIL-'||$2, 'workstation', 'windows', 'approved', true, now() - interval '3 days') returning id`, clientID, stamp).Scan(&r.deviceID))
+	mustDo(t, m.a.DB.QueryRow(ctx, `insert into users(email, name, password_hash, role_id) values('updfail-'||$1||'@example.invalid', 'Folder test', 'x',
+		(select id from roles order by id limit 1)) returning id`, stamp).Scan(&r.userID))
 	t.Cleanup(func() {
 		bg := context.Background()
 		for _, q := range []string{`delete from alerts where device_id = $1`, `delete from activities where device_id = $1`, `delete from update_repairs where device_id = $1`,
@@ -45,6 +50,7 @@ func newUpdRig(t *testing.T) *updRig {
 			_, _ = m.a.DB.Exec(bg, q, r.deviceID)
 		}
 		_, _ = m.a.DB.Exec(bg, `delete from clients where id = $1`, clientID)
+		_, _ = m.a.DB.Exec(bg, `delete from users where id = $1`, r.userID)
 	})
 	r.conn = &agentConn{deviceID: r.deviceID, clientID: clientID, approved: true, caps: map[string]bool{repairCapability: true}, send: make(chan []byte, 256), done: make(chan struct{})}
 	m.hub.add(r.conn)
@@ -286,7 +292,9 @@ func (r *updRig) repair(id, repair string, then bool) error {
 	r.t.Helper()
 	var row int64
 	mustDo(r.t, r.m.a.DB.QueryRow(r.ctx, `select id from device_patches where device_id = $1 and update_id = $2`, r.deviceID, id).Scan(&row))
-	return r.m.repairUpdate(httptest.NewRecorder(), withID(adminRequest("POST", "/", fmt.Sprintf(`{"patch_id":%d,"repair":"%s","then_install":%t}`, row, repair, then)), itoa64(r.deviceID)))
+	req := adminRequest("POST", "/", fmt.Sprintf(`{"patch_id":%d,"repair":"%s","then_install":%t}`, row, repair, then))
+	req = req.WithContext(auth.WithUser(req.Context(), &auth.User{ID: r.userID, Name: "Folder test", Perms: map[string]bool{auth.Admin: true}, AllClients: true}))
+	return r.m.repairUpdate(httptest.NewRecorder(), withID(req, itoa64(r.deviceID)))
 }
 
 func TestUpdateRepairByHand(t *testing.T) {

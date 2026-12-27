@@ -124,6 +124,7 @@ export function FailureNote({ update, data }: { update: FailingUpdate; data: Upd
   const facts: [string, ReactNode][] = [
     ["Error code", update.code],
     ["Last failure", update.failed_at ? fmtDateTime(update.failed_at) : null],
+    ["Windows Update turned off", e.service_off && fmtDateTime(e.service_off.at) + (e.service_off.times > 1 ? `, ${e.service_off.times} times in the 7 days up to then` : "")],
     ["Windows Setup ended with", e.setup_result && e.setup_result !== update.code ? e.setup_result : null],
     ["Apps in the way", e.blocking_apps?.join(", ")],
     ["Drivers in the way", e.blocking_drivers?.join(", ")],

@@ -65,6 +65,15 @@ func TestCauseOf(t *testing.T) {
 			"driver", causeLikely, "", ""},
 		{"SetupDiag's words for an unknown code", failureFacts{Code: "0xC19001E1", Evidence: updateEvidence{SetupDiag: &setupDiagFound{Rule: "FindDownlevelFailure", Failure: "Last phase: x"}}},
 			"unknown", causeUnknown, "", "Last phase: x"},
+		{"the service was turned off", failureFacts{Code: "0xC19001E1", Feature: true, LastBoot: at(123),
+			Evidence: updateEvidence{FreeBytes: free(6), Hold: "56318982", ServiceOff: &serviceOff{Times: 84}}},
+			"service_turned_off", causeFound, "", "seconds before the failure, and 84 times in the 7 days"},
+		{"turned off once", failureFacts{Code: "0x80070422", Evidence: updateEvidence{ServiceOff: &serviceOff{Times: 1}}},
+			"service_turned_off", causeFound, "", "seconds before the failure. Look for"},
+		{"turned off, but the code names another cause", failureFacts{Code: "0x80073712", Evidence: updateEvidence{ServiceOff: &serviceOff{Times: 84}}},
+			"component_store", causeLikely, repairSystem, ""},
+		{"turned off, and a code nobody explains", failureFacts{Code: "0x80070643", Evidence: updateEvidence{ServiceOff: &serviceOff{Times: 84}}},
+			"service_turned_off", causeFound, "", ""},
 		{"it came back", failureFacts{Error: cameBackError}, "came_back", causeUnknown, "", ""},
 		{"no longer offered", failureFacts{Error: notOfferedError}, "not_offered", causeFound, "", ""},
 	} {
@@ -172,15 +181,20 @@ func TestReadFailures(t *testing.T) {
 		json.RawMessage(`{"update_id":"c","failed_at":"yesterday"}`),
 		json.RawMessage(`{"update_id":7}`),
 		json.RawMessage(`{"update_id":"d","failed_at":"2026-12-27T02:50:10Z","evidence":{"free_bytes":"a lot"}}`),
+		json.RawMessage(`{"update_id":"e","failed_at":"2026-12-27T02:50:24Z","evidence":{"service_off":{"at":"2026-12-27T02:50:16Z","times":84}}}`),
+		json.RawMessage(`{"update_id":"f","failed_at":"2026-12-27T02:50:24Z","evidence":{"service_off":{"at":"lately","times":84}}}`),
 	}
 	got := readFailures(raw)
-	if len(got) != 3 || got[0].UpdateID != "a" || got[1].UpdateID != "b" || got[2].UpdateID != "d" {
+	if len(got) != 5 || got[0].UpdateID != "a" || got[1].UpdateID != "b" || got[2].UpdateID != "d" {
 		t.Fatalf("read %+v", got)
 	}
 	if got[0].Code != "0xC19001E1" || got[0].Times != 3 || got[0].FirstAt == nil || string(got[0].Evidence) != `{"free_bytes":78383153152,"log":["one","two"]}` {
 		t.Errorf("the first failure: %+v, evidence %s", got[0], got[0].Evidence)
 	}
+	if string(got[3].Evidence) != `{"service_off":{"at":"2026-12-27T02:50:16Z","times":84}}` || got[4].Evidence != nil {
+		t.Errorf("when the service was turned off: %s, %s", got[3].Evidence, got[4].Evidence)
+	}
 	if got[1].Code != "" || got[1].Times != 1 || got[1].Evidence != nil || got[2].Evidence != nil {
-		t.Errorf("the others: %+v", got[1:])
+		t.Errorf("the others: %+v", got[1:3])
 	}
 }

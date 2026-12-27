@@ -1155,7 +1155,8 @@ installation failed, read from the System event log (provider `Microsoft-Windows
 ```json
 { "update_id": "…", "code": "0xC19001E1", "started_at": "2026-12-26T20:12:09Z", "failed_at": "2026-12-26T20:41:52Z",
   "times": 3, "first_failed_at": "2026-12-18T20:39:10Z",
-  "evidence": { "free_bytes": 78490116096, "reboot_pending": true, "setup_result": "0xC1900101",
+  "evidence": { "free_bytes": 78490116096, "reboot_pending": true,
+    "service_off": { "at": "2026-12-26T20:41:44Z", "times": 84 }, "setup_result": "0xC1900101",
     "setupdiag": { "rule": "DiskSpaceBlockInDownLevel", "failure": "…", "details": "…", "advice": "…" },
     "blocking_apps": ["…"], "blocking_drivers": ["oem12.inf"], "hold": "…", "log": ["…"], "note": "…" } }
 ```
@@ -1165,6 +1166,7 @@ installation failed, read from the System event log (provider `Microsoft-Windows
 | Key | What it is |
 |---|---|
 | `free_bytes`, `reboot_pending` | Free space on the Windows drive, and whether a restart was pending, when the agent first saw the failure |
+| `service_off` | The Windows Update service was set to disabled `at`, during the installation and at most a minute before the failure, which ends an installation. `times` is how often in the 7 days up to the failure. From event 7040 of the Service Control Manager, which has the word in the language of Windows: only English is recognized |
 | `setup_result` | The code Windows Setup itself ended with |
 | `setupdiag` | What Microsoft's SetupDiag makes of Setup's logs |
 | `blocking_apps`, `blocking_drivers` | What Setup's compatibility report says keeps it from going on |
@@ -1172,7 +1174,7 @@ installation failed, read from the System event log (provider `Microsoft-Windows
 | `log` | The last errors in Setup's log, at most 8. They need not be the cause |
 | `note` | Why something could not be read |
 
-All but the first two are for a new version of Windows only. The agent collects the evidence once per failure and keeps it,
+All but the first three are for a new version of Windows only. The agent collects the evidence once per failure and keeps it,
 since Windows deletes Setup's files; it uses only files that are newer than the start of that installation. When Setup left
 no SetupDiag result, the agent runs the `SetupDiag.exe` that Setup put in `C:\$WINDOWS.~BT\Sources` (`/NoTel`, so it sends
 nothing to Microsoft). It does so only when Microsoft signed that file and only administrators can change its folder, and never in safe mode.
@@ -1187,6 +1189,14 @@ nothing to Microsoft). It does so only when Microsoft signed that file and only 
 - `repair_system_files`: `DISM /Online /Cleanup-Image /RestoreHealth`, then `sfc /scannow`.
 - `free_disk_space`: deletes files in `C:\Windows\Temp` that are older than a week, then
   `DISM /Online /Cleanup-Image /StartComponentCleanup`, without `/ResetBase`, so installed updates can still be uninstalled.
+
+**What the agent leaves alone.** It never changes the start type of a Windows Update service and sets no Windows Update
+policy. Only `reset_update_files` stops those services, for as long as it runs; if the agent itself is stopped
+meanwhile, Windows starts them again when it needs them. With `patching.enabled` false the server starts no scans,
+installations, or repairs by itself; a technician still can. After an uninstall, the folders `reset_update_files` set
+aside stay, and so does what configurations changed (section 16.32). Of those, `compatibility_appraiser_off` can keep
+Windows from offering a new version, and a `registry` part may have written Windows Update policies: take such
+configurations off the device before the agent goes.
 
 A `repair` the agent does not know fails the job. What an error means, and which repair can help, is for the server to say
 (docs/api/rmm.md, "Windows updates that fail").

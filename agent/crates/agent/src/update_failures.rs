@@ -30,6 +30,10 @@ const READ_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const SETUPDIAG_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// Two failures this close together are one, which Windows wrote down twice.
 const SAME_FAILURE: i64 = 120;
+/// An installation ends within seconds after the Windows Update service was turned off.
+const SERVICE_OFF_BEFORE: i64 = 60;
+/// How far back the times are counted that the service was turned off.
+const SERVICE_OFF_COUNTED: i64 = 7 * 24 * 3600;
 /// Most updates asked about; a scan lists a few hundred at most.
 const MAX_UPDATES: usize = 500;
 const MAX_NAMES: usize = 10;
@@ -56,7 +60,12 @@ foreach ($e in $events) {
     if (-not $ids.ContainsKey($id)) { continue }
     $out += @{ event = [int]$e.Id; update_id = $id; code = [string]$data['errorCode']; at = (KjDate $e.TimeCreated) }
 }
-@{ events = @($out) } | ConvertTo-Json -Depth 3 -Compress
+# When the Windows Update service was set to disabled. The event has the word in the language of Windows: only English is known.
+$off = @()
+$query = "*[System[Provider[@Name='Service Control Manager'] and (EventID=7040) and TimeCreated[timediff(@SystemTime) <= 5184000000]]" +
+    " and EventData[Data[@Name='param4']='wuauserv' and Data[@Name='param3']='disabled']]"
+foreach ($e in @(KjTry { Get-WinEvent -LogName System -FilterXPath $query -MaxEvents 3000 })) { if ($e) { $off += (KjDate $e.TimeCreated) } }
+@{ events = @($out); service_off = @($off) } | ConvertTo-Json -Depth 3 -Compress
 "#;
 
 /// Reads what Windows Setup left behind. Everything in a file is used only when the file is newer than the start of the
@@ -126,6 +135,8 @@ struct Event {
 #[serde(default)]
 struct Events {
     events: Vec<Event>,
+    /// When the Windows Update service was turned off, in the form of `Event::at`.
+    service_off: Vec<String>,
 }
 
 /// An update that is missing, and failed when it was last installed.
@@ -151,6 +162,9 @@ pub struct Evidence {
     pub free_bytes: Option<u64>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub reboot_pending: bool,
+    /// The Windows Update service was turned off right before the failure. That ends an installation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_off: Option<ServiceOff>,
     /// The code Windows Setup itself ended with.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub setup_result: Option<String>,
@@ -170,6 +184,15 @@ pub struct Evidence {
     /// Why something could not be read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+}
+
+/// The Windows Update service was turned off during an installation. Some management tools do that for a moment, again and again.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServiceOff {
+    pub at: String,
+    /// How often in the 7 days up to the failure, this time included.
+    pub times: u32,
 }
 
 /// What Microsoft's SetupDiag makes of Setup's logs.
@@ -267,6 +290,21 @@ fn judge(mut events: Vec<Event>) -> Vec<Failure> {
         });
     }
     out
+}
+
+/// Whether the Windows Update service was turned off right before `failure`, during that installation. `off` has when it was.
+fn service_off(off: &[String], failure: &Failure) -> Option<ServiceOff> {
+    let within =
+        |at: &str, seconds: i64| seconds_between(at, &failure.failed_at).is_some_and(|s| (0..=seconds).contains(&s));
+    let started = failure.started_at.as_deref().unwrap_or_default();
+    let at = off
+        .iter()
+        .filter(|at| within(at, SERVICE_OFF_BEFORE) && at.as_str() >= started)
+        .max()?;
+    Some(ServiceOff {
+        at: at.clone(),
+        times: off.iter().filter(|at| within(at, SERVICE_OFF_COUNTED)).count() as u32,
+    })
 }
 
 /// The version a feature update's title names: `25H2` in "Windows 11, version 25H2".
@@ -387,8 +425,11 @@ async fn read_setup(start: &str, folder: Option<&Path>, results: &Path) -> Resul
 fn from_microsoft(program: &Path) -> bool {
     crate::platform::authenticode::inspect(program, false).is_ok_and(|s| {
         s.trust_result == 0
-            && s.signer
-                .is_some_and(|c| c.subject_lines.lines().any(|l| l.trim() == "2.5.4.10=Microsoft Corporation"))
+            && s.signer.is_some_and(|c| {
+                c.subject_lines
+                    .lines()
+                    .any(|l| l.trim() == "2.5.4.10=Microsoft Corporation")
+            })
     })
 }
 
@@ -518,10 +559,14 @@ pub async fn add_to(core: &Core, data: &mut Value) {
     data["booted_at"] = json!(unix_to_rfc3339(crate::update_commit::booted_at()));
     let missing = missing(data);
     let mut failures = Vec::new();
+    let mut off = Vec::new();
     if !missing.is_empty() {
         let ids: Vec<&str> = missing.iter().map(|(id, _, _)| id.as_str()).collect();
         match crate::ps::run_json::<Events>(EVENTS_SCRIPT, &[("KJ_UPDATE_IDS", ids.join(","))], READ_TIMEOUT).await {
-            Ok(found) => failures = judge(found.events),
+            Ok(found) => {
+                failures = judge(found.events);
+                off = found.service_off;
+            }
             Err(e) => {
                 log::warn!(target: "updates", "could not read which updates failed: {e:#}");
                 return;
@@ -542,7 +587,10 @@ pub async fn add_to(core: &Core, data: &mut Value) {
                 new = true;
                 let update = missing.iter().find(|(id, _, _)| *id == f.update_id);
                 let (title, feature) = update.map_or(("", false), |(_, title, feature)| (title, *feature));
-                collect(core, f, title, feature).await
+                Evidence {
+                    service_off: service_off(&off, f),
+                    ..collect(core, f, title, feature).await
+                }
             }
         };
         kept.insert(

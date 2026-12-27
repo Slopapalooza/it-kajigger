@@ -119,6 +119,13 @@ func cleanEvidence(raw json.RawMessage) []byte {
 	}
 	e.SetupResult, e.Hold, e.Note = updateCode(e.SetupResult), text(e.Hold, 100), text(e.Note, 500)
 	e.BlockingApps, e.BlockingDrivers, e.Log = list(e.BlockingApps, 20, 300), list(e.BlockingDrivers, 20, 300), list(e.Log, 20, 500)
+	if o := e.ServiceOff; o != nil {
+		if at := parseDeviceTime(&o.At); at != nil {
+			o.At, o.Times = at.UTC().Format(time.RFC3339), min(max(o.Times, 1), 100_000)
+		} else {
+			e.ServiceOff = nil
+		}
+	}
 	if d := e.SetupDiag; d != nil {
 		d.Rule, d.Failure, d.Details, d.Advice = text(d.Rule, 200), text(d.Failure, 2000), text(d.Details, 2000), text(d.Advice, 2000)
 		if d.Rule == "" {

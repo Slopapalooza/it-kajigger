@@ -69,10 +69,48 @@ fn failures_count_from_the_last_time_it_installed() {
     assert!(judge(Vec::new()).is_empty());
 }
 
+/// The times of a real device: a leftover agent turned the service off every two hours, and once during the installation.
+#[test]
+fn the_service_was_turned_off_during_the_installation() {
+    let failure = |started: Option<&str>| Failure {
+        started_at: started.map(Into::into),
+        ..judge(vec![event(FAILED, ID, "0xc19001e1", "2026-12-27T02:50:24Z")]).remove(0)
+    };
+    let every_two_hours = [
+        "2026-12-19T02:50:00Z",
+        "2026-12-26T22:50:14Z",
+        "2026-12-27T00:50:16Z",
+        "2026-12-27T02:50:16Z",
+        "2026-12-27T04:50:17Z",
+    ]
+    .map(String::from);
+    let found =
+        service_off(&every_two_hours, &failure(Some("2026-12-27T02:13:30Z"))).expect("turned off 8 seconds before");
+    assert_eq!(found.at, "2026-12-27T02:50:16Z");
+    // Not the one more than 7 days before, nor the one after the failure.
+    assert_eq!(found.times, 3);
+    assert!(
+        service_off(&every_two_hours, &failure(None)).is_some(),
+        "Windows does not always say when it started"
+    );
+
+    // Long before the failure, before the installation started, or after the failure: it has nothing to do with it.
+    assert_eq!(service_off(&every_two_hours[..3], &failure(None)), None);
+    assert_eq!(
+        service_off(&every_two_hours, &failure(Some("2026-12-27T02:50:20Z"))),
+        None
+    );
+    assert_eq!(service_off(&every_two_hours[4..], &failure(None)), None);
+    assert_eq!(service_off(&[], &failure(None)), None);
+}
+
 #[test]
 fn a_hold_counts_only_for_the_version_being_installed() {
     assert_eq!(version_in("Windows 11, version 25H2"), Some("25H2"));
-    assert_eq!(version_in("Feature update to Windows 10, version 22h2 x64"), Some("22h2"));
+    assert_eq!(
+        version_in("Feature update to Windows 10, version 22h2 x64"),
+        Some("22h2")
+    );
     assert_eq!(version_in("2026-12 Cumulative Update for Windows 11"), None);
 
     let hold = |version: &str, status: &str, id: &str| Hold {
@@ -113,7 +151,10 @@ fn what_setup_left_becomes_evidence() {
     .expect("raw");
     let e = evidence(raw, Some("25H2"));
     assert_eq!(e.setup_result.as_deref(), Some("0xC19001E1"));
-    assert_eq!(e.setupdiag, None, "it found a success, which says nothing about this failure");
+    assert_eq!(
+        e.setupdiag, None,
+        "it found a success, which says nothing about this failure"
+    );
     assert_eq!(e.blocking_apps, ["Old VPN Client"]);
     assert_eq!(e.blocking_drivers, ["oem12.inf"]);
     assert_eq!(e.hold.as_deref(), Some("56318982"));
@@ -138,7 +179,10 @@ fn setupdiag_sends_nothing_and_writes_only_to_the_agents_folder() {
             "/NoTel"
         ]
     );
-    assert_eq!(cmd.cwd.as_deref(), Some(Path::new(r"C:\ProgramData\ITKJ\Temp\setupdiag-1")));
+    assert_eq!(
+        cmd.cwd.as_deref(),
+        Some(Path::new(r"C:\ProgramData\ITKJ\Temp\setupdiag-1"))
+    );
 }
 
 #[test]

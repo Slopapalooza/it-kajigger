@@ -53,6 +53,7 @@ type updateCause struct {
 type updateEvidence struct {
 	FreeBytes       *int64          `json:"free_bytes,omitempty"`
 	RebootPending   bool            `json:"reboot_pending,omitempty"`
+	ServiceOff      *serviceOff     `json:"service_off,omitempty"`
 	SetupResult     string          `json:"setup_result,omitempty"`
 	SetupDiag       *setupDiagFound `json:"setupdiag,omitempty"`
 	BlockingApps    []string        `json:"blocking_apps,omitempty"`
@@ -60,6 +61,12 @@ type updateEvidence struct {
 	Hold            string          `json:"hold,omitempty"`
 	Log             []string        `json:"log,omitempty"`
 	Note            string          `json:"note,omitempty"`
+}
+
+// serviceOff says that the Windows Update service was turned off right before the failure, and how often in the 7 days up to it.
+type serviceOff struct {
+	At    string `json:"at"`
+	Times int    `json:"times"`
 }
 
 type setupDiagFound struct {
@@ -94,7 +101,14 @@ var (
 		Next: "Check the network, proxy, and firewall. The next install window tries again."}
 	causeAntivirus = updateCause{Key: "antivirus", Title: "Another program got in the way, usually an antivirus product.",
 		Next: "Restart the device and try again. If it fails again, look at the antivirus product on the device.", Repairs: []string{repairRestart}}
+	// No repair: what turned the service off would do so again.
+	causeTurnedOff = updateCause{Key: "service_turned_off", Title: "Something on the device turned off Windows Update during the installation.",
+		Next: "Look for another management tool or a script that does this, and remove it from the device. Turning off updates in that tool's settings may not be enough. Then try again."}
 )
+
+// stoppedCodes say that an installation was stopped from outside: suspended, or because the Windows Update service ended or
+// was disabled.
+var stoppedCodes = map[string]bool{"0xC19001E1": true, "0x8024001E": true, "0x80070422": true}
 
 // causeByCode has the causes that a code names, by Microsoft's documentation.
 var causeByCode = map[string]updateCause{
@@ -200,6 +214,16 @@ func explain(f failureFacts, now time.Time) updateCause {
 		}
 		return c
 	}
+	turnedOff := func() updateCause {
+		times := ""
+		if e.ServiceOff.Times > 1 {
+			times = fmt.Sprintf(", and %d times in the 7 days up to then", e.ServiceOff.Times)
+		}
+		return found(causeTurnedOff, "The Windows Update service was turned off seconds before the failure"+times+".")
+	}
+	if e.ServiceOff != nil && stoppedCodes[f.Code] {
+		return turnedOff()
+	}
 	if len(e.BlockingApps) > 0 {
 		return found(causeApp, "Windows Setup names: "+strings.Join(e.BlockingApps, ", ")+".")
 	}
@@ -235,6 +259,9 @@ func explain(f failureFacts, now time.Time) updateCause {
 			}
 		}
 		return c
+	}
+	if e.ServiceOff != nil {
+		return turnedOff()
 	}
 	// The code names no cause. What follows is worth trying first, and starts nothing by itself.
 	if f.Feature && e.FreeBytes != nil && *e.FreeBytes < upgradeSpace {
