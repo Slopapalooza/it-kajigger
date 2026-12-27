@@ -93,7 +93,7 @@ function configurations(d: DemoDevice): Result {
   if (of("failed")) return { state: "fail", detail: `Failed: ${of("failed")}`, fix };
   if (of("differs")) return { state: "fail", detail: `Differs from: ${of("differs")}`, fix };
   // Waiting for people to sign in counts as applied, as on a real server.
-  const waits = all.filter((c) => !["applied", "waiting_sign_in", "not_applicable", "overridden"].includes(c.state));
+  const waits = all.filter((c) => !["applied", "waiting_sign_in", "not_applicable", "overridden", "acknowledged"].includes(c.state));
   if (waits.length) return { state: "unknown", detail: `Not applied yet: ${waits.map((c) => c.name).join(", ")}`, fix };
   return { state: "pass", detail: "All are applied" };
 }

@@ -251,6 +251,9 @@ var rules = compile([]struct {
 	// what their policy already gives them, so device management may do it too, limited to the technician's clients
 	// (the handler filters the devices).
 	{write, "/rmm/configurations/{}/retry", p("automation.edit", "devices.manage"), false},
+	// Acknowledging says that a failure on a device is known: device management, on the technician's own devices.
+	{write, "/rmm/configurations/{}/acknowledge", p("automation.edit", "devices.manage"), false},
+	{write, "/rmm/configurations/{}/unacknowledge", p("automation.edit", "devices.manage"), false},
 	{write, "/rmm/configurations/**", p("automation.edit"), true},
 	// The administrative templates that Group Policy settings are picked from are shared by all configurations.
 	{write, "/rmm/policy-templates/**", p("admin"), false},

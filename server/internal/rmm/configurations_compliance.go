@@ -85,6 +85,8 @@ func (m *module) complianceConfigurations(ctx context.Context, ids []int64) (map
 // configurationProgress sorts the configurations a device should have by how far it got with them. A part that waits only
 // for people to sign in counts as applied: it has nothing left to do on the device until then, and an account nobody uses
 // any more would keep it waiting for good. So does one that is not for this device, or that a stronger one overrides.
+// Acknowledging a failure does not make a device compliant: excusing it is the compliance page's own decision. Only for
+// BitLocker the failure is left to the encryption check, which reports the same drive.
 func configurationProgress(list []resolvedConfig, reports map[int64]*dcReport) compliance.Configurations {
 	var out compliance.Configurations
 	add := func(to *[]string, name string) {
@@ -99,8 +101,10 @@ func configurationProgress(list []resolvedConfig, reports map[int64]*dcReport) c
 		}
 		out.Count++
 		for j := range rc.Parts {
-			state, _ := cfgDeviceState(rc, &rc.Parts[j], reports[rc.Parts[j].ID])
+			rep := reports[rc.Parts[j].ID]
+			state, _ := cfgDeviceState(rc, &rc.Parts[j], rep)
 			switch {
+			case state == "failed" && rc.Parts[j].Type == bitlockerPartType && rep != nil && rep.Acked:
 			case state == "failed":
 				add(&out.Failed, rc.Name)
 			case state == "differs":

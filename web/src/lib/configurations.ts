@@ -50,7 +50,7 @@ export type ConfigSettings = WifiSettings | BrowserSettings | TaskbarSettings;
 // ---------------------------------------------------------------- API shapes
 
 /** `differs`: a report-only configuration found something other than what it sets. */
-export type ConfigDeviceCounts = { applied: number; waiting: number; differs: number; failed: number; other: number };
+export type ConfigDeviceCounts = { applied: number; waiting: number; differs: number; failed: number; other: number; acknowledged?: number };
 export const NO_DEVICES: ConfigDeviceCounts = { applied: 0, waiting: 0, differs: 0, failed: 0, other: 0 };
 
 /** `apply`: devices take the settings; `report`: they only say what differs (agent protocol 16.38). */
@@ -131,6 +131,8 @@ export type ConfigPartState = {
   skipped_keys: string[] | null; overridden_by: { key: string; configuration_id: number; name: string }[] | null;
   /** Group Policy settings only: the names of the settings behind the keys that are not applied, by key in lowercase. */
   key_labels?: Record<string, string>;
+  /** State `acknowledged`: it failed, for a reason a technician acknowledged. */
+  acknowledged?: { at: string; by_name: string | null; note: string } | null;
 };
 
 /** A device of a configuration (`GET /rmm/configurations/{id}/devices`): one row per device, its worst part state. */
@@ -380,6 +382,7 @@ export const CONFIG_STATE: Record<string, { label: string; tone: Tone; help: str
   differs: { label: "Differs", tone: "yellow", help: "Report only: the device has something else than this configuration sets. Nothing was changed." },
   removing: { label: "Removing", tone: "blue", help: "No longer applied; the agent is undoing what it set." },
   failed: { label: "Failed", tone: "red", help: "The agent tried and could not apply it." },
+  acknowledged: { label: "Acknowledged", tone: "gray", help: "It fails for a reason a technician acknowledged. It shows as failed again if the reason changes." },
   not_applicable: { label: "Not applicable", tone: "gray", help: "It does not apply to this device." },
   overridden: { label: "Overridden", tone: "gray", help: "A stronger configuration sets everything this one sets." },
   unsupported: { label: "Agent too old", tone: "yellow", help: `Devices need agent ${CONFIG_AGENT} or later for configurations; some sections need a newer one.` },
@@ -391,7 +394,7 @@ export const stateOf = (s: string | null | undefined) => CONFIG_STATE[s ?? "pend
  * failed part fails the bundle; an applied part outranks one that does not apply to the device.
  */
 const STATE_ORDER = [
-  "failed", "differs", "unsupported", "waiting_secret", "waiting_download", "waiting_network", "waiting_restart", "in_progress", "pending", "removing", "waiting_sign_in", "applied", "overridden", "not_applicable",
+  "failed", "differs", "unsupported", "waiting_secret", "waiting_download", "waiting_network", "waiting_restart", "in_progress", "pending", "removing", "waiting_sign_in", "applied", "acknowledged", "overridden", "not_applicable",
 ];
 export function worstState(states: (string | null | undefined)[]): string {
   let best = "";

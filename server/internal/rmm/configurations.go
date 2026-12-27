@@ -40,6 +40,8 @@ func (m *module) mountConfigurations(r chi.Router) {
 	r.Post("/{id}/revisions/{revision}/restore", h(m.restoreConfigurationRevision))
 	r.Get("/{id}/devices", h(m.configurationDevices))
 	r.Post("/{id}/retry", h(m.retryConfiguration))
+	r.Post("/{id}/acknowledge", h(m.acknowledgeConfiguration))
+	r.Post("/{id}/unacknowledge", h(m.unacknowledgeConfiguration))
 	r.Post("/{id}/copy", h(m.copyConfiguration))
 	r.Post("/{id}/rollout/release", h(m.releaseConfiguration))
 	r.Post("/{id}/rollout/undo", h(m.undoConfigurationPilot))
@@ -81,8 +83,9 @@ func (m *module) cfgVisible(r *http.Request, id int64) error {
 // ---------------------------------------------------------------- reading
 
 // cfgWorstSQL ranks a device's reports for one configuration by its worst part: 4 failed, 3 differs (a report-only
-// part), 2 waiting (including a part reported at an older revision than the device should have), 1 applied, 0 other.
-const cfgWorstSQL = `max(case when dc.state = 'failed' then 4
+// part), 2 waiting (including a part reported at an older revision than the device should have), 1 applied, 0 other (an
+// acknowledged failure among them).
+const cfgWorstSQL = `max(case when dc.state = 'failed' and dc.acknowledged then 0 when dc.state = 'failed' then 4
 		when dc.state in ('waiting_sign_in', 'waiting_secret', 'waiting_download', 'waiting_network', 'waiting_restart', 'in_progress', 'removing')
 			or dc.state in ('applied', 'differs') and dc.revision < case when c.rollout_stage = 'pilot' and not dc.pilot
 				then coalesce(c.everyone_revision, c.revision) else c.revision end then 2
@@ -90,11 +93,12 @@ const cfgWorstSQL = `max(case when dc.state = 'failed' then 4
 		when dc.state = 'applied' then 1 else 0 end)`
 
 // cfgCountsSQL counts a configuration's devices by their worst part, limited to the technician's clients (deviceCond, which
-// may hold further conditions on dc).
+// may hold further conditions on dc). acknowledged counts devices with an acknowledged failure, whichever group they are in.
 func cfgCountsSQL(deviceCond string) string {
 	return `(select jsonb_build_object('applied', count(*) filter (where w.g = 1), 'waiting', count(*) filter (where w.g = 2),
-			'differs', count(*) filter (where w.g = 3), 'failed', count(*) filter (where w.g = 4), 'other', count(*) filter (where w.g = 0))
-		from (select ` + cfgWorstSQL + ` as g from device_configurations dc join devices d on d.id = dc.device_id
+			'differs', count(*) filter (where w.g = 3), 'failed', count(*) filter (where w.g = 4), 'other', count(*) filter (where w.g = 0),
+			'acknowledged', count(*) filter (where w.acknowledged))
+		from (select ` + cfgWorstSQL + ` as g, bool_or(dc.acknowledged) as acknowledged from device_configurations dc join devices d on d.id = dc.device_id
 			where dc.configuration_id = c.id and ` + deviceCond + ` group by dc.device_id) w)`
 }
 
@@ -266,7 +270,7 @@ func (m *module) listConfigurations(w http.ResponseWriter, r *http.Request) erro
 	countArgs := len(args)
 	deviceCond := access.FilterArgs(r, "d.client_id", &args, false)
 	failedExpr := `(select count(distinct dc.device_id) from device_configurations dc join devices d on d.id = dc.device_id where dc.configuration_id = c.id
-		and dc.state = 'failed' and ` + deviceCond + `)`
+		and dc.state = 'failed' and not dc.acknowledged and ` + deviceCond + `)`
 	switch q.Get("state") {
 	case "":
 	case "failed":

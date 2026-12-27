@@ -354,11 +354,11 @@ func (m *module) afterCfgChange(w http.ResponseWriter, r *http.Request, id int64
 }
 
 // releaseDuePilots releases the pilots whose time has come: at least one pilot device has the newest revision, and none
-// failed it. Otherwise it holds and says why, once.
+// failed it (an acknowledged failure does not count). Otherwise it holds and says why, once.
 func (m *module) releaseDuePilots(ctx context.Context) {
 	rows, err := m.a.DB.Query(ctx, `select c.id, c.name, c.revision, c.pilot_hold,
 			(select count(distinct dc.device_id) from device_configurations dc where dc.configuration_id = c.id and dc.pilot and dc.revision = c.revision
-				and dc.state = 'failed'),
+				and dc.state = 'failed' and not dc.acknowledged),
 			(select count(distinct dc.device_id) from device_configurations dc where dc.configuration_id = c.id and dc.pilot and dc.revision = c.revision
 				and dc.state in ('applied', 'differs'))
 		from configurations c where c.rollout_stage = 'pilot' and c.pilot_release_hours is not null

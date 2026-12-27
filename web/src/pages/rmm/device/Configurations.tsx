@@ -14,15 +14,16 @@ import {
 } from "@/lib/configurations";
 import { useCanEdit, useScope } from "@/lib/scope";
 import { applyOnDevice, removeOnDevice } from "@/pages/automation/configurations/overrides";
-import { ConfigStateBadge, PartStates, SourcesText, TypeChips } from "@/pages/automation/configurations/parts";
+import { useAcknowledge } from "@/pages/automation/configurations/acknowledge";
+import { ConfigStateBadge, PartStates, SourcesText, TypeChips, type AckActions } from "@/pages/automation/configurations/parts";
 import { devicePolicyKey } from "./policy";
 import { useDevice } from "./context";
 
 /** Failing first, then differing, then waiting, then the rest, each by name. */
 const rank = (s: string) => (s === "failed" ? 0 : s === "differs" ? 1 : isWaiting(s) ? 2 : s === "applied" ? 3 : 4);
 
-function Row({ item, canEdit, canRetry, online, busy, onRetry, onRemove }: {
-  item: DeviceConfigItem; canEdit: boolean; canRetry: boolean; online: boolean; busy: boolean; onRetry: () => void; onRemove: () => void;
+function Row({ item, ack, canEdit, canRetry, online, busy, onRetry, onRemove }: {
+  item: DeviceConfigItem; ack?: AckActions; canEdit: boolean; canRetry: boolean; online: boolean; busy: boolean; onRetry: () => void; onRemove: () => void;
 }) {
   const scope = useScope();
   const older = item.revision !== null && item.revision !== item.current_revision;
@@ -39,7 +40,7 @@ function Row({ item, canEdit, canRetry, online, busy, onRetry, onRemove }: {
           {item.pilot && <Badge tone="blue">Pilot</Badge>}
           <TypeChips parts={parts} />
         </div>
-        <PartStates parts={parts} report={item.mode === "report"} />
+        <PartStates parts={parts} report={item.mode === "report"} ack={ack} />
         <p className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[12px] text-ink-500">
           <span>From <SourcesText sources={item.sources} /></span>
           {item.revision !== null && (
@@ -135,6 +136,10 @@ export default function ConfigurationsTab() {
     void qc.invalidateQueries({ queryKey: deviceConfigsKey(device.id) });
     void qc.invalidateQueries({ queryKey: devicePolicyKey(device.id) });
   };
+  const acknowledge = useAcknowledge(() => {
+    refresh();
+    void qc.invalidateQueries({ queryKey: ["rmm-device-alerts"] });
+  });
   const retry = async (item: DeviceConfigItem) => {
     setBusy(item.configuration_id);
     try {
@@ -207,13 +212,14 @@ export default function ConfigurationsTab() {
         ) : (
           <ul className="divide-y divide-ink-100">
             {items.map((item) => (
-              <Row key={item.configuration_id} item={item} canEdit={canEdit} canRetry={canRetry} online={device.online} busy={busy === item.configuration_id}
+              <Row key={item.configuration_id} item={item} ack={canRetry ? acknowledge.actions(item.configuration_id, { id: device.id, name: device.display_name || device.hostname }) : undefined} canEdit={canEdit} canRetry={canRetry} online={device.online} busy={busy === item.configuration_id}
                 onRetry={() => void retry(item)} onRemove={() => void remove(item)} />
             ))}
           </ul>
         )}
       </Card>
       {items.length > 0 && <p className="text-[12.5px] text-ink-500">{plural(items.length, "configuration")} apply here. Adding or switching one off here changes only this device.</p>}
+      {acknowledge.dialog}
       <AddDialog open={adding} onClose={() => setAdding(false)} have={new Set(items.filter((i) => i.state !== "removing").map((i) => i.configuration_id))}
         clientId={device.client_id} clientName={device.client_name} onPick={(c) => void add(c)} />
     </div>

@@ -267,6 +267,11 @@ func (m *module) evalBitlocker(ctx context.Context, deviceID int64, force bool) 
 	if err != nil {
 		return len(parts) > 0, err
 	}
+	if len(kept) > 0 {
+		if err := pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error { return syncCfgAcks(ctx, tx, deviceID) }); err != nil {
+			return true, err
+		}
+	}
 	if len(kept) > 0 || tag.RowsAffected() > 0 {
 		m.evalConfigAlert(ctx, deviceID)
 	}
