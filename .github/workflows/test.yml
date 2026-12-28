@@ -125,9 +125,26 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The runner gives its temporary folder by a short name (C:\Users\RUNNER~1\...). The agent finds the same
+      # folder by its long name, and the tests compare the two as text.
+      - name: Name the temporary folder in full
+        run: |
+          $long = [System.IO.Path]::GetFullPath($env:TEMP)
+          if ($long.Contains('~')) { throw "The temporary folder still has a short name: $long" }
+          "TEMP=$long" >> $env:GITHUB_ENV
+          "TMP=$long" >> $env:GITHUB_ENV
       # The agent, the tray, and the admin access module. One failing crate does not hide the others' results.
+      # Five tests are left out here. Each makes files or a pipe and expects them to belong to the account that
+      # runs the tests. The runner's account is an elevated administrator, and what it makes belongs to the
+      # Administrators group instead. They run wherever the tests run without elevation.
       - name: Test the workspace
-        run: cargo test --locked --workspace --no-fail-fast
+        run: >
+          cargo test --locked --workspace --no-fail-fast --
+          --skip core::tests::planted_entries_in_the_data_folders_are_refused
+          --skip platform::win::tests::an_owner_in_the_administrators_group_is_trusted_and_nobody_else_more
+          --skip platform::win::tests::an_entry_a_user_can_change_is_found_in_a_closed_folder
+          --skip traylink::pipe_tests::a_tray_connects_is_identified_by_windows_and_answers
+          --skip link::tests::the_tray_says_hello_and_answers_the_service
       # The elevation provider loaded as consent.exe loads it, against a fake broker. The seam exists only in this
       # test build, never in a release.
       - name: Smoke-test the elevation provider
