@@ -12,6 +12,7 @@ use kajigger_common::validate::{clean_text, is_valid_package_id, is_valid_packag
 
 use crate::choco_first::WorkArea;
 use crate::choco_lib::{Left, Repair};
+use crate::choco_proxy::Proxy;
 use crate::platform::ChangeableBy;
 use crate::proc::{self, Command};
 use crate::safety::SystemChange;
@@ -640,7 +641,7 @@ pub const MAX_REASON: usize = 900;
 
 /// Packages with a newer version available, and whether the package sources were all asked. With a `permit`, damaged
 /// package files are put right first: Chocolatey finds no update at all while there is one.
-pub async fn list_outdated(permit: Option<&SystemChange>) -> OutdatedScan {
+pub async fn list_outdated(permit: Option<&SystemChange>, proxy: Option<&Proxy>) -> OutdatedScan {
     let choco = match locate() {
         Ok(Some(choco)) => choco,
         Ok(None) => {
@@ -655,7 +656,9 @@ pub async fn list_outdated(permit: Option<&SystemChange>) -> OutdatedScan {
     // Without `--ignore-unfound`: Chocolatey then lists the packages it found in no source, with the installed
     // version as the available one. A page that answers in place of a source (a filter, a guest network's sign-in)
     // gives no error at all, and this is the only sign of it.
-    let args = ["outdated", "--limit-output", "--no-color"];
+    let through = proxy.map(Proxy::option);
+    let mut args = vec!["outdated", "--limit-output", "--no-color"];
+    args.extend(through.as_deref());
     let out = match run_reading(&choco, &args, OUTDATED_TIMEOUT, permit, &say_in_log).await {
         Ok(ReadRun { damaged: Some(why), .. }) => return OutdatedScan::unknown(why),
         Ok(run) => run.out,
@@ -670,7 +673,17 @@ pub async fn list_outdated(permit: Option<&SystemChange>) -> OutdatedScan {
         None
     };
     let output = format!("{}\n{}", out.stdout_text(), out.stderr_text());
-    read_outdated(out.exit_code, &output, installed)
+    blame_proxy(read_outdated(out.exit_code, &output, installed), proxy, &output)
+}
+
+/// Says that the `proxy` is why a scan is incomplete, where Chocolatey's output does.
+fn blame_proxy(mut scan: OutdatedScan, proxy: Option<&Proxy>, output: &str) -> OutdatedScan {
+    if let Answer::Incomplete(reason) = &mut scan.answer {
+        if let Some(why) = proxy.and_then(|p| p.problem(output)) {
+            *reason = clean_text(&why, MAX_REASON, false);
+        }
+    }
+    scan
 }
 
 /// Reads a `choco outdated --limit-output` run. Its exit code says little: it is 0 also when no source could be
@@ -969,18 +982,25 @@ pub fn installer_command(script: &Path, search_path: String, temp: &Path, target
 /// Downloads the official install script over HTTPS (TLS 1.2 or newer; the
 /// TLS library supports nothing older) into the agent's private directory,
 /// verifies its signature, and returns the command that runs it, with the `PATH` of [`installer_path`] and the folders
-/// of [`installer_command`].
+/// of [`installer_command`]. With a `proxy`, both the download here and the installer's own go through it.
 pub async fn bootstrap_command(
     _permit: &SystemChange,
     http: &reqwest::Client,
+    proxy: Option<&Proxy>,
     tmp_dir: &std::path::Path,
 ) -> Result<Bootstrap> {
     let target = install_folder().context("this device has no folder for Chocolatey")?;
-    let response = http
+    let through = proxy.map(Proxy::http_client).transpose()?;
+    let response = through
+        .as_ref()
+        .unwrap_or(http)
         .get(INSTALL_SCRIPT_URL)
         .send()
         .await
-        .context("could not download the Chocolatey installer")?;
+        .with_context(|| match proxy {
+            Some(p) => format!("could not download the Chocolatey installer through the proxy {}", p.label()),
+            None => "could not download the Chocolatey installer".to_string(),
+        })?;
     if !response.status().is_success() {
         bail!("the Chocolatey installer download returned {}", response.status());
     }
@@ -1019,8 +1039,12 @@ pub async fn bootstrap_command(
         .unwrap_or_default();
     let (search_path, other_copies) = installer_path(&current, &extensions, crate::platform::on_fixed_drive);
     let area = WorkArea::new(&crate::systemp::current().unwrap_or_else(|| tmp_dir.to_path_buf()))?;
+    let mut command = installer_command(&path, search_path, area.dir(), &target);
+    if let Some(p) = proxy {
+        command = p.for_installer(command);
+    }
     Ok(Bootstrap {
-        command: installer_command(&path, search_path, area.dir(), &target),
+        command,
         script: file,
         other_copies,
         target,
@@ -1125,6 +1149,23 @@ mod tests {
             reason(&read_outdated(Some(0), folder, None)),
             "Chocolatey could not reach the package source \\\\files\\packages"
         );
+    }
+
+    #[test]
+    fn a_scan_that_failed_at_the_proxy_says_so() {
+        let policy = serde_json::json!({"chocolatey": {"proxy": {"address": "127.0.0.1", "port": 9}}});
+        let policy = kajigger_common::policy::PolicyConfig::from_value(&policy).expect("policy");
+        let proxy = Proxy::of(&policy);
+        // The same output means the package source itself where there is no proxy.
+        let scan = || read_outdated(Some(0), REFUSED_SOURCE, Some(2));
+        assert_eq!(blame_proxy(scan(), None, REFUSED_SOURCE), scan());
+        assert_eq!(
+            reason(&blame_proxy(scan(), proxy.as_ref(), REFUSED_SOURCE)),
+            "Chocolatey could not reach the proxy 127.0.0.1:9, set in this device's policy"
+        );
+        // A scan that found out everything stays complete.
+        let complete = blame_proxy(read_outdated(Some(0), "", None), proxy.as_ref(), "");
+        assert_eq!(complete.answer, Answer::Complete);
     }
 
     #[test]

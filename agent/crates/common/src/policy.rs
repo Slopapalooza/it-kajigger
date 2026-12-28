@@ -34,6 +34,9 @@ pub struct PolicyConfig {
     /// The nightly disk space scan (section 11.4). A section that does not parse counts as absent.
     #[serde(deserialize_with = "crate::protocol::lenient")]
     pub disk_scan: DiskScanPolicy,
+    /// How the agent runs Chocolatey (section 4.5). A section that does not parse counts as absent.
+    #[serde(deserialize_with = "crate::protocol::lenient")]
+    pub chocolatey: ChocolateyPolicy,
     /// Just-in-time admin (JIT admin): the module the agent installs and relays for (`docs/jit-admin.md` 4.1).
     /// Parsed strictly like `remote`: a section that does not parse refuses the whole policy, so a damaged
     /// document can never read as "turned off" and remove the module.
@@ -121,6 +124,34 @@ impl DiskScanPolicy {
         };
         let time = self.time.split_once(':').and_then(|(h, m)| Some(part(h, 24)? * 60 + part(m, 60)?));
         time.unwrap_or(3 * 60)
+    }
+}
+
+/// How the agent runs Chocolatey (section 4.5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ChocolateyPolicy {
+    /// The HTTP proxy Chocolatey uses. `None`: whatever the device itself is set to.
+    pub proxy: Option<ChocolateyProxy>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChocolateyProxy {
+    /// A host name or an IP address.
+    pub address: String,
+    pub port: u16,
+}
+
+impl ChocolateyProxy {
+    /// `http://<address>:<port>`; `None` when they are not a host and a port alone.
+    pub fn url(&self) -> Option<String> {
+        if self.port == 0 || !crate::validate::is_valid_host(&self.address) {
+            return None;
+        }
+        Some(match self.address.parse::<std::net::Ipv6Addr>() {
+            Ok(ip) => format!("http://[{ip}]:{}", self.port),
+            Err(_) => format!("http://{}:{}", self.address, self.port),
+        })
     }
 }
 
@@ -802,6 +833,34 @@ mod tests {
             .expect("rest of the policy");
         assert!(!p.disk_scan.enabled);
         assert_eq!(p.agent.heartbeat_seconds, 30);
+    }
+
+    #[test]
+    fn the_chocolatey_proxy_is_an_address_and_a_port() {
+        let p = PolicyConfig::from_value(&json!({})).expect("empty");
+        assert_eq!(p.chocolatey.proxy, None);
+        let url = |address: &str, port: u16| {
+            let address = address.to_string();
+            ChocolateyProxy { address, port }.url()
+        };
+        assert_eq!(url("proxy.example.com", 8080).as_deref(), Some("http://proxy.example.com:8080"));
+        assert_eq!(url("10.0.0.5", 3128).as_deref(), Some("http://10.0.0.5:3128"));
+        assert_eq!(url("fd00::5", 3128).as_deref(), Some("http://[fd00::5]:3128"));
+        assert_eq!(url("proxy.example.com", 0), None);
+        assert_eq!(url("proxy.example.com --force", 8080), None);
+        // A section that does not parse sets no proxy and leaves the rest of the policy intact.
+        for odd in [
+            json!({"proxy": {"address": "proxy", "port": 70000}}),
+            json!({"proxy": {"address": "proxy"}}),
+            json!({"proxy": "proxy:8080"}),
+            json!([]),
+            json!(null),
+        ] {
+            let p = PolicyConfig::from_value(&json!({"chocolatey": odd, "agent": {"heartbeat_seconds": 30}}))
+                .expect("rest of the policy");
+            assert_eq!(p.chocolatey.proxy, None);
+            assert_eq!(p.agent.heartbeat_seconds, 30);
+        }
     }
 
     #[test]

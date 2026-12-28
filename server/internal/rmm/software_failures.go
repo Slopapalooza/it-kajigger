@@ -123,6 +123,8 @@ func softwareFailureReason(pkg, status, jobErr, output, agentVersion string) str
 		return "It ran longer than its time limit and was stopped."
 	case strings.Contains(jobErr, chocoBlockedError):
 		return clipText(jobErr, softwareReasonMax) // the agent could not put out-of-step packages back in step: it says which
+	case strings.Contains(jobErr, chocoProxyError):
+		return clipText(jobErr, softwareReasonMax) // Chocolatey got nowhere with the policy's proxy: the agent says why
 	}
 	if reason := chocoAppProblems(output)[strings.ToLower(pkg)]; reason != "" {
 		return reason
