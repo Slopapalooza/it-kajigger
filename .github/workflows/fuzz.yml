@@ -1,0 +1,71 @@
+# Fuzzes the server's parsers of outside input every night. Each fuzz test (func Fuzz... in server/) starts from
+# its samples and runs for a few minutes on input the fuzzer makes up: emails, import files, device and module
+# reports, backup reports, backup archives, and answers from outside services.
+#
+# An input that breaks a test fails the run and is kept as an artifact. Put that file in the test's
+# testdata/fuzz folder together with the fix, and every later test run tries it again.
+#
+# Reads only, holds no secret, runs no action from outside GitHub, and caches nothing, so every night starts from
+# the samples.
+name: fuzz
+
+on:
+  schedule:
+    - cron: "41 3 * * *" # every night, 03:41 UTC
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Seconds for each fuzz test
+        default: "180"
+
+permissions:
+  contents: read
+
+jobs:
+  server:
+    name: Server parsers
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The builder image that deploy/Dockerfile pins by digest holds the Go that compiles a release.
+      - name: Read the Go version that builds releases
+        id: go
+        run: |
+          image=$(sed -n 's/^FROM \(golang:[^ ]*\) AS server$/\1/p' deploy/Dockerfile)
+          test -n "$image"
+          version=$(docker run --rm "$image" go env GOVERSION)
+          echo "version=${version#go}" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ steps.go.outputs.version }}
+          cache: false
+      # One test at a time: Go fuzzes one function for each run. A failure does not stop the others.
+      - name: Fuzz
+        working-directory: server
+        env:
+          SECONDS_EACH: ${{ inputs.seconds || '180' }}
+        run: |
+          case "$SECONDS_EACH" in '' | *[!0-9]*) echo "seconds must be a number"; exit 1 ;; esac
+          failed=0
+          count=0
+          for file in $(grep -rl --include='*_test.go' '^func Fuzz' . | sort); do
+            for name in $(sed -n 's/^func \(Fuzz[A-Za-z0-9_]*\)(.*/\1/p' "$file"); do
+              count=$((count + 1))
+              echo "::group::$(dirname "$file") $name"
+              go test "$(dirname "$file")" -run '^$' -fuzz "^$name\$" -fuzztime "${SECONDS_EACH}s" || failed=1
+              echo "::endgroup::"
+            done
+          done
+          echo "$count fuzz tests ran."
+          [ "$count" -gt 0 ] || failed=1
+          exit "$failed"
+      - name: Keep the inputs that broke a test
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-failures
+          path: server/**/testdata/fuzz/
+          if-no-files-found: ignore
