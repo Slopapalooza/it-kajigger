@@ -624,7 +624,10 @@ pub fn find_dc(domain: &str, rediscover: bool) -> io::Result<Option<String>> {
     if r != 0 {
         return Err(win32(r));
     }
-    // SAFETY: a structure Windows returned.
+    if info.is_null() {
+        return Err(other("Windows named no domain controller"));
+    }
+    // SAFETY: a structure Windows returned, and not null.
     let name = unsafe { pwstr((*info).DomainControllerName) };
     // SAFETY: allocated by DsGetDcNameW.
     unsafe { NetApiBufferFree(info as *const c_void) };
