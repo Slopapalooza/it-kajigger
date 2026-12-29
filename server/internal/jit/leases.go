@@ -224,7 +224,7 @@ func (m *module) onLease(ctx context.Context, u *upCtx) error {
 		return m.onLeaseNoRecord(ctx, u, r)
 	}
 	if err := json.Unmarshal(u.Env.Body, &r.Lease); err != nil {
-		// An unknown route, kind, state, disposal, exchange, or workload makes the frame invalid (D31).
+		// An unknown or left-out route, kind, state, disposal, exchange, or workload state makes the frame invalid (D31).
 		return malformed("body")
 	}
 	if !slices.Contains(leaseRoutes[r.Kind], r.Route) {
@@ -407,10 +407,7 @@ func (m *module) onLease(ctx context.Context, u *upCtx) error {
 		v := r.State == wire.LeaseAccessClosed
 		verified = &v
 	}
-	disposalState := ""
-	if closed || r.Disposal.State != "" {
-		disposalState = string(r.Disposal.State)
-	}
+	disposalState := string(r.Disposal.State)
 	var prev, prevDisposal, prevExchange string
 	var leaseRow int64
 	var disposalSince *time.Time

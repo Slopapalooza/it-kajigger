@@ -3,8 +3,8 @@
 // and these types both round-trip them in their tests.
 //
 // Values that carry authority (routes, evidence classes, attempt, decision and grant states) are refused when
-// unknown. Reason codes read an unknown value as "internal", as the broker does; tile phases read one as
-// "unavailable"; the native_unidentified setting reads one as "deny".
+// unknown, and in the reports required.go lists also when left out. Reason codes read an unknown value as "internal",
+// as the broker does; tile phases read one as "unavailable"; the native_unidentified setting reads one as "deny".
 package wire
 
 import (
