@@ -56,7 +56,8 @@ Release 0.1.0 also lists its agent and tray builds under `agent_builds` (section
 - Key setup, once: `go run ./cmd/kajigger release keygen -out release-key.txt` in `server/` prints the public key
   and writes the private key to the file, which never goes to GitHub. Put the public key in
   `deploy/release-public-key.txt`, and keep the private key file offline with a backup copy somewhere safe.
-  Losing it means servers cannot verify new releases until they are updated by hand to a build with a new key.
+  Losing it means servers cannot verify new releases until they are updated by hand to a build with a new key
+  (section 12).
 - Publishing: `git tag -a v1.4.0 -m "release notes"` and push the tag. The release workflow builds everything and
   leaves a draft release with an unsigned `release.json`; servers ignore drafts. The annotation becomes the release
   notes, followed by the two pinned image lines for manual installs. Then, on the maintainer's computer:
@@ -649,3 +650,28 @@ backup you trust on a new server.
 
 A restore that fails and cannot be put back (`rollback_failed`) also leaves the page closed. Restore by hand
 (section 6), or start over with an empty database and `--reopen`.
+
+## 12. A lost or stolen release key
+
+A server trusts the one release key built into it, and it cannot be told to trust another. So a new key reaches a
+server only with a version installed by hand.
+
+Either way, the maintainer:
+
+1. makes a new key (`kajigger release keygen`, section 2), and puts its public half in `deploy/release-public-key.txt`
+   and in the `RELEASE_KEY=` line of `deploy/install.sh`;
+2. publishes a release signed with the new key. Its images carry the new key, so servers running it update themselves
+   again from then on;
+3. publishes a security advisory that names the new public key and both image digests, and says the same in the
+   README and the release notes.
+
+Older servers refuse that release: Administration > Server updates says it failed verification. That is the
+expected message here, but check the advisory before acting on it, because a forged release looks the same. Then
+update by hand (section 9) with the image lines from the advisory.
+
+**Lost.** Nothing is at risk. Servers stay on the version they run until someone updates them by hand.
+
+**Stolen.** Older servers still trust the stolen key. Whoever has it also needs to publish on the project's GitHub
+repository to reach them, so the maintainer first secures that account and checks its releases. Until a server is
+updated by hand, its administrator should not press Update now, and can turn the daily check off (Server updates >
+Settings).
