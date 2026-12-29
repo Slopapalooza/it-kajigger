@@ -406,8 +406,9 @@ mod server {
     const DACL: &str = "D:P(D;;GA;;;NU)(A;;GA;;;SY)(A;;0x0012018b;;;AU)";
 
     /// The pipe's security. The service makes LocalSystem its owner, which is what trays check (no user can make an
-    /// object SYSTEM's). An agent run by hand (in development, and the tests) leaves the pipe to its own user, and
-    /// OWNER RIGHTS gives that user what SYSTEM has, or it could not create the pipe's next instance.
+    /// object SYSTEM's). An agent run by hand (in development, and the tests) names no owner, so the pipe belongs to
+    /// its own user (to the Administrators group when it runs elevated), and OWNER RIGHTS gives that owner what
+    /// SYSTEM has, or it could not create the pipe's next instance.
     fn sddl() -> String {
         if crate::platform::is_system() {
             format!("O:{}{DACL}", kajigger_common::traylink::SERVICE_OWNER_SID)
@@ -1108,8 +1109,8 @@ mod pipe_tests {
             }
         };
         // Signed-in users may connect, read, and write, but not create instances of the pipe; only SYSTEM and the
-        // pipe's owner may (here the user running the test, as the owner of an agent run by hand). Network sign-ins
-        // are denied outright.
+        // pipe's owner may (here the account running the test, as the owner of an agent run by hand). Network
+        // sign-ins are denied outright.
         let aces = pipe_aces(&client);
         let users = aces
             .iter()
@@ -1126,9 +1127,14 @@ mod pipe_tests {
             aces.iter().any(|a| !a.0 && a.1 == "S-1-5-2"),
             "network sign-ins are denied"
         );
-        // A tray can read who owns the pipe: an agent run by hand (as here) leaves it to its own user, the service
-        // makes it SYSTEM's.
-        assert_eq!(pipe_owner(&client), own_sid());
+        // A tray can read who owns the pipe: the service makes it SYSTEM's, and an agent run by hand (as here) leaves
+        // it to whoever owns what its account makes. That is its own user, or the Administrators group for an
+        // administrator who runs it elevated.
+        let owner = pipe_owner(&client);
+        assert!(
+            owner == own_sid() || (crate::platform::is_elevated() && owner == "S-1-5-32-544"),
+            "{owner}"
+        );
 
         // What the tray says about itself is not who it is: the user comes from the connection.
         // Short enough to survive the 32-character cut the agent applies to a tray's version.
