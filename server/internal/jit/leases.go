@@ -224,7 +224,7 @@ func (m *module) onLease(ctx context.Context, u *upCtx) error {
 		return m.onLeaseNoRecord(ctx, u, r)
 	}
 	if err := json.Unmarshal(u.Env.Body, &r.Lease); err != nil {
-		// An unknown route, kind, state, disposal, exchange, or workload makes the frame invalid (D31).
+		// An unknown or left-out route, kind, state, disposal, exchange, or workload state makes the frame invalid (D31).
 		return malformed("body")
 	}
 	if !slices.Contains(leaseRoutes[r.Kind], r.Route) {
@@ -407,10 +407,7 @@ func (m *module) onLease(ctx context.Context, u *upCtx) error {
 		v := r.State == wire.LeaseAccessClosed
 		verified = &v
 	}
-	disposalState := ""
-	if closed || r.Disposal.State != "" {
-		disposalState = string(r.Disposal.State)
-	}
+	disposalState := string(r.Disposal.State)
 	var prev, prevDisposal, prevExchange string
 	var leaseRow int64
 	var disposalSince *time.Time
@@ -447,7 +444,12 @@ func (m *module) onLease(ctx context.Context, u *upCtx) error {
 			disposal = coalesce(excluded.disposal, jit_leases.disposal),
 			disposal_since = case when coalesce(excluded.disposal_state, jit_leases.disposal_state) in ('pending', 'retrying', 'intervention')
 				then coalesce(jit_leases.disposal_since, now()) end,
-			exchange = coalesce(excluded.exchange, jit_leases.exchange), workload = coalesce(excluded.workload, jit_leases.workload),
+			-- An exchange never goes back (exchangeGoesBack): what the device already reported about the credential stays.
+			exchange = case when (jit_leases.exchange->>'state' in ('authenticated', 'started', 'unconfirmed')
+					and excluded.exchange->>'state' not in ('authenticated', 'started', 'unconfirmed'))
+					or (jit_leases.exchange->>'state' = 'released' and excluded.exchange->>'state' = 'prepared')
+				then jit_leases.exchange else coalesce(excluded.exchange, jit_leases.exchange) end,
+			workload = coalesce(excluded.workload, jit_leases.workload),
 			details = coalesce(excluded.details, jit_leases.details),
 			updated_at = now()
 		returning id, coalesce((select state from old), ''), coalesce((select disposal_state from old), ''),
@@ -562,7 +564,12 @@ func (m *module) onLease(ctx context.Context, u *upCtx) error {
 	}
 
 	if r.Exchange != nil {
-		m.nativeOutcome(ctx, u, r, deref(requestID), prevExchange)
+		if exchangeGoesBack(wire.ExchangeState(prevExchange), r.Exchange.State) {
+			m.eventLease(ctx, u.DeviceID, u.ClientID, deref(requestID), r.LeaseID, "native.exchange_conflict", brokerActor, map[string]any{
+				"lease_id": r.LeaseID, "state": r.Exchange.State, "recorded": prevExchange, "attempt_id": r.AttemptID})
+		} else {
+			m.nativeOutcome(ctx, u, r, deref(requestID), prevExchange)
+		}
 		m.nativeUngranted(ctx, u, r, deref(requestID), gtype, gattempt, prevExchange)
 	}
 	// Review V2: every native report that says so is acted on, whatever was stored before, so an interrupted first
@@ -721,6 +728,15 @@ func (m *module) afterUseProven(ctx context.Context, u *upCtx, requestID, decisi
 // release Windows most likely used (section 11.4).
 func nativeUsed(x *wire.ExchangeReport) bool {
 	return x != nil && slices.Contains([]wire.ExchangeState{wire.ExchangeAuthenticated, wire.ExchangeStarted, wire.ExchangeUnconfirmed}, x.State)
+}
+
+// exchangeGoesBack says whether a report takes back what the device already said about a native lease's credential: a
+// use once seen stays seen, and a released credential was never only prepared. The broker's journal allows neither, and
+// a grant's void frees its slot only while the stored exchange shows no use (onGrantState). The upsert in onLease keeps
+// the stored exchange by the same rule.
+func exchangeGoesBack(from, to wire.ExchangeState) bool {
+	return (nativeUsed(&wire.ExchangeReport{State: from}) && !nativeUsed(&wire.ExchangeReport{State: to})) ||
+		(from == wire.ExchangeReleased && to == wire.ExchangePrepared)
 }
 
 // disposalAlert keeps jit:disposal:<uid> in step with a lease's disposal: none while it is not required, complete, or

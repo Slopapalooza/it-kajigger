@@ -1087,6 +1087,7 @@ the first is recorded void. A refused elevation pipe client arrives as an `event
 with category `native_requester_refused`; the broker sends at most 10 of each category in 10 minutes, counted apart
 (every refusal is in its log). New event kinds: `attempt.created`, `attempt.ended`, `grant.consumed`, `grant.void`,
 `grant.used_out_of_turn`, `decision.unconfirmed`, `native.attempt`, `native.released`, `native.mismatch`,
+`native.exchange_conflict` (a lease report took back a credential use or release reported before; the earlier state stays),
 `native.first_process_unseen`, `native.first_process_not_compared` (the broker's warning event with category
 `native_first_process_not_compared`, on the lease it names: no file was held, so the first process is not compared),
 `native.foreign_sign_in_failure`, `native.sign_in_after_failure`, `native.hold_cleared`,

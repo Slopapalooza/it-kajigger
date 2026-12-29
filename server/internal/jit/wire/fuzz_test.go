@@ -35,27 +35,27 @@ func FuzzUp(f *testing.F) {
 	f.Fuzz(func(t *testing.T, kind uint8, raw []byte) {
 		switch int(kind) % len(upSamples) {
 		case 0:
-			readsTheSameTwice[Register](t, raw)
+			readsTheSameTwice[Register](t, raw, false)
 		case 1:
-			readsTheSameTwice[Request](t, raw)
+			readsTheSameTwice[Request](t, raw, false)
 		case 2:
-			readsTheSameTwice[Attempt](t, raw)
+			readsTheSameTwice[Attempt](t, raw, false)
 		case 3:
-			readsTheSameTwice[AttemptUpdate](t, raw)
+			readsTheSameTwice[AttemptUpdate](t, raw, true)
 		case 4:
-			readsTheSameTwice[GrantState](t, raw)
+			readsTheSameTwice[GrantState](t, raw, true)
 		case 5:
-			readsTheSameTwice[NativeAttempt](t, raw)
+			readsTheSameTwice[NativeAttempt](t, raw, true)
 		case 6:
-			readsTheSameTwice[Lease](t, raw)
+			readsTheSameTwice[Lease](t, raw, true)
 		}
 	})
 }
 
-// A field the device left out reads as empty. Where the reader refuses an empty value that is sent (a route or a
-// state, for example), the written message does not read, and the comparison stops there: the handlers decide
-// what a left-out field means.
-func readsTheSameTwice[T any](t *testing.T, raw []byte) {
+// complete says the reader refuses a message that leaves out a value it depends on (required.go), so whatever reads
+// must read again once written. For the other messages a left-out route or state reads as empty and the handlers
+// decide what that means: the written message does not read, and the comparison stops there.
+func readsTheSameTwice[T any](t *testing.T, raw []byte, complete bool) {
 	var first T
 	if json.Unmarshal(raw, &first) != nil {
 		return
@@ -65,7 +65,10 @@ func readsTheSameTwice[T any](t *testing.T, raw []byte) {
 		t.Fatalf("read, but cannot be written: %v", err)
 	}
 	var second T
-	if json.Unmarshal(written, &second) != nil {
+	if err := json.Unmarshal(written, &second); err != nil {
+		if complete {
+			t.Fatalf("read once, but not again: %v\n%s", err, written)
+		}
 		return
 	}
 	again, err := json.Marshal(second)

@@ -389,6 +389,7 @@ export const EVENT_LABELS: Record<string, string> = {
   // The native route (attempts.go, leases.go, gateway.go): "UAC prompt" in words.
   "native.attempt": "A UAC prompt was seen",
   "native.attempt_conflict": "A UAC prompt report did not match the try already recorded, so it was ignored",
+  "native.exchange_conflict": "The device took back an earlier report about the administrator credential; the earlier report stays",
   "native.attempt_malformed": "A UAC prompt report from the device could not be read, so it was refused",
   "native.ungranted": "A credential left Admin Access on the device without an approval for its try",
   "native.released": "The temporary admin credential was given to the UAC prompt",

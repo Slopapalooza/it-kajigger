@@ -354,6 +354,7 @@ func TestIntegrationJIT(t *testing.T) {
 	a := testApp(t)
 	ctx := context.Background()
 	m := get(a)
+	m.a = a // the module outlives the app of an integration test that ran before this one
 	sent := &frames{}
 	sent.acksPolicies(a)
 	policyQR := true // the device's RMM policy jit.qr_login

@@ -482,7 +482,8 @@ session (plan decision J5). The broker decides this from its signed policy; the 
 else is refused with `update_required`: the server issues such a broker no grant, ends its requests `canceled` with
 `reason_code` `update_required`, and shows "module update required" in the portal (delegation item 95). Unknown values: an unknown route, identity, evidence class, class reason, prompt kind,
 decision, attempt, grant, lease, disposal, exchange, workload, or route state makes the frame invalid (an
-`attempt_state` frame may carry only `canceled`, `stale`, or `expired`); an unknown reason code reads as `internal`,
+`attempt_state` frame may carry only `canceled`, `stale`, or `expired`), and so does an `attempt_update`,
+`grant_state`, `native_attempt`, or `lease` that leaves its state out; an unknown reason code reads as `internal`,
 an unknown tile phase as `unavailable`, an unknown `native_unidentified` or `native_displayed` as `deny`, an unknown
 `native_auto_continue` as `off`, an unknown, null, or absent `auto_rules` on the native route as `off`, an absent
 `owner_allowance` on a native request as not `false` (security review round 3, N14), an unknown request state in the
