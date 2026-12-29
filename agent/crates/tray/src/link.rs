@@ -319,8 +319,33 @@ mod tests {
 
     impl FakeService {
         fn new(name: &str) -> FakeService {
+            use windows_sys::Win32::Security::Authorization::{
+                ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+            };
+            use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
             let w = wide(name);
-            // SAFETY: plain call; default security makes the test's user the owner.
+            // The pipe names the test's user as its owner, with full access for that user alone. Default security
+            // says the same for an ordinary account, but gives an elevated administrator's pipe to the
+            // Administrators group, and the tray refuses that owner.
+            let me = own_sid().expect("own sid");
+            let sddl = wide(&format!("O:{me}D:P(A;;GA;;;{me})"));
+            let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+            // SAFETY: `sd` receives a LocalAlloc descriptor, freed below once the pipe exists.
+            let converted = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut sd,
+                    null_mut(),
+                )
+            };
+            assert_ne!(converted, 0, "{}", io::Error::last_os_error());
+            let attrs = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd,
+                bInheritHandle: 0,
+            };
+            // SAFETY: plain call; `attrs` and the descriptor it points to live until the call returns.
             let h = unsafe {
                 CreateNamedPipeW(
                     w.as_ptr(),
@@ -330,10 +355,13 @@ mod tests {
                     65536,
                     65536,
                     0,
-                    null(),
+                    &attrs,
                 )
             };
-            assert_ne!(h, INVALID_HANDLE_VALUE);
+            let error = io::Error::last_os_error();
+            // SAFETY: allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW, freed once.
+            unsafe { LocalFree(sd) };
+            assert_ne!(h, INVALID_HANDLE_VALUE, "{error}");
             FakeService(h)
         }
 

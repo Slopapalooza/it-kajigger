@@ -2593,8 +2593,12 @@ mod tests {
         let paths =
             Paths::new(std::env::temp_dir().join(format!("kajigger-owner-test-{}", uuid::Uuid::new_v4().as_simple())));
         let tmp = paths.tmp_dir();
+        // The planted folder and file belong to the test's account. An elevated administrator's would belong to
+        // the Administrators group, whose entries the agent trusts.
         std::fs::create_dir_all(&tmp).expect("mkdir");
+        crate::platform::win::make_own(&tmp).expect("owner");
         std::fs::write(tmp.join("job.ps1"), b"x").expect("file");
+        crate::platform::win::make_own(&tmp.join("job.ps1")).expect("owner");
         let me = ownership::own_sid().expect("own sid");
 
         let facts = ownership::inspect(&tmp).expect("inspect").expect("present");

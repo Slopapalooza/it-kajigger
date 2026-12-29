@@ -134,17 +134,10 @@ jobs:
           "TEMP=$long" >> $env:GITHUB_ENV
           "TMP=$long" >> $env:GITHUB_ENV
       # The agent, the tray, and the admin access module. One failing crate does not hide the others' results.
-      # Five tests are left out here. Each makes files or a pipe and expects them to belong to the account that
-      # runs the tests. The runner's account is an elevated administrator, and what it makes belongs to the
-      # Administrators group instead. They run wherever the tests run without elevation.
+      # The runner's account is an elevated administrator, and what it makes belongs to the Administrators group.
+      # Tests about an account's own files name the account as their owner themselves.
       - name: Test the workspace
-        run: >
-          cargo test --locked --workspace --no-fail-fast --
-          --skip core::tests::planted_entries_in_the_data_folders_are_refused
-          --skip platform::win::tests::an_owner_in_the_administrators_group_is_trusted_and_nobody_else_more
-          --skip platform::win::tests::an_entry_a_user_can_change_is_found_in_a_closed_folder
-          --skip traylink::pipe_tests::a_tray_connects_is_identified_by_windows_and_answers
-          --skip link::tests::the_tray_says_hello_and_answers_the_service
+        run: cargo test --locked --workspace --no-fail-fast
       # The elevation provider loaded as consent.exe loads it, against a fake broker. The seam exists only in this
       # test build, never in a release.
       - name: Smoke-test the elevation provider
