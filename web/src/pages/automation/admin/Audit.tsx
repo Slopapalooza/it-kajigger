@@ -76,7 +76,7 @@ const ACTION_LABEL: Record<string, string> = {
   ghost_open: "Open Ghost Shell", ghost_terminal: "Ghost Shell terminal", ghost_renew: "Renew Ghost Shell", ghost_change: "Change in Ghost Shell",
   remote_request: "Remote: request", remote_launch: "Remote: launch", remote_connect: "Remote: connect", remote_disconnect: "Remote: disconnect",
   remote_end: "Remote: end", remote_refused: "Remote: refused", remote_transfer: "Remote: file transfer",
-  bitlocker_enable: "Turn on BitLocker", "desktop_preview.view": "View desktop preview", "desktop_preview.capture": "Capture desktop preview",
+  bitlocker_enable: "Turn on BitLocker", bitlocker_resume: "Resume BitLocker", "desktop_preview.view": "View desktop preview", "desktop_preview.capture": "Capture desktop preview",
   accounting_link: "Link in accounting", maintenance: "Maintenance mode",
 };
 /** "stop_monitoring" reads "Stop monitoring", "jit.qr_approve" reads "Admin access: qr approve". */

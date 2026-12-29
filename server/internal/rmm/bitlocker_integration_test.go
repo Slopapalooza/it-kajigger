@@ -21,8 +21,9 @@ import (
 )
 
 // TestBitLockerEnable covers turning BitLocker on from the console: the checks the encryption endpoint shows, the
-// request (validation, server checks, one job at a time, audit), and the escrow handshake the agent waits for
-// before it encrypts (only a running job's well-formed key is stored, and only a stored key is confirmed).
+// request (validation, server checks, one job at a time, audit), the queue an offline device's request waits in (and
+// what the agent that connects is asked before the job is sent), and the escrow handshake the agent waits for before
+// it encrypts (only a running job's well-formed key is stored, and only a stored key is confirmed).
 func TestBitLockerEnable(t *testing.T) {
 	requireTestDB(t)
 	ctx := context.Background()
@@ -101,22 +102,131 @@ func TestBitLockerEnable(t *testing.T) {
 	if st != 200 || res["can_enable"] != false || res["readiness"] != nil {
 		t.Fatalf("before any report: %d %v", st, res)
 	}
-	inventory("ready", true)
-	st, res = call("GET", encryption, nil)
-	if res["can_enable"] != false || !strings.Contains(fmt.Sprint(res["server_checks"]), "The device is offline.") {
-		t.Errorf("offline device: %v", res)
-	}
-	if st, res := call("POST", enable, map[string]any{}); st != 409 || !strings.Contains(fmt.Sprint(res["error"]), "offline") {
-		t.Errorf("offline enable: %d %v", st, res)
+	if st, res := call("POST", enable, map[string]any{}); st != 409 || !strings.Contains(fmt.Sprint(res["error"]), "has not reported") {
+		t.Errorf("enable before any report: %d %v", st, res)
 	}
 
-	// An agent too old to turn BitLocker on, then one in safe mode.
+	// Offline, with a last report in which a check failed: nothing waits for the device.
+	inventory("blocked", false)
+	if st, res := call("GET", encryption, nil); st != 200 || res["can_enable"] != false {
+		t.Errorf("offline and blocked: %d %v", st, res)
+	}
+	if st, res := call("POST", enable, map[string]any{}); st != 409 {
+		t.Errorf("offline and blocked, enable: %d %v", st, res)
+	}
+
+	// Offline, and every check passed in the last report: the request waits in the queue for the device.
+	inventory("ready", true)
+	st, res = call("GET", encryption, nil)
+	if res["can_enable"] != true || !strings.Contains(fmt.Sprint(res["server_checks"]), "The device is offline. The request waits in the queue for up to 30 days") {
+		t.Errorf("offline device: %v", res)
+	}
 	connect := func(caps map[string]bool, safe bool) *agentConn {
 		c := &agentConn{deviceID: deviceID, clientID: clientID, approved: true, safeMode: safe, version: "0.1.19", caps: caps,
 			send: make(chan []byte, 64), done: make(chan struct{})}
 		m.hub.add(c)
 		return c
 	}
+	// queue asks for BitLocker while the device is offline, and returns the job that waits.
+	queue := func() int64 {
+		t.Helper()
+		if c := m.hub.get(deviceID); c != nil {
+			m.hub.remove(c)
+		}
+		st, res := call("POST", enable, map[string]any{})
+		if st != 201 || res["online"] != false || res["action"] != "enable" {
+			t.Fatalf("enable for an offline device: %d %v", st, res)
+		}
+		return int64(res["job_id"].(float64))
+	}
+	jobState := func(id int64) (status, why string, days float64) {
+		t.Helper()
+		var e *string
+		if err := a.DB.QueryRow(ctx, `select status, error, (extract(epoch from expires_at - created_at) / 86400)::float8 from jobs where id = $1`, id).
+			Scan(&status, &e, &days); err != nil {
+			t.Fatal(err)
+		}
+		return status, deref(e), days
+	}
+	// A configuration's request never waits: the configuration asks again once the device is back.
+	if _, err := m.startBitLocker(ctx, &deviceBrief{ID: deviceID, ClientID: clientID, Name: "BL"}, bitlockerRequest{Auto: true}); err == nil ||
+		!strings.Contains(err.Error(), "The device is offline.") {
+		t.Errorf("a configuration's request for an offline device: %v", err)
+	}
+	waits := queue()
+	if status, _, days := jobState(waits); status != "queued" || days < 29.9 || days > 30.1 {
+		t.Errorf("the job of an offline device: %s, expires after %.2f days", status, days)
+	}
+	var queuedAudits int
+	if err := a.DB.QueryRow(ctx, `select count(*) from audit_log where action = 'bitlocker_enable' and entity_id = $1
+		and summary like 'Queued turning on BitLocker for C: on % for when it is next online (XTS-AES 128, used space only)'`, fmt.Sprint(deviceID)).Scan(&queuedAudits); err != nil {
+		t.Fatal(err)
+	}
+	if queuedAudits != 1 {
+		t.Errorf("audit entries of the queued request: %d", queuedAudits)
+	}
+	// The job that waits shows with the drive, and nothing more is queued behind it.
+	st, res = call("GET", encryption, nil)
+	if job, _ := res["enable_job"].(map[string]any); st != 200 || job == nil || job["status"] != "queued" || job["kind"] != bitlockerJobKind ||
+		res["can_enable"] != false || !strings.Contains(fmt.Sprint(res["server_checks"]), "already queued for when the device is online") {
+		t.Errorf("offline device with a queued job: %d %v", st, res)
+	}
+	if st, res := call("POST", enable, map[string]any{}); st != 409 || !strings.Contains(fmt.Sprint(res["error"]), "already queued") {
+		t.Errorf("second request for an offline device: %d %v", st, res)
+	}
+
+	// What an offline device could not be asked is asked of the agent that connects, before the job is sent: one too old
+	// to turn BitLocker on, one in safe mode, and one whose policy stopped storing recovery keys meanwhile.
+	refused := func(job int64, c *agentConn, why string) {
+		t.Helper()
+		m.dispatch(ctx, deviceID)
+		if status, got, _ := jobState(job); status != "failed" || !strings.Contains(got, why) {
+			t.Errorf("job %d: %s %q; want it failed with %q", job, status, got, why)
+		}
+		select {
+		case b := <-c.send:
+			t.Errorf("a job that was refused reached the agent: %s", b)
+		default:
+		}
+	}
+	refused(waits, connect(map[string]bool{}, false), "Agent 0.1.19 cannot turn BitLocker on. Update the agent")
+	waits = queue()
+	refused(waits, connect(map[string]bool{bitlockerJobKind: true}, true), "safe mode")
+	waits = queue()
+	if _, err := a.DB.Exec(ctx, `update devices set policy_overrides = '{"agent":{"escrow_recovery_keys":false}}' where id = $1`, deviceID); err != nil {
+		t.Fatal(err)
+	}
+	refused(waits, connect(map[string]bool{bitlockerJobKind: true}, false), "does not store recovery keys here")
+	if _, err := a.DB.Exec(ctx, `update devices set policy_overrides = '{}' where id = $1`, deviceID); err != nil {
+		t.Fatal(err)
+	}
+	// An agent that can: the job that waited is sent when it connects.
+	waits = queue()
+	able := connect(map[string]bool{bitlockerJobKind: true}, false)
+	m.dispatch(ctx, deviceID)
+	select {
+	case b := <-able.send:
+		var sent struct {
+			JobID int64  `json:"job_id"`
+			Kind  string `json:"kind"`
+		}
+		if err := json.Unmarshal(b, &sent); err != nil || sent.JobID != waits || sent.Kind != bitlockerJobKind {
+			t.Errorf("the job that waited: %s", b)
+		}
+	default:
+		t.Error("the job that waited was not sent when the device came online")
+	}
+	if status, _, _ := jobState(waits); status != "sent" {
+		t.Errorf("the job that waited: %s", status)
+	}
+	if st, res := call("POST", enable, map[string]any{}); st != 409 || !strings.Contains(fmt.Sprint(res["error"]), "already being turned on") {
+		t.Errorf("request while the job that waited runs: %d %v", st, res)
+	}
+	if _, err := a.DB.Exec(ctx, `update jobs set status = 'canceled', finished_at = now() where id = $1`, waits); err != nil {
+		t.Fatal(err)
+	}
+
+	// An agent too old to turn BitLocker on, then one in safe mode: refused at once while they are connected.
 	connect(map[string]bool{}, false)
 	if st, res := call("POST", enable, map[string]any{}); st != 409 || !strings.Contains(fmt.Sprint(res["error"]), "cannot turn BitLocker on") {
 		t.Errorf("old agent: %d %v", st, res)
@@ -152,7 +262,7 @@ func TestBitLockerEnable(t *testing.T) {
 
 	// The request queues the job, sends it, and is audited.
 	st, res = call("POST", enable, map[string]any{"encryption_method": "XtsAes256", "used_space_only": false})
-	if st != 201 {
+	if st != 201 || res["online"] != true || res["action"] != "enable" {
 		t.Fatalf("enable: %d %v", st, res)
 	}
 	jobID := int64(res["job_id"].(float64))
@@ -180,8 +290,8 @@ func TestBitLockerEnable(t *testing.T) {
 		t.Errorf("job frame: %+v", frame)
 	}
 	var audited int
-	if err := a.DB.QueryRow(ctx, `select count(*) from audit_log where action = 'bitlocker_enable' and entity_id = $1 and summary like '%XTS-AES 256, full drive%'`,
-		fmt.Sprint(deviceID)).Scan(&audited); err != nil {
+	if err := a.DB.QueryRow(ctx, `select count(*) from audit_log where action = 'bitlocker_enable' and entity_id = $1
+		and summary like 'Started turning on BitLocker for C: on % (XTS-AES 256, full drive)'`, fmt.Sprint(deviceID)).Scan(&audited); err != nil {
 		t.Fatal(err)
 	}
 	if audited != 1 {
@@ -314,8 +424,239 @@ func TestBitLockerEnable(t *testing.T) {
 	}
 }
 
+// TestBitLockerResume covers a drive BitLocker is set up on whose protection is suspended. Agents report it as blocked;
+// the console gets it as suspended, and the request that turns BitLocker on resumes it instead (bitlocker_resume), for
+// an online device or queued for an offline one, as long as the drive's recovery key is stored here.
+func TestBitLockerResume(t *testing.T) {
+	requireTestDB(t)
+	ctx := context.Background()
+	a := testApp
+	if err := db.Migrate(ctx, a.DB); err != nil {
+		t.Fatal(err)
+	}
+	m := &module{a: a, hub: newHub(), policies: &policyCache{m: map[int64]cachedPolicy{}}, ghost: newGhostState()}
+	stamp := strings.ReplaceAll(time.Now().Format("150405.000"), ".", "")
+
+	var clientID, userID, deviceID int64
+	if err := a.DB.QueryRow(ctx, `select id from clients where archived_at is null order by id limit 1`).Scan(&clientID); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.DB.QueryRow(ctx, `select id from users order by id limit 1`).Scan(&userID); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.DB.QueryRow(ctx, `insert into devices(client_id, machine_id, agent_key_hash, hostname, approval, online, agent_version)
+		values($1, 'blr-'||$2, 'x', 'BLR-'||$2, 'approved', false, '0.1.43') returning id`, clientID, stamp).Scan(&deviceID); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx := context.Background()
+		_, _ = a.DB.Exec(ctx, `delete from recovery_keys where device_id = $1`, deviceID)
+		_, _ = a.DB.Exec(ctx, `delete from activities where device_id = $1`, deviceID)
+		_, _ = a.DB.Exec(ctx, `delete from audit_log where entity_type = 'device' and entity_id = $1`, fmt.Sprint(deviceID))
+		_, _ = a.DB.Exec(ctx, `delete from jobs where device_id = $1`, deviceID)
+		_, _ = a.DB.Exec(ctx, `delete from devices where id = $1`, deviceID)
+	})
+
+	user := &auth.User{ID: userID, Name: "BitLocker test", Perms: map[string]bool{auth.Admin: true}, AllClients: true}
+	r := chi.NewRouter()
+	r.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			next.ServeHTTP(w, req.WithContext(auth.WithUser(req.Context(), user)))
+		})
+	})
+	r.Get("/devices/{id}/encryption", httpx.H(m.deviceEncryption))
+	r.Post("/devices/{id}/bitlocker", httpx.H(m.enableBitLocker))
+	call := func(method, path string, body any) (int, map[string]any) {
+		var s string
+		if body != nil {
+			raw, _ := json.Marshal(body)
+			s = string(raw)
+		}
+		req := httptest.NewRequest(method, path, strings.NewReader(s))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		var res map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &res)
+		return rec.Code, res
+	}
+	encryption := fmt.Sprintf("/devices/%d/encryption", deviceID)
+	enable := fmt.Sprintf("/devices/%d/bitlocker", deviceID)
+
+	// The agent's report: C: is encrypted and has its protectors, but its protection is off. With key, the report
+	// carries the drive's recovery key, which this server stores.
+	const keyID = "2C3D4E5F-0000-4A5B-8C9D-0123456789AB"
+	const password = "111111-222222-333333-444444-555555-666666-777777-888888"
+	inventory := func(key bool) {
+		t.Helper()
+		keys := []any{}
+		if key {
+			keys = append(keys, map[string]any{"id": keyID, "password": password})
+		}
+		doc := map[string]any{"supported": true, "escrow": true,
+			"volumes": []map[string]any{{"mount_point": "C:", "label": "Windows", "volume_type": "os", "protection": "off", "status": "fully_encrypted",
+				"percent": 100, "method": "XtsAes256", "protectors": []string{"tpm", "recovery_password"}, "recovery_keys": keys}},
+			"readiness": map[string]any{"mount_point": "C:", "state": "blocked", "ready": false, "checks": []map[string]any{
+				{"id": "os_volume", "label": "Windows drive", "status": "fail", "detail": "BitLocker protection is suspended on C:.", "fix": "Run Resume-BitLocker."},
+				{"id": "tpm", "label": "TPM", "status": "pass", "detail": "TPM 2.0 is ready."},
+			}}}
+		raw, _ := json.Marshal(doc)
+		if err := m.ingestEncryption(ctx, deviceID, raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	connect := func(caps map[string]bool) *agentConn {
+		c := &agentConn{deviceID: deviceID, clientID: clientID, approved: true, version: "0.1.43", caps: caps,
+			send: make(chan []byte, 64), done: make(chan struct{})}
+		m.hub.add(c)
+		return c
+	}
+
+	// Without the drive's recovery key here, protection is not resumed: nobody could unlock the drive afterwards.
+	inventory(false)
+	st, res := call("GET", encryption, nil)
+	readiness, _ := res["readiness"].(map[string]any)
+	if st != 200 || readiness == nil || readiness["state"] != "suspended" || res["can_enable"] != false ||
+		!strings.Contains(fmt.Sprint(res["server_checks"]), "No recovery key for the drive is stored here.") {
+		t.Fatalf("suspended, no key stored: %d %v", st, res)
+	}
+	if st, res := call("POST", enable, map[string]any{}); st != 409 || !strings.Contains(fmt.Sprint(res["error"]), "No recovery key") {
+		t.Errorf("resume without a stored key: %d %v", st, res)
+	}
+
+	// With the key stored, the drive can be resumed, and nothing in its report fails any more.
+	inventory(true)
+	st, res = call("GET", encryption, nil)
+	readiness, _ = res["readiness"].(map[string]any)
+	if st != 200 || readiness == nil || readiness["state"] != "suspended" || readiness["ready"] != false || res["can_enable"] != true {
+		t.Fatalf("suspended, key stored: %d %v", st, res)
+	}
+	if checks, _ := readiness["checks"].([]any); len(checks) != 1 || checks[0].(map[string]any)["id"] != "os_volume" || checks[0].(map[string]any)["status"] != "warn" {
+		t.Errorf("the checks of a suspended drive: %v", readiness["checks"])
+	}
+	if got := fmt.Sprint(res["server_checks"]); !strings.Contains(got, "The request waits in the queue") || !strings.Contains(got, "A recovery key for the drive is stored here.") {
+		t.Errorf("server checks of an offline suspended drive: %v", got)
+	}
+	// A configuration resumes by its own rules, never through this request.
+	if _, err := m.startBitLocker(ctx, &deviceBrief{ID: deviceID, ClientID: clientID, Name: "BLR"}, bitlockerRequest{Auto: true}); err == nil ||
+		!strings.Contains(err.Error(), "suspended") {
+		t.Errorf("a configuration's request for a suspended drive: %v", err)
+	}
+
+	// Offline: the resume job waits for the device. The choices for a new encryption do not apply.
+	st, res = call("POST", enable, map[string]any{"encryption_method": "XtsAes128", "used_space_only": false, "hardware_test": true})
+	if st != 201 || res["online"] != false || res["action"] != "resume" {
+		t.Fatalf("resume for an offline device: %d %v", st, res)
+	}
+	waits := int64(res["job_id"].(float64))
+	var kind, status, payload string
+	var days float64
+	if err := a.DB.QueryRow(ctx, `select kind, status, payload::text, (extract(epoch from expires_at - created_at) / 86400)::float8 from jobs where id = $1`, waits).
+		Scan(&kind, &status, &payload, &days); err != nil {
+		t.Fatal(err)
+	}
+	if kind != bitlockerResumeJob || status != "queued" || strings.Contains(payload, "encryption_method") || !strings.Contains(payload, `"mount_point"`) ||
+		days < 29.9 || days > 30.1 {
+		t.Errorf("the resume job of an offline device: %s %s %s, expires after %.2f days", kind, status, payload, days)
+	}
+	var audited, logged int
+	if err := a.DB.QueryRow(ctx, `select count(*) from audit_log where action = 'bitlocker_resume' and entity_id = $1
+		and summary like 'Queued turning suspended BitLocker protection back on for C: on % for when it is next online'`, fmt.Sprint(deviceID)).Scan(&audited); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.DB.QueryRow(ctx, `select count(*) from activities where device_id = $1 and kind = 'device.bitlocker_resume'`, deviceID).Scan(&logged); err != nil {
+		t.Fatal(err)
+	}
+	if audited != 1 || logged != 1 {
+		t.Errorf("the queued resume: %d audit entries, %d activities", audited, logged)
+	}
+	st, res = call("GET", encryption, nil)
+	if job, _ := res["enable_job"].(map[string]any); st != 200 || job == nil || job["kind"] != bitlockerResumeJob || job["status"] != "queued" || res["can_enable"] != false {
+		t.Errorf("suspended drive with a queued job: %d %v", st, res)
+	}
+	if st, res := call("POST", enable, map[string]any{}); st != 409 || !strings.Contains(fmt.Sprint(res["error"]), "Resuming BitLocker protection is already queued") {
+		t.Errorf("second resume request: %d %v", st, res)
+	}
+
+	// The agent that connects cannot resume BitLocker yet: the job that waited fails with the reason, and nothing more
+	// is started for this agent.
+	old := connect(map[string]bool{bitlockerJobKind: true})
+	m.dispatch(ctx, deviceID)
+	var why *string
+	if err := a.DB.QueryRow(ctx, `select status, error from jobs where id = $1`, waits).Scan(&status, &why); err != nil {
+		t.Fatal(err)
+	}
+	if status != "failed" || !strings.Contains(deref(why), "Agent 0.1.43 cannot resume BitLocker. Update the agent to 0.1.44 or later.") {
+		t.Errorf("the job that waited for an agent that cannot resume: %s %q", status, deref(why))
+	}
+	select {
+	case b := <-old.send:
+		t.Errorf("a job that was refused reached the agent: %s", b)
+	default:
+	}
+	if st, res := call("GET", encryption, nil); st != 200 || res["can_enable"] != false || !strings.Contains(fmt.Sprint(res["server_checks"]), "cannot resume BitLocker") {
+		t.Errorf("suspended drive, agent cannot resume: %d %v", st, res)
+	}
+	if st, res := call("POST", enable, map[string]any{}); st != 409 || !strings.Contains(fmt.Sprint(res["error"]), "cannot resume BitLocker") {
+		t.Errorf("resume with an agent that cannot: %d %v", st, res)
+	}
+
+	// An agent that can, online: the job is sent at once.
+	c := connect(map[string]bool{bitlockerJobKind: true, bitlockerResumeJob: true})
+	st, res = call("POST", enable, map[string]any{})
+	if st != 201 || res["online"] != true || res["action"] != "resume" {
+		t.Fatalf("resume: %d %v", st, res)
+	}
+	select {
+	case b := <-c.send:
+		var frame struct {
+			Type    string         `json:"type"`
+			JobID   int64          `json:"job_id"`
+			Kind    string         `json:"kind"`
+			Payload map[string]any `json:"payload"`
+		}
+		if err := json.Unmarshal(b, &frame); err != nil || frame.Type != "job" || frame.JobID != int64(res["job_id"].(float64)) ||
+			frame.Kind != bitlockerResumeJob || len(frame.Payload) != 1 || frame.Payload["mount_point"] != "C:" {
+			t.Errorf("resume job frame: %s", b)
+		}
+	default:
+		t.Fatal("the resume job was not sent to the agent")
+	}
+	if err := a.DB.QueryRow(ctx, `select count(*) from audit_log where action = 'bitlocker_resume' and entity_id = $1
+		and summary like 'Started turning suspended BitLocker protection back on for C: on %' and summary not like '%next online%'`, fmt.Sprint(deviceID)).Scan(&audited); err != nil {
+		t.Fatal(err)
+	}
+	if audited != 1 {
+		t.Errorf("audit entries of the resume: %d", audited)
+	}
+	// One job at a time, whichever kind.
+	if st, res := call("POST", enable, map[string]any{}); st != 409 || !strings.Contains(fmt.Sprint(res["error"]), "BitLocker protection is already being resumed") {
+		t.Errorf("second request: %d %v", st, res)
+	}
+
+	// Once the drive reports protection on again, there is nothing left to start.
+	if _, err := a.DB.Exec(ctx, `update jobs set status = 'success', finished_at = now() where device_id = $1 and status = 'sent'`, deviceID); err != nil {
+		t.Fatal(err)
+	}
+	protected, _ := json.Marshal(map[string]any{"supported": true, "escrow": true,
+		"volumes": []map[string]any{{"mount_point": "C:", "label": "Windows", "volume_type": "os", "protection": "on", "status": "fully_encrypted",
+			"percent": 100, "method": "XtsAes256", "protectors": []string{"tpm", "recovery_password"}, "recovery_keys": []any{map[string]any{"id": keyID, "password": password}}}},
+		"readiness": map[string]any{"mount_point": "C:", "state": "protected", "ready": false, "checks": []map[string]any{}}})
+	if err := m.ingestEncryption(ctx, deviceID, protected); err != nil {
+		t.Fatal(err)
+	}
+	st, res = call("GET", encryption, nil)
+	if readiness, _ := res["readiness"].(map[string]any); st != 200 || readiness == nil || readiness["state"] != "protected" || res["can_enable"] != false {
+		t.Errorf("protected again: %d %v", st, res)
+	}
+	if st, res := call("POST", enable, map[string]any{}); st != 409 {
+		t.Errorf("request for a protected drive: %d %v", st, res)
+	}
+}
+
 // TestBitLockerFleet covers the BitLocker page: the summary counts drives per readiness state, and the list shows one
-// state at a time with this server's failed checks, so only an online, able agent with key storage can be started.
+// state at a time with this server's checks that did not pass, so only a drive can be started whose agent is able (or
+// offline, when the request waits for it) and whose recovery key is stored or will be.
 func TestBitLockerFleet(t *testing.T) {
 	requireTestDB(t)
 	ctx := context.Background()
@@ -337,6 +678,7 @@ func TestBitLockerFleet(t *testing.T) {
 	t.Cleanup(func() {
 		ctx := context.Background()
 		_, _ = a.DB.Exec(ctx, `delete from jobs where device_id = any($1)`, ids)
+		_, _ = a.DB.Exec(ctx, `delete from recovery_keys where device_id = any($1)`, ids)
 		_, _ = a.DB.Exec(ctx, `delete from activities where device_id = any($1)`, ids)
 		_, _ = a.DB.Exec(ctx, `delete from devices where id = any($1)`, ids)
 		_, _ = a.DB.Exec(ctx, `delete from clients where id = $1`, clientID)
@@ -374,6 +716,13 @@ func TestBitLockerFleet(t *testing.T) {
 	waiting := device("BLF-WAITING", true, "fully_encrypted", "ready", false)
 	device("BLF-NOTPM", true, "fully_decrypted", "blocked", true)
 	device("BLF-ENCRYPTING", true, "encryption_in_progress", "in_progress", false)
+	// A drive whose protection is suspended, offline. Its agent calls it blocked; here it is with the ready ones.
+	suspended := device("BLF-SUSPENDED", false, "fully_encrypted", "blocked", false)
+	if _, err := a.DB.Exec(ctx, `update devices set encryption = jsonb_set(jsonb_set(encryption, '{volumes,0,protectors}', '["recovery_password","tpm"]'),
+		'{readiness,checks}', '[{"id":"os_volume","label":"Windows drive","status":"fail","detail":"BitLocker protection is suspended on C:."}]')
+		where id = $1`, suspended); err != nil {
+		t.Fatal(err)
+	}
 	// A device without a readiness report (an older agent) is in no list.
 	var old int64
 	if err := a.DB.QueryRow(ctx, `insert into devices(client_id, machine_id, agent_key_hash, hostname, approval, online, encryption)
@@ -400,8 +749,13 @@ func TestBitLockerFleet(t *testing.T) {
 	}
 
 	st, sum := get(fmt.Sprintf("/bitlocker/summary?client_id=%d", clientID))
-	if st != 200 || sum["ready"] != float64(3) || sum["blocked"] != float64(1) || sum["in_progress"] != float64(1) || sum["protected"] != float64(0) {
+	if st != 200 || sum["ready"] != float64(3) || sum["suspended"] != float64(1) || sum["blocked"] != float64(1) || sum["in_progress"] != float64(1) ||
+		sum["protected"] != float64(0) {
 		t.Fatalf("summary: %d %v", st, sum)
+	}
+	// The suspended drive is no blocked one, so its failed check is no reason either.
+	if fmt.Sprint(sum["reasons"]) != "[map[devices:1 id:tpm label:TPM]]" {
+		t.Errorf("reasons: %v", sum["reasons"])
 	}
 
 	rows := func(view string) map[int64]map[string]any {
@@ -422,14 +776,28 @@ func TestBitLockerFleet(t *testing.T) {
 		return out
 	}
 	ready := rows("ready")
-	if len(ready) != 3 {
+	if len(ready) != 4 {
 		t.Fatalf("ready view: %v", ready)
 	}
 	if ready[readyOnline]["can_enable"] != true || len(ready[readyOnline]["server_checks"].([]any)) != 0 || ready[readyOnline]["encrypted_by_windows"] != nil {
 		t.Errorf("online ready device: %v", ready[readyOnline])
 	}
-	if ready[readyOffline]["can_enable"] != false || !strings.Contains(fmt.Sprint(ready[readyOffline]["server_checks"]), "The device is offline.") {
+	// An offline device can be started: the request waits for it, and the row says so.
+	if checks, _ := ready[readyOffline]["server_checks"].([]any); ready[readyOffline]["can_enable"] != true || len(checks) != 1 ||
+		checks[0].(map[string]any)["status"] != "info" || !strings.Contains(fmt.Sprint(checks), "The request waits in the queue") {
 		t.Errorf("offline ready device: %v", ready[readyOffline])
+	}
+	// The suspended drive shows as such. Without its recovery key here it cannot be resumed; with it, it can.
+	if state := ready[suspended]["readiness"].(map[string]any)["state"]; state != "suspended" || ready[suspended]["can_enable"] != false ||
+		!strings.Contains(fmt.Sprint(ready[suspended]["server_checks"]), "No recovery key for the drive is stored here.") {
+		t.Errorf("suspended drive without a stored key: %v", ready[suspended])
+	}
+	if _, err := a.DB.Exec(ctx, `insert into recovery_keys(device_id, client_id, device_name, mount_point, protector_id, password_enc)
+		values($1, $2, 'BLF-SUSPENDED', 'C:', '3D4E5F60-0000-4A5B-8C9D-0123456789AB', 'x')`, suspended, clientID); err != nil {
+		t.Fatal(err)
+	}
+	if row := rows("ready")[suspended]; row["can_enable"] != true || row["encrypted_by_windows"] != nil {
+		t.Errorf("suspended drive with a stored key: %v", row)
 	}
 	if ready[waiting]["can_enable"] != true || ready[waiting]["encrypted_by_windows"] != "XtsAes128" {
 		t.Errorf("drive Windows encrypted already: %v", ready[waiting])
@@ -446,7 +814,7 @@ func TestBitLockerFleet(t *testing.T) {
 	}
 	ready = rows("ready")
 	job, _ := ready[readyOnline]["enable_job"].(map[string]any)
-	if ready[readyOnline]["can_enable"] != false || job == nil || job["id"] != float64(jobID) || job["status"] != "running" {
+	if ready[readyOnline]["can_enable"] != false || job == nil || job["id"] != float64(jobID) || job["status"] != "running" || job["kind"] != bitlockerJobKind {
 		t.Errorf("device with a running job: %v", ready[readyOnline])
 	}
 
@@ -505,7 +873,7 @@ func TestBitLockerFleet(t *testing.T) {
 		"view=blocked&reason=secure_boot":       {srv},
 		"view=blocked&reason=tpm":               {notpm},
 		"view=blocked&reason=tpm,secure_boot":   both,
-		"view=ready&online=false":               {readyOffline},
+		"view=ready&online=false":               {min(readyOffline, suspended), max(readyOffline, suspended)},
 		"view=ready&device_type=laptop":         {readyOffline},
 		"view=blocked&role=workstation&online=": {notpm},
 	} {

@@ -1131,10 +1131,15 @@ The order is what makes it safe: the recovery key is on the server before anythi
    (unprotected, not being encrypted), the protectors the job added are removed again; if the drive changed, nothing
    is undone and the error says so (the key is stored either way).
 
-The job's output describes each step (key IDs, never passwords). The server queues it only for an approved, connected
+The job's output describes each step (key IDs, never passwords). The server sends it only to an approved, connected
 device whose agent announced `bitlocker_enable` and is not in safe mode, whose policy stores recovery keys
-(`agent.escrow_recovery_keys`), and which has no other `bitlocker_enable` job queued or running. Data drives are not
-covered yet.
+(`agent.escrow_recovery_keys`), and which has no other `bitlocker_enable` or `bitlocker_resume` job queued or running.
+Data drives are not covered yet.
+
+A technician's job may have waited in the server's queue for an offline device, for up to 30 days, so the `readiness`
+the server saw when it queued the job can be that old. That is why step 1 runs the checks again and trusts nothing
+from before. The server checks the agent (capability, safe mode) and the policy's key storage when the device
+connects; a job that fails there is never sent.
 
 ### 3.3 Resuming BitLocker (`bitlocker_resume`)
 
@@ -1147,7 +1152,9 @@ Capability `bitlocker_resume` (agent 0.1.44 and later).
 2. It runs `Resume-BitLocker` and reads the volume: the job succeeds only when protection is then on.
 
 It shares the lock of `bitlocker_enable` (one of either at a time), and the server queues it only when it holds a
-recovery key for the drive.
+recovery key for the drive. A configuration queues it once the device has restarted and a day has passed; a technician
+queues it with the request that turns BitLocker on, at once or for an offline device as in section 3.2. Agents report
+such a drive as `blocked` (the `os_volume` check); the server's API shows it as `suspended`.
 
 ### 3.4 Windows updates that fail
 

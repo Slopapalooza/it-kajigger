@@ -1,4 +1,4 @@
-// BitLocker: the stored recovery keys, and the Windows drives BitLocker can be turned on for.
+// BitLocker: the stored recovery keys, and the Windows drives BitLocker can be turned on for or resumed on.
 import { useQuery } from "@tanstack/react-query";
 import { Lock } from "lucide-react";
 import { PageHeader } from "@/components/ui";
@@ -22,7 +22,7 @@ export default function BitLockerPage() {
     refetchInterval: 60_000,
   });
   const s = summary.data;
-  const windows = s ? s.ready + s.blocked + s.protected + s.in_progress + s.pending_restart : 0;
+  const windows = s ? s.ready + s.suspended + s.blocked + s.protected + s.in_progress + s.pending_restart : 0;
   return (
     <>
       <PageHeader
