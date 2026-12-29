@@ -1,0 +1,188 @@
+# Tests every change: on each pull request, on each push to main, and once a week, so a newly published
+# vulnerability in a dependency shows up even when nobody pushes.
+#
+#   Server tests      go vet, a build, and every Go test, against a blank PostgreSQL database
+#   Web tests         the UI's typecheck, its tests, and a production build
+#   Agent tests       every test of the agent workspace, on Windows (tests that need the lab stay ignored)
+#   Dependency scan   known vulnerabilities in the Go, npm, and Rust dependencies
+#
+# The server jobs use the Go version and the PostgreSQL image that deploy/ pins, so they speak for the program a
+# release ships and the database it runs on.
+#
+# Every job reads only, holds no secret, and runs no action from outside GitHub. Actions are pinned to commits
+# (Dependabot updates them). Nothing is cached: a job of any workflow on main can write cache entries a tag run
+# reads, and the release workflow builds what ships.
+name: test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 6 * * 1" # Mondays, 06:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new push to a pull request replaces its earlier run. Runs on main all finish, so every commit there has a result.
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  server:
+    name: Server tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The builder image that deploy/Dockerfile pins by digest holds the Go that compiles a release.
+      - name: Read the Go version that builds releases
+        id: go
+        run: |
+          image=$(sed -n 's/^FROM \(golang:[^ ]*\) AS server$/\1/p' deploy/Dockerfile)
+          test -n "$image"
+          version=$(docker run --rm "$image" go env GOVERSION)
+          echo "version=${version#go}" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ steps.go.outputs.version }}
+          cache: false
+      # The integration tag adds the tests that need a database: without it they are not compiled at all.
+      - name: Vet
+        working-directory: server
+        run: go vet -tags integration ./...
+      - name: Build
+        working-directory: server
+        run: go build ./...
+      # The image deploy/docker-compose.yml pins, with a database only this run can reach. Its password and the
+      # master key are made here and die with the runner. The name starts with kajigger_cr_, which the integration
+      # tests require before they write anything. The check asks over TCP: while the image sets itself up it
+      # answers on its socket only.
+      - name: Start a blank database
+        run: |
+          image=$(sed -n 's/^ *image: *\(postgres:[^ ]*\)$/\1/p' deploy/docker-compose.yml)
+          test -n "$image"
+          password=$(openssl rand -hex 16)
+          docker run -d --name db -p 127.0.0.1:5432:5432 --tmpfs /var/lib/postgresql/data \
+            -e POSTGRES_USER=kajigger -e POSTGRES_PASSWORD="$password" -e POSTGRES_DB=kajigger_cr_ci "$image"
+          {
+            echo "KAJIGGER_DATABASE_URL=postgres://kajigger:$password@127.0.0.1:5432/kajigger_cr_ci?sslmode=disable"
+            echo "KAJIGGER_MASTER_KEY=$(openssl rand -hex 32)"
+          } >> "$GITHUB_ENV"
+          for _ in $(seq 1 60); do
+            if docker exec db pg_isready -q -h 127.0.0.1 -U kajigger -d kajigger_cr_ci; then exit 0; fi
+            sleep 1
+          done
+          docker logs db
+          exit 1
+      # Every migration, and the few records the tests borrow: two technicians, two clients, and one device.
+      - name: Prepare the database
+        working-directory: server
+        run: go run ./cmd/testdb
+      # One package at a time (-p 1): the packages share the database, and a test of one changes settings a test
+      # of another reads. KAJIGGER_FRESH_DB adds the test that installs into two more blank databases and compares
+      # the result.
+      - name: Test
+        working-directory: server
+        env:
+          KAJIGGER_FRESH_DB: "1"
+        run: go test -p 1 -tags integration ./...
+
+  web:
+    name: Web tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: npm ci --no-audit --no-fund
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Test
+        run: node --test "src/**/*.test.mjs"
+      - name: Build
+        run: npm run build
+
+  agent:
+    name: Agent tests
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: agent
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The runner gives its temporary folder by a short name (C:\Users\RUNNER~1\...). The agent finds the same
+      # folder by its long name, and the tests compare the two as text.
+      - name: Name the temporary folder in full
+        run: |
+          $long = [System.IO.Path]::GetFullPath($env:TEMP)
+          if ($long.Contains('~')) { throw "The temporary folder still has a short name: $long" }
+          "TEMP=$long" >> $env:GITHUB_ENV
+          "TMP=$long" >> $env:GITHUB_ENV
+      # The agent, the tray, and the admin access module. One failing crate does not hide the others' results.
+      # Five tests are left out here. Each makes files or a pipe and expects them to belong to the account that
+      # runs the tests. The runner's account is an elevated administrator, and what it makes belongs to the
+      # Administrators group instead. They run wherever the tests run without elevation.
+      - name: Test the workspace
+        run: >
+          cargo test --locked --workspace --no-fail-fast --
+          --skip core::tests::planted_entries_in_the_data_folders_are_refused
+          --skip platform::win::tests::an_owner_in_the_administrators_group_is_trusted_and_nobody_else_more
+          --skip platform::win::tests::an_entry_a_user_can_change_is_found_in_a_closed_folder
+          --skip traylink::pipe_tests::a_tray_connects_is_identified_by_windows_and_answers
+          --skip link::tests::the_tray_says_hello_and_answers_the_service
+      # The elevation provider loaded as consent.exe loads it, against a fake broker. The seam exists only in this
+      # test build, never in a release.
+      - name: Smoke-test the elevation provider
+        run: cargo test --locked -p kajigger-jit-elevprov --features test-seam --test smoke
+
+  dependencies:
+    name: Dependency scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read the Go version that builds releases
+        id: go
+        run: |
+          image=$(sed -n 's/^FROM \(golang:[^ ]*\) AS server$/\1/p' deploy/Dockerfile)
+          test -n "$image"
+          version=$(docker run --rm "$image" go env GOVERSION)
+          echo "version=${version#go}" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ steps.go.outputs.version }}
+          cache: false
+      # Fails for a vulnerability the server's code can reach, in a module or in Go's own library.
+      - name: Go
+        working-directory: server
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      # Any vulnerability in a package the UI ships, and a high or critical one in a build tool.
+      - name: npm
+        working-directory: web
+        run: |
+          npm audit --omit=dev
+          npm audit --audit-level=high
+      - name: Rust
+        run: |
+          cargo install cargo-audit --locked --version 0.23.0
+          cargo audit --file agent/Cargo.lock

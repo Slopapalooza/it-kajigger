@@ -3,10 +3,20 @@ package rmm
 import (
 	"encoding/json"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 )
+
+// agentSource reads a file of the agent's source, named from agent/. It looks from this file's own folder, as
+// sampleFrame does: the integration tests move the working directory (TestMain in fields_integration_test.go),
+// and a path from there would miss the file and skip the test that needs it.
+func agentSource(name string) ([]byte, error) {
+	_, here, _, _ := runtime.Caller(0)
+	return os.ReadFile(filepath.Join(filepath.Dir(here), "../../../agent", name))
+}
 
 func TestCmpVersion(t *testing.T) {
 	cases := []struct {
@@ -206,7 +216,7 @@ func TestNeverDownloaded(t *testing.T) {
 // The server tells a failed download by the agent's texts, so the agent must keep them, and must report "started" only
 // once it has everything.
 func TestDownloadFailuresMatchTheAgent(t *testing.T) {
-	raw, err := os.ReadFile("../../../agent/crates/agent/src/selfupdate.rs")
+	raw, err := agentSource("crates/agent/src/selfupdate.rs")
 	if err != nil {
 		t.Skip("the agent's source is not here")
 	}
