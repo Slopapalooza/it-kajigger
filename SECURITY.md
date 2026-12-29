@@ -19,6 +19,14 @@ A useful report says:
 What to expect: an acknowledgment within a week, then updates in the advisory as the fix moves. Once a fixed release
 is out, we publish the advisory and credit you, unless you'd rather not be named.
 
+We aim to release a fix within these times, counted from when we confirm the problem:
+
+| Severity | Fix released within |
+|---|---|
+| Critical | 7 days |
+| High | 30 days |
+| Medium and low | With a regular release |
+
 ## Supported versions
 
 Only the latest release gets security fixes. Servers update themselves from Administration > Server updates, and
@@ -35,6 +43,12 @@ Some addresses are chosen by administrators and reached by the server: notificat
 timestamp services, off-site backup storage. These may be on private networks by design (an on-premises chat server, a
 NAS). The server refuses link-local addresses for them, where cloud hosts answer metadata requests, and notification
 channels and timestamp services also refuse loopback addresses.
+
+## What an attacker could do
+
+[docs/threat-model.md](docs/threat-model.md) goes through each kind of attacker, from a stolen technician account to a
+compromised server, with the limits that hold and the ones that don't. [docs/development.md](docs/development.md) says
+how the code is written and checked.
 
 ## How releases are protected
 

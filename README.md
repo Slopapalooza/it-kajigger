@@ -455,6 +455,8 @@ software, or power state; use it on a machine you care about. More in [agent/REA
 | [docs/ghost-shell.md](docs/ghost-shell.md) | Ghost Shell design and safety rules |
 | [docs/single-company-mode.md](docs/single-company-mode.md) | What single company mode hides and keeps, and switching between modes |
 | [docs/self-update.md](docs/self-update.md) | Releases, one-click server updates, server backups, and updating by hand |
+| [docs/threat-model.md](docs/threat-model.md) | What each kind of attacker could do, what stops them, and which test proves it |
+| [docs/development.md](docs/development.md) | How the code is written and checked: what AI does, what a person decides |
 | [docs/verify-a-release.md](docs/verify-a-release.md) | Checking a release yourself: its signature, where it was built, and what it is made of |
 | [docs/accounting-setup.md](docs/accounting-setup.md) | Connecting QuickBooks Online, Xero, or QuickBooks Desktop |
 | [docs/demo.md](docs/demo.md) | The browser-only demo: how it is built and how to update its data |
