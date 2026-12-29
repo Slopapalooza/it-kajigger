@@ -566,6 +566,19 @@ fn create_folder(dir: &File, name: &str, p: &LocalPath) -> Result<File, Problem>
     .map_err(|s| fail(p, s))
 }
 
+/// `files.create_folder`: a new, empty folder at `path`, never in place of an existing item. It takes its permissions
+/// from the folder it is made in, as in Windows.
+pub fn new_folder(path: &LocalPath) -> Result<Value, Problem> {
+    let name = path
+        .name()
+        .ok_or_else(|| Problem::Failed("give the new folder's full path, not a drive".into()))?;
+    path::check_new_name(name)?;
+    not_protected(path)?;
+    let parent = open_parent(path)?;
+    create_folder(&parent, name, path)?;
+    Ok(json!({ "path": path.display(), "kind": "folder" }))
+}
+
 /// Copies a file's content, counting the bytes and stopping when the job is canceled.
 fn copy_data(from: &File, to: &File, p: &LocalPath, job: &Job) -> Result<u64, Problem> {
     let mut buf = vec![0u8; 1024 * 1024];

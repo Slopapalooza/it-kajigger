@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"os"
 	"regexp"
 	"strings"
 	"testing"
@@ -13,7 +12,7 @@ import (
 )
 
 func TestRegistryOpsMatchTheAgent(t *testing.T) {
-	src, err := os.ReadFile("../../../agent/crates/agent/src/ghost/ops.rs")
+	src, err := agentSource("crates/agent/src/ghost/ops.rs")
 	if err != nil {
 		t.Skip("agent sources not here:", err)
 	}

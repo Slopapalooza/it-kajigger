@@ -37,17 +37,19 @@ const (
 	ghostFilesScanCap = "ghost_files_scan"
 	// ghostFilesSavedCap: finished scans are saved on the device (files.scan_open), and the nightly scan.
 	ghostFilesSavedCap = "ghost_files_saved"
-	fileTransferMax   = 256 << 20 // the agent's limit, both ways
-	fileChunkBytes    = 192 << 10 // the most a ghost_file data frame carries
-	fileWindow        = 8         // chunks in flight beyond the last acknowledgment
-	fileDownloadValid = 60 * time.Second
-	fileIdle          = 60 * time.Second // no frame for this long ends a transfer
-	fileStageWait     = 2 * time.Minute  // the agent flushes the staged file before it says so
-	fileHashWait      = 5 * time.Minute  // files.hash and files.properties read a whole file
-	fileScanWait      = 60 * time.Second // files.scan_list and files.scan_largest: a folder with 100,000 entries on a slow disk
-	fileEmptyMaxHours = 8760             // files.empty: the oldest an item may have to be, a year
-	fileTransfersEach = 8                // transfers one technician may have open at once
-	fileMaxPath       = 32767
+	// ghostFilesCreateCap: files.create_folder.
+	ghostFilesCreateCap = "ghost_files_create"
+	fileTransferMax     = 256 << 20 // the agent's limit, both ways
+	fileChunkBytes      = 192 << 10 // the most a ghost_file data frame carries
+	fileWindow          = 8         // chunks in flight beyond the last acknowledgment
+	fileDownloadValid   = 60 * time.Second
+	fileIdle            = 60 * time.Second // no frame for this long ends a transfer
+	fileStageWait       = 2 * time.Minute  // the agent flushes the staged file before it says so
+	fileHashWait        = 5 * time.Minute  // files.hash and files.properties read a whole file
+	fileScanWait        = 60 * time.Second // files.scan_list and files.scan_largest: a folder with 100,000 entries on a slow disk
+	fileEmptyMaxHours   = 8760             // files.empty: the oldest an item may have to be, a year
+	fileTransfersEach   = 8                // transfers one technician may have open at once
+	fileMaxPath         = 32767
 )
 
 // fileOut is a ghost_file_out frame.
@@ -73,7 +75,7 @@ type fileTransfer struct {
 	path, name  string
 	size        int64
 	expect      json.RawMessage // an upload's expectation of its target
-	purpose     string          // "view" (a download for the text editor) or "edit" (an upload that saves it)
+	purpose     string          // "view" (a download for the text editor), "edit" (an upload that saves it), or "create" (a new, empty file)
 	replaces    string          // for "edit": the SHA-256 of the content the edit replaces
 	created     time.Time
 	frames      chan fileOut
@@ -236,6 +238,11 @@ func baseName(p string) string {
 	return s
 }
 
+// isDriveRoot reports whether a path that checkLocalPath took names nothing but a drive.
+func isDriveRoot(p string) bool {
+	return len(strings.TrimRight(strings.ReplaceAll(p, "/", `\`), `\`)) <= 2
+}
+
 // parentOf is the folder of a path, with its trailing backslash on a drive's root.
 func parentOf(p string) string {
 	s := strings.TrimRight(strings.ReplaceAll(p, "/", `\`), `\`)
@@ -323,6 +330,9 @@ func (m *module) filesCall(ctx context.Context, ws *ghostWorkspace, operation st
 			return 0, err
 		}
 	}
+	if operation == "files.create_folder" && isDriveRoot(*p.Path) {
+		return 0, httpx.BadRequest("the path must name the new folder")
+	}
 	if operation == "files.rename" {
 		if p.NewName == nil || !validFileName(*p.NewName) {
 			return 0, httpx.BadRequest(`a new name is needed, without \, /, or :`)
@@ -344,6 +354,8 @@ func filesAgentCan(caps map[string]bool, operation string, recursive bool) error
 		why = "measuring disk space, emptying temporary folders, and removing user profiles need a newer agent on this device (later than 0.1.47)"
 	case operation == "files.scan_open" && !caps[ghostFilesSavedCap]:
 		why = "opening a saved disk space scan needs a newer agent on this device (later than 0.1.48)"
+	case operation == "files.create_folder" && !caps[ghostFilesCreateCap]:
+		why = "making a new folder needs a newer agent on this device (later than 0.1.49)"
 	default:
 		return nil
 	}
@@ -466,6 +478,8 @@ func describeFileChange(op string, params, expect map[string]any) string {
 	str := func(m map[string]any, k string) string { s, _ := m[k].(string); return s }
 	path := str(params, "path")
 	switch op {
+	case "files.create_folder":
+		return "Create folder " + path
 	case "files.rename":
 		return fmt.Sprintf("Rename %s to %s", path, str(params, "new_name"))
 	case "files.delete":
@@ -801,10 +815,11 @@ func (m *module) fileDownload(w http.ResponseWriter, r *http.Request) error {
 // kind, size, modified, and sha256 the technician saw of the file it replaces.
 func (m *module) startFileUpload(w http.ResponseWriter, r *http.Request) error {
 	var in struct {
-		Path    string          `json:"path"`
-		Size    *int64          `json:"size"`
-		Expect  json.RawMessage `json:"expect"`
-		Purpose string          `json:"purpose"` // "edit": saves the text editor's content over the file it opened
+		Path   string          `json:"path"`
+		Size   *int64          `json:"size"`
+		Expect json.RawMessage `json:"expect"`
+		// "edit" saves the text editor's content over the file it opened, "create" makes a new, empty file.
+		Purpose string `json:"purpose"`
 	}
 	if err := httpx.Decode(r, &in); err != nil {
 		return err
@@ -819,7 +834,7 @@ func (m *module) startFileUpload(w http.ResponseWriter, r *http.Request) error {
 	if err := checkLocalPath(in.Path); err != nil {
 		return err
 	}
-	if baseName(in.Path) == "" || len(strings.TrimRight(strings.ReplaceAll(in.Path, "/", `\`), `\`)) <= 2 {
+	if isDriveRoot(in.Path) {
 		return httpx.BadRequest("the path must name the file to write")
 	}
 	if in.Size == nil || *in.Size < 0 {
@@ -845,8 +860,12 @@ func (m *module) startFileUpload(w http.ResponseWriter, r *http.Request) error {
 		if len(replaces) != 64 {
 			return httpx.BadRequest("saving an edit needs the SHA-256 of the content it replaces (expect.sha256)")
 		}
+	case "create":
+		if exists, ok := expect["exists"].(bool); !ok || exists || *in.Size != 0 {
+			return httpx.BadRequest(`a new file is empty and replaces nothing: size 0 and expect {"exists": false}`)
+		}
 	default:
-		return httpx.BadRequest(`purpose is "upload" or "edit"`)
+		return httpx.BadRequest(`purpose is "upload", "edit", or "create"`)
 	}
 	ctx := r.Context()
 	c, err := m.filesConn(ctx, ws)
@@ -967,8 +986,11 @@ func (m *module) fileUpload(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	summary := fmt.Sprintf("Upload %s to %s (%d bytes, SHA-256 %s)", t.name, parentOf(t.path), t.size, sum)
-	if t.purpose == "edit" {
+	switch t.purpose {
+	case "edit":
 		summary = fmt.Sprintf("Save edits to %s (%d bytes, SHA-256 %s; was %s)", t.path, t.size, sum, t.replaces)
+	case "create":
+		summary = "Create empty file " + t.path
 	}
 	return m.sendGhost(w, r, ws, u, ghostSend{operation: "files.upload", params: params, expect: t.expect, summary: summary})
 }

@@ -397,6 +397,61 @@ fn uploads_move_into_place_only_as_expected() {
 }
 
 #[test]
+fn a_new_folder_never_takes_the_place_of_an_item() {
+    let s = Scratch::new("new-folder");
+    let v = win::new_folder(&s.local("Reports 2027")).unwrap();
+    assert_eq!((v["path"].as_str(), v["kind"].as_str()), (Some(s.text("Reports 2027").as_str()), Some("folder")));
+    assert!(s.path("Reports 2027").is_dir());
+    win::new_folder(&s.local(r"Reports 2027\Q1")).unwrap();
+    assert!(s.path(r"Reports 2027\Q1").is_dir());
+
+    // A name that is taken, by a folder or a file and in any case, is left as it is.
+    std::fs::write(s.path("notes.txt"), b"keep").unwrap();
+    for taken in ["Reports 2027", "REPORTS 2027", "notes.txt"] {
+        match win::new_folder(&s.local(taken)) {
+            Err(Problem::Failed(e)) => assert!(e.contains("already exists"), "{taken}: {e}"),
+            other => panic!("{taken}: {other:?}"),
+        }
+    }
+    assert!(s.path(r"Reports 2027\Q1").is_dir());
+    assert_eq!(std::fs::read(s.path("notes.txt")).unwrap(), b"keep");
+
+    // One folder at a time: the folder it goes into has to be there.
+    assert!(matches!(win::new_folder(&s.local(r"missing\x")), Err(Problem::Failed(_))));
+    assert!(!s.path("missing").exists());
+
+    // Names Windows would trip over, a drive, credential stores, and the way through a link are refused.
+    for bad in ["con", "LPT1.x", "a.", "a "] {
+        assert!(win::new_folder(&s.local("").child(bad)).is_err(), "{bad}");
+    }
+    assert!(win::new_folder(&LocalPath::root('C')).is_err());
+    assert!(matches!(win::new_folder(&s.local("NTDS")), Err(Problem::Refused(_))));
+    std::fs::create_dir(s.path("target")).unwrap();
+    junction(&s.path("j"), &s.path("target"));
+    assert!(matches!(win::new_folder(&s.local(r"j\x")), Err(Problem::Refused(_))));
+    assert!(!s.path(r"target\x").exists());
+}
+
+#[test]
+fn an_empty_file_is_made_from_an_empty_upload() {
+    let s = Scratch::new("new-file");
+    let staging = s.path("staging");
+    let absent = Expect {
+        exists: Some(false),
+        ..Expect::default()
+    };
+    // With an extension, another one, or none.
+    for (i, name) in ["notes.txt", "settings.json", "hosts"].into_iter().enumerate() {
+        let id = format!("new-{i}");
+        transfer::testing::stage(&staging, 9, &id, b"");
+        let staged = transfer::take_staged(9, &id).unwrap();
+        let v = win::place(&staged, &s.local(name), &absent, &id).unwrap();
+        assert_eq!((v["size"].as_u64(), v["replaced"].as_bool()), (Some(0), Some(false)));
+        assert_eq!(std::fs::metadata(s.path(name)).unwrap().len(), 0, "{name}");
+    }
+}
+
+#[test]
 fn transfers_have_a_size_limit() {
     assert!(transfer::upload_limit(MAX_TRANSFER_BYTES).is_ok());
     assert!(transfer::upload_limit(MAX_TRANSFER_BYTES + 1).unwrap_err().contains("256 MiB"));
@@ -638,7 +693,8 @@ fn moves_within_a_drive_are_renames_into_the_other_folder() {
 /// The device holds only a few scans, so these tests take turns.
 static SCANNING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Workspaces of these tests; their scans go when a test ends, also when it fails.
+/// Workspaces of these tests; their scans go when a test ends, also when it fails, and so do the threads that still
+/// work on them.
 struct Scans(&'static [i64], #[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
 
 impl Scans {
@@ -657,7 +713,13 @@ impl Scans {
 impl Drop for Scans {
     fn drop(&mut self) {
         self.0.iter().for_each(|w| win::scan::end_workspace(*w));
+        // A scan that changed is saved again a moment later, whether it was ended or not. That has to be over before
+        // the next test names its folder for the saved scans, or the scan is saved there.
+        let ended = win::scan::wait_for_threads(std::time::Duration::from_secs(60));
         win::scan::saved::forget();
+        if !ended && !std::thread::panicking() {
+            panic!("threads of this test's scans are still at work");
+        }
     }
 }
 
@@ -813,6 +875,12 @@ fn saved_when(ready: impl Fn(&[Value]) -> bool) -> Vec<Value> {
     panic!("the saved scans did not get there: {}", win::scan::status(0)["saved"]);
 }
 
+/// Waits until the scans that changed are saved again: when nothing works on a scan anymore.
+fn saved_again() {
+    let ended = win::scan::wait_for_threads(std::time::Duration::from_secs(30));
+    assert!(ended, "a scan is still at work");
+}
+
 /// Waits until everything that changed is in the workspace's scan.
 fn settled(workspace: i64) -> Value {
     for _ in 0..1000 {
@@ -872,10 +940,16 @@ fn a_finished_scan_outlives_its_workspace() {
     assert_eq!(o["hard_links"]["files"], 1);
 
     // What is deleted now is taken in, and the file follows: also for the name that counted a file with two.
+    let file = store.path("saved").join(&files_in(&store)[0]);
+    let first = std::fs::read(&file).unwrap();
     std::fs::remove_file(s.path(r"a\f1.bin")).unwrap();
     win::scan::changed(&[], &s.local(r"a\f1.bin"));
     let now = settled(7302);
     assert_eq!((&now["usage"]["files"], &now["hard_links"]["files"]), (&json!(2), &json!(0)));
+    // The file counts under its other name now, so the numbers of the saved scan are the same as before, and do not
+    // say when it was saved again.
+    saved_again();
+    assert_ne!(std::fs::read(&file).unwrap(), first, "the file was written again");
     let saved = saved_when(|s| s[0]["usage"] == now["usage"]);
     assert_eq!(saved[0]["finished_at"], v["finished_at"], "it is still the scan from then");
     win::scan::end_workspace(7302);

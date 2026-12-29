@@ -384,7 +384,8 @@ Policy `config` (every key optional):
   ],
   "scripts": [ { "id": "s1", "name": "Weekly cleanup", "script_id": 1, "schedule": { /* Schedule */ }, "run_as": "system", "variables": { "DAYS": "7" }, "disabled": false } ],
   "software": { "packages": [ { "id": "p1", "package": "googlechrome", "name": "Google Chrome", "action": "install", "version": "", "disabled": false } ] },
-  "third_party": { "enabled": false, "mode": "all | managed | manual", "schedule": { /* Schedule */ }, "exclude": ["packageid"] },
+  "third_party": { "enabled": false, "mode": "all | managed | manual", "schedule": { /* Schedule */ }, "exclude": ["packageid"],
+    "proxy": { "address": "", "port": 0 } },   // see "Chocolatey proxy" below
   "patching": {
     "enabled": true, "scan_schedule": { /* Schedule */ }, "install_schedule": { /* Schedule */ },
     "approvals": {                       // approval by category; see "Patching" below
@@ -1527,7 +1528,8 @@ cause, else Chocolatey's line for the package under "Failures", else the job's e
   the reason is the agent's error (`Chocolatey is blocked on this device: ...`, naming the pair). For older agents
   `fix_package` names the package whose update puts them back in step (otherwise null);
 - a package that installs a Windows app (MSIX), which Windows does not allow for the system account: from agent 0.1.46 the
-  agent installs the app for all users, and when it cannot, the reason is the agent's.
+  agent installs the app for all users, and when it cannot, the reason is the agent's;
+- the proxy of the device's policy (see "Chocolatey proxy"): the reason is the agent's error.
 
 A failed install, uninstall, or replace raises no alert: the device's Software tab shows it as a red row (a failed
 uninstall marks the app's own row) with Install again (`software_install`; after a replace the old copy is already
@@ -1565,6 +1567,23 @@ to read packages only, never publish them. Sources apply to every client, so one
 | PUT | `/rmm/choco/business` | admin. `{sources: [{name, url, priority, username, password?}], community}` (at most 10 sources). A name is letters, digits, dots, dashes, and underscores (not `chocolatey` or `chocolatey.licensed`); the address is http or https; priority 0 to 100 (1 first, 0 none). `password` left out keeps the saved one, `""` clears it. `community: false` turns Chocolatey's community repository off on devices. Passwords are sealed |
 | PUT | `/rmm/choco/business/license` | admin. `{license: "<license ...>"}`: the text of `chocolatey.license.xml` (a signed `<license>` document, at most 64 KiB) -> what it says. Sealed |
 | DELETE | `/rmm/choco/business/license` | admin. Devices remove the license they were given with their next Chocolatey job |
+
+## Chocolatey proxy
+
+`third_party.proxy` in a policy is the HTTP proxy Chocolatey uses on its devices: `address` is a host name or an IP address
+alone, `port` is 1 to 65535. Anything else in the address (`http://`, a port, a user name, spaces) is a 400, and so is one
+value without the other. Unset by default, and devices then use Chocolatey as before.
+
+- It counts for every Chocolatey run on the device, by policy or by a technician, also while `third_party.enabled` is false:
+  installs, updates, uninstalls, replacements, the search for updates, and installing Chocolatey itself
+  (docs/agent-protocol.md, section 4.5).
+- `{"address": "", "port": 0}` is a value of its own: no proxy, also where a weaker policy sets one. Leaving the key out
+  leaves the choice to the other policies. A policy sets both values or neither, so a device never gets the address of one
+  policy with the port of another.
+- A proxy set by hand in Chocolatey on a device stays there. The policy's proxy goes before it; without one, Chocolatey uses
+  the device's own again.
+- Needs agent 0.1.50 or later. Older agents ignore it until they are updated.
+- Proxies that ask for a user name and password are not supported. The job's error then says that the proxy asks for them.
 
 ## Chocolatey packages
 
@@ -1779,7 +1798,7 @@ by default, and a policy that names its panels gained it when its server first s
 in `docs/ghost-shell.md`).
 
 Browsing and changes go through `POST /rmm/ghost/{wid}/call` like every panel: `files.drives`, `files.list`,
-`files.properties`, `files.hash`, `files.summary`, `files.rename`, `files.delete` (with `recursive` for a folder and
+`files.properties`, `files.hash`, `files.summary`, `files.create_folder`, `files.rename`, `files.delete` (with `recursive` for a folder and
 everything in it), `files.copy`, `files.move`, and, for copies, moves, and whole-folder deletes that are still
 running, `files.jobs` and `files.cancel`, with the parameters and results of protocol section 11.2. The server refuses
 a `path` or `to` that is not on a drive letter (`\\server\share`, `\\?\`, a relative path) with 400
@@ -1789,6 +1808,8 @@ a `files.cancel` without a valid `op_id`. It waits up to five minutes for `files
 `running`, and the outcome appears in `GET /rmm/ghost/{wid}/operations` when the device sends it. A recursive delete is
 recorded with the counts it was confirmed with (`Delete folder C:\Old and everything in it (3 files, 1 folders, 0
 links, 12 bytes)`). `files.download` and `files.upload` are refused there: they use the routes below.
+`files.create_folder` needs an agent with the capability `ghost_files_create` (the workspace's
+`files_create_supported`) and answers 409 `AgentTooOld` on an older one.
 
 What takes up the space on a drive goes through `/call` too: `files.scan`, `files.scan_status`, `files.scan_list`,
 `files.scan_largest`, `files.scan_places`, `files.scan_cancel`, and the changes `files.empty` and
@@ -1809,7 +1830,7 @@ older agent `saved` is missing and `files.scan_open` answers 409 `AgentTooOld`. 
 |---|---|---|
 | POST | `/rmm/ghost/{wid}/files/downloads` | `{path, purpose?}`. `purpose: "view"` opens the file for the text editor: the same transfer, audited as `Opened <path> in the text editor (...)` rather than `Downloaded`. The agent opens the file, with every check of a content read, and holds it for a minute. -> `{status: "ok", transfer_id, path, name, size, modified, href, expires_in}`, or the agent's answer `{status: "refused" \| "failed", error}`. |
 | GET | `/rmm/ghost/{wid}/files/downloads/{tid}` | The `href` above, once, within a minute, by the same technician: the file as an attachment (`Content-Length`, `Cache-Control: no-store`). 410 `TransferGone` for a link that was used, expired, or is someone else's. An agent that cannot send the file answers 409 `TransferFailed` before any byte; a failure after the first byte cuts the connection, so the browser marks the file failed. Audited as `ghost_download` with the full SHA-256, or with how far it got. |
-| POST | `/rmm/ghost/{wid}/files/uploads` | `{path, size, expect, purpose?}`. `expect` is required: `{"exists": false}` for a new file, or `{kind, size, modified, sha256?}` of the file it replaces (protocol 11.4). `purpose: "edit"` saves the text editor's content over the file it opened: `expect.sha256` (the content it replaces) is then required (400 without it), and the change is recorded as `Save edits to <path> (<size> bytes, SHA-256 <new>; was <old>)`, so a file that changed on the device meanwhile is never overwritten (`stale`). 413 `TooLarge` over 256 MiB. The agent creates the staging file -> `{status: "ok", transfer_id, href, chunk_bytes}`, or `{status: "failed", error}`. |
+| POST | `/rmm/ghost/{wid}/files/uploads` | `{path, size, expect, purpose?}`. `expect` is required: `{"exists": false}` for a new file, or `{kind, size, modified, sha256?}` of the file it replaces (protocol 11.4). `purpose: "edit"` saves the text editor's content over the file it opened: `expect.sha256` (the content it replaces) is then required (400 without it), and the change is recorded as `Save edits to <path> (<size> bytes, SHA-256 <new>; was <old>)`, so a file that changed on the device meanwhile is never overwritten (`stale`). `purpose: "create"` makes a new, empty file: `size` must be 0 and `expect` `{"exists": false}` (400 otherwise), and the change is recorded as `Create empty file <path>`. 413 `TooLarge` over 256 MiB. The agent creates the staging file -> `{status: "ok", transfer_id, href, chunk_bytes}`, or `{status: "failed", error}`. |
 | PUT | `/rmm/ghost/{wid}/files/uploads/{tid}` | The file's bytes as the body, exactly `size` of them, within a minute of the POST. Streamed to the agent; the server and the agent each hash it, and the file moves into place only when both agree and the target is still as `expect` says. -> the change's answer as `/call` gives it: `{status, error, result, op_id}`, with `result` `{path, size, sha256, replaced, kept_old}`. Recorded in the workspace's changes and audited as `ghost_change` with the SHA-256 before it is sent. A body shorter or longer than `size`, or a stage that does not match, answers 409 `TransferFailed` and is audited as `ghost_upload`. |
 
 A technician has at most eight transfers open at once (409 `TooManyTransfers`). Closing, revoking, or the expiry

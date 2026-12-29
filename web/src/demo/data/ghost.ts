@@ -68,7 +68,7 @@ function view(w: WsRow) {
     ticket_id: w.ticket_id, ticket_number: t?.number ?? null, ticket_subject: t?.subject ?? null, purpose: w.purpose, read: w.read, write: w.write,
     terminal: switches.terminal ? w.terminal : null, state: w.state, error: null, generation: w.generation, expires_at: iso(w.expires)!,
     seconds_left: Math.max(0, Math.floor((w.expires - Date.now()) / 1000)), created_at: iso(w.created)!, ready_at: iso(w.created + 1200), closed_at: iso(w.closed),
-    close_reason: w.close_reason, closed_by_name: w.closed_by ? userName(w.closed_by) : null, online: d.online, user_context: true, files_supported: true, files_tree_supported: true, files_scan_supported: true, is_mine: w.user_id === ME,
+    close_reason: w.close_reason, closed_by_name: w.closed_by ? userName(w.closed_by) : null, online: d.online, user_context: true, files_supported: true, files_tree_supported: true, files_scan_supported: true, files_create_supported: true, is_mine: w.user_id === ME,
   };
 }
 

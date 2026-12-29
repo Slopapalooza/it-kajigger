@@ -28,8 +28,8 @@ func TestPurgeUsesTheConfiguredPeriods(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(cfg.DatabaseURL, "kajigger_features") {
-		t.Skip("set KAJIGGER_DATABASE_URL to the kajigger_features database")
+	if !strings.Contains(cfg.DatabaseURL, "kajigger_features") && !strings.Contains(cfg.DatabaseURL, "/kajigger_cr_") {
+		t.Skip("set KAJIGGER_DATABASE_URL to the kajigger_features database or a kajigger_cr_* copy")
 	}
 	ctx := context.Background()
 	pool, err := db.Open(ctx, cfg.DatabaseURL)

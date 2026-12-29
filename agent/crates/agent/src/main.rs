@@ -10,6 +10,7 @@ mod choco_apps;
 mod choco_files;
 mod choco_first;
 mod choco_lib;
+mod choco_proxy;
 mod choco_setup;
 mod cli;
 mod conditions;
@@ -23,6 +24,7 @@ mod enroll;
 mod ghost;
 mod idle;
 mod install;
+mod installer_version;
 mod inventory;
 mod jit;
 mod jobs;
@@ -117,6 +119,7 @@ fn collect(section: CollectSection, offline: bool) -> Result<()> {
     let options = inventory::Options {
         online_patch_scan: !offline,
         third_party: true,
+        choco_proxy: None,
         // A developer command prints to the console: key IDs only, never the passwords.
         escrow_recovery_keys: false,
         // It only looks.

@@ -6,7 +6,8 @@
 //! - Every path is opened one component at a time from the drive's root, each component as itself, so a junction or a
 //!   symbolic link is shown with its target and never followed (`win.rs`).
 //! - Credential stores are listed and never read ([`path::protected`]).
-//! - Changes (rename, delete, upload) carry the state the technician saw; a file that changed since is left alone.
+//! - Changes (rename, delete, upload) carry the state the technician saw; a file that changed since is left alone. A
+//!   new folder or file never takes the place of an existing item.
 //! - Uploads are staged in the agent's data folder and moved into place by a journaled change ([`transfer`]).
 //! - Whole folders are counted, copied, moved, and deleted item by item, never through a link, with progress and a
 //!   way to cancel ([`jobs`]). Folders Windows depends on are kept where they are ([`path::kept`]).
@@ -710,8 +711,8 @@ fn dispatch(name: &str, call: &GhostCall, permit: Option<&SystemChange>) -> Resu
                 "modified": facts.modified,
             }))
         }
-        "files.rename" | "files.delete" | "files.upload" | "files.copy" | "files.move" | "files.empty"
-        | "files.remove_profile" => {
+        "files.create_folder" | "files.rename" | "files.delete" | "files.upload" | "files.copy" | "files.move"
+        | "files.empty" | "files.remove_profile" => {
             if permit.is_none() {
                 return Err(Problem::Refused("refused: agent is in safe mode".into()));
             }
@@ -723,6 +724,12 @@ fn dispatch(name: &str, call: &GhostCall, permit: Option<&SystemChange>) -> Resu
                 .filter(|id| super::valid_id(id))
                 .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
             match name {
+                "files.create_folder" => {
+                    let target = local_path(&params::<PathParams>(call)?.path)?;
+                    let result = win::new_folder(&target);
+                    counted(&result, &[&target], &target);
+                    result
+                }
                 "files.rename" => {
                     let p: RenameParams = params(call)?;
                     let target = local_path(&p.path)?;
