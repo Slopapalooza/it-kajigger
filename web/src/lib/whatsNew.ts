@@ -22,7 +22,7 @@ export const WHATS_NEW: WhatsNewRelease[] = [
     items: [
       {
         title: "See why a Windows update fails, and repair it",
-        body: "A device's Overview shows each Windows update that fails with its error code, the likely cause, and what to do, with a button for the repair. In the Windows updates section of a policy, repairs can also run by themselves. Needs the newest agent.",
+        body: "A device's Overview shows each Windows update that fails with its error code, the likely cause, and what to do, with a button for the repair. In the Windows updates section of a policy, repairs can also run by themselves. Needs agent 0.1.50.",
         to: "/policies",
         link: "Open Policies",
       },
@@ -63,6 +63,13 @@ export const WHATS_NEW: WhatsNewRelease[] = [
       {
         title: "Chocolatey problems that repair themselves",
         body: "One damaged package file in Chocolatey used to stop every install and update on a device. The agent now repairs it, and checks that Chocolatey works before it removes an old version. When an installer fails, the job says why. Needs agent 0.1.49.",
+      },
+      {
+        title: "Chocolatey through a proxy",
+        body: "For devices that reach the internet only through a proxy, a policy can set its address and port under Third-party updates. Chocolatey then uses it for every install and update. A proxy that asks for a user name and password does not work. Needs agent 0.1.50.",
+        to: "/policies",
+        link: "Open Policies",
+        admin: true,
       },
       {
         title: "Decide when failed updates pause an agent rollout",

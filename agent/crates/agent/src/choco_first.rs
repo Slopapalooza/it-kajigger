@@ -433,6 +433,17 @@ mod tests {
             check_free(&d.target).map_err(|e| e.to_string())?;
             let installer = async {
                 std::fs::create_dir_all(&work).expect("work folder");
+                if n == 0 {
+                    // The download of the first job lasts until the other one has come and waits for it, however
+                    // busy the PC is. When none ever waits, it goes on, and the test sees that in what the other
+                    // job returns.
+                    let other_waits = async {
+                        while !d.root.join("waits").exists() {
+                            tokio::time::sleep(LOOK_EVERY).await;
+                        }
+                    };
+                    let _ = tokio::time::timeout(Duration::from_secs(10), other_waits).await;
+                }
                 tokio::time::sleep(STEP * 2).await;
                 if !download_works {
                     return 1;
@@ -453,25 +464,38 @@ mod tests {
             }
         };
         let waited = std::cell::Cell::new(false);
-        let found = find_or_install(locate, install, || waited.set(true)).await;
+        let waits = || {
+            waited.set(true);
+            std::fs::write(d.root.join("waits"), b"").expect("mark");
+        };
+        let found = find_or_install(locate, install, waits).await;
         (found, waited.get())
     }
 
+    /// Only one job in the whole agent looks for Chocolatey, and all tests are one agent: the first job of one device
+    /// would wait for a job of the other. So the tests with two jobs take turns.
+    static ONE_DEVICE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// Runs jobs on threads of their own, so they really work at the same time; the second starts a moment later, when
-    /// the first has made the folder and its installer is still downloading.
+    /// the installer of the first has begun, and that installer downloads until the second waits for it.
     fn side_by_side(d: &Device, first_works: bool) -> [(Result<Option<PathBuf>, String>, bool); 2] {
+        let _turn = ONE_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+        let first_began = work_folder(&d.temp.join("0"));
         let on_a_thread = |n: usize, works: bool| {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .expect("runtime");
             runtime.block_on(async {
-                if n > 0 {
-                    while !exists(&d.target) {
-                        tokio::time::sleep(Duration::from_millis(1)).await;
+                let at_its_time = async {
+                    if n > 0 {
+                        while !exists(&first_began) {
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
                     }
-                }
-                tokio::time::timeout(Duration::from_secs(30), job(d, n, works))
+                    job(d, n, works).await
+                };
+                tokio::time::timeout(Duration::from_secs(30), at_its_time)
                     .await
                     .expect("no job waits forever")
             })

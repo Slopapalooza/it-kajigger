@@ -293,7 +293,7 @@ bin, and removing user profiles: `files.scan`, `files.scan_status`, `files.scan_
 way for an agent that did not announce it.
 `ghost_files_saved` (agent 0.1.49 and later) means the device keeps its finished disk space scans: `files.scan_open`,
 `saved` in `files.scan_status`, and the nightly scan (`disk_scan` in the policy, section 11.4).
-`ghost_files_create` (later than agent 0.1.49) adds `files.create_folder`, which the server refuses the same way for an
+`ghost_files_create` (agent 0.1.50 and later) adds `files.create_folder`, which the server refuses the same way for an
 agent that did not announce it. A new, empty file is a `files.upload` of 0 bytes, which every agent with the panel takes.
 `software_replace` (agent 0.1.34 and later) means the agent runs the `software_replace` job (section 3); the server
 creates that job only for an agent that announced it, or, while the device is offline, whose last reported version is

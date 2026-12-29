@@ -783,6 +783,39 @@ impl Scan {
 
 static SCANS: Mutex<Vec<Arc<Scan>>> = Mutex::new(Vec::new());
 
+/// The threads that work on scans, for [`wait_for_threads`].
+#[cfg(test)]
+static THREADS: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+
+/// Starts a thread that works on a scan: one that reads it, saves it again, or takes changes in.
+fn in_background(name: &str, work: impl FnOnce() + Send + 'static) -> io::Result<()> {
+    let thread = std::thread::Builder::new().name(name.into()).spawn(work)?;
+    #[cfg(test)]
+    lock(&THREADS).push(thread);
+    #[cfg(not(test))]
+    drop(thread);
+    Ok(())
+}
+
+/// Waits until the threads of all scans so far have ended, and says whether they did within `limit`. The agent never
+/// waits for them: a scan that changed is saved again a moment later, also when its workspace has closed by then. A
+/// test does, because the next one names another folder for the saved scans, and that scan would be saved there.
+#[cfg(test)]
+pub fn wait_for_threads(limit: Duration) -> bool {
+    let began = Instant::now();
+    loop {
+        let left = {
+            let mut threads = lock(&THREADS);
+            threads.retain(|t| !t.is_finished());
+            threads.len()
+        };
+        if left == 0 || began.elapsed() > limit {
+            return left == 0;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// Drops the scans `gone` picks; their threads stop within a moment.
 fn drop_scans(all: &mut Vec<Arc<Scan>>, gone: impl Fn(&Scan) -> bool) {
     all.retain(|s| {
@@ -831,7 +864,7 @@ fn begin(workspace_id: i64, generation: u64, path: &LocalPath) -> Result<Arc<Sca
     });
     enter(&scan)?;
     let worker = scan.clone();
-    let started = std::thread::Builder::new().name("disk-space".into()).spawn(move || {
+    let started = in_background("disk-space", move || {
         if nightly {
             // SAFETY: changes how this thread, which ends with the scan, is given the processor and the disks.
             unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
@@ -1034,7 +1067,7 @@ fn save_later(scan: &Arc<Scan>) {
         }
     }
     let worker = scan.clone();
-    let started = std::thread::Builder::new().name("disk-space-save".into()).spawn(move || loop {
+    let started = in_background("disk-space-save", move || loop {
         std::thread::sleep(SAVE_AFTER);
         {
             let mut st = worker.state();
@@ -1066,22 +1099,20 @@ fn settle_later(scan: &Arc<Scan>) {
         }
     }
     let worker = scan.clone();
-    let started = std::thread::Builder::new()
-        .name("disk-space-settle".into())
-        .spawn(move || loop {
-            {
-                // In short turns, so that a change that comes meanwhile gets its own.
-                let _reading = lock(&worker.reading);
-                let change = worker.state().changes.pop_front();
-                if let Some(c) = change {
-                    worker.take_in(&c);
-                } else if worker.settle(WORK) {
-                    worker.state().settling = false;
-                    return;
-                }
+    let started = in_background("disk-space-settle", move || loop {
+        {
+            // In short turns, so that a change that comes meanwhile gets its own.
+            let _reading = lock(&worker.reading);
+            let change = worker.state().changes.pop_front();
+            if let Some(c) = change {
+                worker.take_in(&c);
+            } else if worker.settle(WORK) {
+                worker.state().settling = false;
+                return;
             }
-            std::thread::sleep(PAUSE);
-        });
+        }
+        std::thread::sleep(PAUSE);
+    });
     if let Err(e) = started {
         log::warn!(target: "ghost", "a disk space scan does not have all changes: {e}");
         let mut st = scan.state();
