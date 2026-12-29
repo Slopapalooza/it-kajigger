@@ -703,6 +703,48 @@ pub fn file_owner_sid(path: &Path) -> io::Result<String> {
     }
 }
 
+/// Makes the account this process runs as the owner of a test's file or folder. Windows does that by itself for
+/// what an ordinary account makes. What an elevated administrator makes belongs to the Administrators group
+/// instead, so a test about an account's own files has none there unless it asks for them.
+#[cfg(test)]
+pub fn make_own(path: &Path) -> io::Result<()> {
+    let path_w = wide(path);
+    // SAFETY: plain CreateFileW call with a NUL-terminated path; the handle is closed by `Handle`.
+    let handle = Handle(unsafe {
+        CreateFileW(
+            path_w.as_ptr(),
+            READ_CONTROL | WRITE_OWNER | READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            null_mut(),
+        )
+    });
+    if !handle.is_valid() {
+        return Err(io::Error::last_os_error());
+    }
+    let user = token_user(process_token()?.raw())?;
+    // SAFETY: `user` holds a TOKEN_USER whose SID points into the same buffer, which outlives the call. An account
+    // may always name itself as the owner.
+    let status = unsafe {
+        SetSecurityInfo(
+            handle.raw(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            (*(user.as_ptr() as *const TOKEN_USER)).User.Sid,
+            null_mut(),
+            null(),
+            null(),
+        )
+    };
+    if status == ERROR_SUCCESS {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(status as i32))
+    }
+}
+
 /// Makes a file readable (and optionally deletable) by one user in addition to
 /// SYSTEM and Administrators.
 pub fn grant_file_to_sid(path: &Path, sid: &str, allow_delete: bool) -> io::Result<()> {
@@ -2265,6 +2307,7 @@ mod tests {
         let dir = scratch_dir("owner");
         let path = dir.join("python.exe");
         std::fs::write(&path, b"MZ").expect("write");
+        make_own(&path).expect("owner");
         let me = process_token().and_then(|t| token_user_sid(t.raw())).expect("own sid");
         let protect = |extra: &str| {
             let sddl = format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{me}){extra}");
@@ -2286,10 +2329,16 @@ mod tests {
         let who = untrusted_writer(&file, FILE_CHANGES, &mut |_| true).expect("acl");
         assert!(who.is_some_and(|who| who.contains("Users")));
         drop(file);
-        let file = protect("(A;;FA;;;LA)");
+        // The other administrator is the built-in Administrator. Where the tests run as that account, it is an
+        // account made up in the same domain instead: a rule need not name an account that exists.
+        let (other, ending) = match me.strip_suffix("-500") {
+            Some(domain) => (format!("{domain}-424242"), "-424242"),
+            None => ("LA".to_string(), "-500"),
+        };
+        let file = protect(&format!("(A;;FA;;;{other})"));
         let who = untrusted_writer(&file, FILE_CHANGES, &mut |_| true).expect("acl");
         assert!(
-            who.is_some_and(|who| who.ends_with("-500")),
+            who.is_some_and(|who| who.ends_with(ending)),
             "only the owner's own rules pass"
         );
         drop(file);
@@ -2488,17 +2537,22 @@ mod tests {
                 &own,
             ];
             icacls(&dir, &closed);
+            // Every entry belongs to the test's account, also where that account is an elevated administrator.
             std::fs::create_dir(dir.join("helpers")).expect("mkdir");
+            make_own(&dir.join("helpers")).expect("owner");
             std::fs::write(dir.join("LICENSE.txt"), b"x").expect("write");
+            make_own(&dir.join("LICENSE.txt")).expect("owner");
             let before = check_folder_entries(&dir);
             assert_eq!(before.is_ok(), owner_passes, "{before:?}");
 
             let item = dir.join(planted);
             if planted.contains('.') {
                 std::fs::write(&item, b"x").expect("write");
+                make_own(&item).expect("owner");
                 icacls(&item, &["/grant", "*S-1-5-32-545:M"]);
             } else {
                 std::fs::create_dir(&item).expect("mkdir");
+                make_own(&item).expect("owner");
                 icacls(&item, &["/grant", "*S-1-5-32-545:(OI)(CI)M"]);
             }
             let err = check_folder_entries(&dir).expect_err("an item every user may change");

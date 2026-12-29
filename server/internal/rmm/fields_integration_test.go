@@ -53,8 +53,8 @@ func TestMain(m *testing.M) {
 }
 
 func TestCustomFields(t *testing.T) {
-	if !strings.Contains(testApp.Cfg.DatabaseURL, "kajigger_features") {
-		t.Skip("set KAJIGGER_DATABASE_URL to the kajigger_features database")
+	if !strings.Contains(testApp.Cfg.DatabaseURL, "kajigger_features") && !strings.Contains(testApp.Cfg.DatabaseURL, "/kajigger_cr_") {
+		t.Skip("set KAJIGGER_DATABASE_URL to the kajigger_features database or a kajigger_cr_* copy")
 	}
 	ctx := context.Background()
 	a := testApp

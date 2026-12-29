@@ -13,13 +13,15 @@ use serde_json::Value;
 use crate::defender::silence::Answer;
 
 /// Options that change how a collector works.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Options {
     /// Ask the update service for new updates. When false the patch scan
     /// reads only what Windows Update already knows on this machine.
     pub online_patch_scan: bool,
     /// Ask Chocolatey for third-party updates in the patch scan.
     pub third_party: bool,
+    /// The proxy it goes through for that.
+    pub choco_proxy: Option<crate::choco_proxy::Proxy>,
     /// Include BitLocker recovery passwords in the `encryption` section.
     pub escrow_recovery_keys: bool,
     /// Outside safe mode, damaged package files of Chocolatey are put right on the way: it lists nothing until then.
@@ -31,6 +33,7 @@ impl Default for Options {
         Options {
             online_patch_scan: true,
             third_party: true,
+            choco_proxy: None,
             escrow_recovery_keys: false,
             safe: crate::safety::SafeMode::new(true),
         }
@@ -47,7 +50,10 @@ pub async fn collect(section: Section, options: Options) -> Result<Value> {
         Section::Library => anyhow::bail!("the library section is reported by the running agent"),
         Section::Configurations => anyhow::bail!("the configurations section is reported by the running agent"),
         Section::Software => software::collect(options.safe).await,
-        Section::Patches => crate::updates::scan(options.online_patch_scan, options.third_party, options.safe).await,
+        Section::Patches => {
+            let proxy = options.choco_proxy.as_ref();
+            crate::updates::scan(options.online_patch_scan, options.third_party, proxy, options.safe).await
+        }
         // The running agent does not come this way: it may hold the report back (see `Core::antivirus_report`).
         Section::Antivirus => Ok(match crate::defender::ask_antivirus().await? {
             Answer::Report(report) | Answer::Off(report) | Answer::Silent { report, .. } => report,

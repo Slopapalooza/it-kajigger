@@ -964,6 +964,13 @@ func TestIntegrationJIT(t *testing.T) {
 		t.Fatalf("an unmarked revision without a binding was bound")
 	}
 	ruleNum := int64(rule["id"].(float64))
+	// A new database has no catalog item yet (this test saves its own further down), so it gets one here.
+	var itemCount int
+	must(a.DB.QueryRow(ctx, `select count(*) from jit_catalog_items`).Scan(&itemCount))
+	if itemCount == 0 {
+		_, xerr = a.DB.Exec(ctx, `insert into jit_catalog_items(kind, title, adapter) values('task', 'Flush the DNS cache', 'network.flush_dns')`)
+		must(xerr)
+	}
 	var anyItem string
 	must(a.DB.QueryRow(ctx, `select 'c-' || id from jit_catalog_items order by id limit 1`).Scan(&anyItem))
 	setPublished := func(set string, args ...any) {

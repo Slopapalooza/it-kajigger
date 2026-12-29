@@ -693,7 +693,8 @@ fn moves_within_a_drive_are_renames_into_the_other_folder() {
 /// The device holds only a few scans, so these tests take turns.
 static SCANNING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Workspaces of these tests; their scans go when a test ends, also when it fails.
+/// Workspaces of these tests; their scans go when a test ends, also when it fails, and so do the threads that still
+/// work on them.
 struct Scans(&'static [i64], #[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
 
 impl Scans {
@@ -712,7 +713,13 @@ impl Scans {
 impl Drop for Scans {
     fn drop(&mut self) {
         self.0.iter().for_each(|w| win::scan::end_workspace(*w));
+        // A scan that changed is saved again a moment later, whether it was ended or not. That has to be over before
+        // the next test names its folder for the saved scans, or the scan is saved there.
+        let ended = win::scan::wait_for_threads(std::time::Duration::from_secs(60));
         win::scan::saved::forget();
+        if !ended && !std::thread::panicking() {
+            panic!("threads of this test's scans are still at work");
+        }
     }
 }
 
@@ -868,6 +875,12 @@ fn saved_when(ready: impl Fn(&[Value]) -> bool) -> Vec<Value> {
     panic!("the saved scans did not get there: {}", win::scan::status(0)["saved"]);
 }
 
+/// Waits until the scans that changed are saved again: when nothing works on a scan anymore.
+fn saved_again() {
+    let ended = win::scan::wait_for_threads(std::time::Duration::from_secs(30));
+    assert!(ended, "a scan is still at work");
+}
+
 /// Waits until everything that changed is in the workspace's scan.
 fn settled(workspace: i64) -> Value {
     for _ in 0..1000 {
@@ -927,10 +940,16 @@ fn a_finished_scan_outlives_its_workspace() {
     assert_eq!(o["hard_links"]["files"], 1);
 
     // What is deleted now is taken in, and the file follows: also for the name that counted a file with two.
+    let file = store.path("saved").join(&files_in(&store)[0]);
+    let first = std::fs::read(&file).unwrap();
     std::fs::remove_file(s.path(r"a\f1.bin")).unwrap();
     win::scan::changed(&[], &s.local(r"a\f1.bin"));
     let now = settled(7302);
     assert_eq!((&now["usage"]["files"], &now["hard_links"]["files"]), (&json!(2), &json!(0)));
+    // The file counts under its other name now, so the numbers of the saved scan are the same as before, and do not
+    // say when it was saved again.
+    saved_again();
+    assert_ne!(std::fs::read(&file).unwrap(), first, "the file was written again");
     let saved = saved_when(|s| s[0]["usage"] == now["usage"]);
     assert_eq!(saved[0]["finished_at"], v["finished_at"], "it is still the scan from then");
     win::scan::end_workspace(7302);

@@ -184,6 +184,8 @@ type PolicyConfig struct {
 		Mode     string   `json:"mode"` // all | managed | manual
 		Schedule Schedule `json:"schedule"`
 		Exclude  []string `json:"exclude"`
+		// Proxy is for every Chocolatey run on the device, also while Enabled is off (choco_proxy.go).
+		Proxy ChocoProxy `json:"proxy"`
 	} `json:"third_party"`
 	Patching struct {
 		Enabled         bool              `json:"enabled"`
@@ -546,6 +548,9 @@ func (m *module) buildEffective(ctx context.Context, id int64, name string, merg
 	}
 	if scan := ep.Cfg.Ghost.scanSection(); scan != nil {
 		ac["disk_scan"] = scan
+	}
+	if choco := ep.Cfg.ThirdParty.Proxy.chocolateySection(); choco != nil {
+		ac["chocolatey"] = choco
 	}
 	ep.AgentCfg = ac
 	ep.AgentVer = agentConfigVersion(ac)

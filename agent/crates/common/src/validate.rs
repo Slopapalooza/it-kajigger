@@ -40,6 +40,20 @@ pub fn is_valid_package_params(s: &str) -> bool {
     s.len() <= 1024 && !s.chars().any(|c| c.is_control() || c == '"')
 }
 
+/// A DNS host name (letters, digits, and dashes between dots, at most 253 characters) or an IP address, and nothing else:
+/// no scheme, port, or user name. A name that ends in a number is a mistyped address (`10.0.0.300`).
+pub fn is_valid_host(s: &str) -> bool {
+    let label = |l: &str| {
+        (1..=63).contains(&l.len())
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    let number = |l: &str| l.bytes().all(|b| b.is_ascii_digit());
+    s.parse::<std::net::IpAddr>().is_ok()
+        || s.len() <= 253 && s.split('.').all(label) && !s.rsplit('.').next().is_some_and(number)
+}
+
 /// Windows service key name.
 pub fn is_valid_service_name(s: &str) -> bool {
     if s.is_empty() || s.len() > 256 {

@@ -293,7 +293,7 @@ bin, and removing user profiles: `files.scan`, `files.scan_status`, `files.scan_
 way for an agent that did not announce it.
 `ghost_files_saved` (agent 0.1.49 and later) means the device keeps its finished disk space scans: `files.scan_open`,
 `saved` in `files.scan_status`, and the nightly scan (`disk_scan` in the policy, section 11.4).
-`ghost_files_create` (later than agent 0.1.49) adds `files.create_folder`, which the server refuses the same way for an
+`ghost_files_create` (agent 0.1.50 and later) adds `files.create_folder`, which the server refuses the same way for an
 agent that did not announce it. A new, empty file is a `files.upload` of 0 bytes, which every agent with the panel takes.
 `software_replace` (agent 0.1.34 and later) means the agent runs the `software_replace` job (section 3); the server
 creates that job only for an agent that announced it, or, while the device is offline, whose last reported version is
@@ -1248,7 +1248,8 @@ are ignored; `agent.trust_signing_certificate` (section 10) and `antivirus.on_th
   "disk_scan": { ...section 11.4, "The nightly scan", present only while it is on... },
   "jit": { ...section 14.1, present only while the JIT admin module is on... },
   "library": { ...section 15.2... },
-  "configurations": { ...section 16.1... }
+  "configurations": { ...section 16.1... },
+  "chocolatey": { ...4.5, present only while a proxy is set... }
 }
 ```
 
@@ -1503,6 +1504,32 @@ The agent checks these once a minute and sends an `event` with `kind: "condition
   package scripts often use `$env:TEMP` unquoted. When the folder fails its check before a start, the data folder's
   private `tmp` is used instead. Scripts run as the signed-in user keep that user's own `TEMP`. The folder is exempted
   from the Defender prevalence rule like the agent's other folders, and removed when the agent is uninstalled.
+
+### 4.5 The proxy for Chocolatey
+
+```json
+{ "chocolatey": { "proxy": { "address": "proxy.example.com", "port": 8080 } } }
+```
+
+The HTTP proxy Chocolatey uses on the device (agent 0.1.50 and later; earlier ones ignore the section). `address` is a
+host name or an IP address and nothing else, `port` is 1 to 65535. `docs/protocol-samples/policy-chocolatey-proxy.json` is
+a complete section; the tests of both sides read it. When the section is absent, or either value is not of that form, the
+agent does what it did before: Chocolatey uses the proxy set on the device, if there is one.
+
+- The agent adds `--proxy=http://<address>:<port>` to every Chocolatey command that may need the network: installs,
+  upgrades, uninstalls, replacements, `choco outdated`, and the licensed extension. Chocolatey then uses it for the package
+  sources and hands it to the package scripts, before a proxy in its own settings. A script that downloads without
+  Chocolatey's functions may ignore it. Chocolatey itself goes around a proxy for local addresses, such as a server name
+  without dots.
+- The first installation of Chocolatey goes through it too: the agent's download of the installer, and the installer's own
+  downloads (the environment variable `chocolateyProxyLocation`).
+- Nothing is written to Chocolatey's settings. A proxy someone set there stays as it is. When the policy's proxy
+  changes or goes away, that counts from the next Chocolatey command after the device got the policy.
+- When Chocolatey's output shows that the proxy was the problem, the job's error starts with the reason: `Chocolatey could
+  not reach the proxy <address>:<port>, set in this device's policy`, that its name could not be resolved, or that it asks
+  for a user name and password, which the agent does not have. `choco upgrade` ends with exit code 0 even when the proxy
+  kept it from every source; the agent fails the job then. A search for updates that failed this way is `incomplete` with
+  the same reason (section 2.3, `scans`). The server recognizes these errors by `, set in this device's policy`.
 
 ## 5. Safe mode
 
