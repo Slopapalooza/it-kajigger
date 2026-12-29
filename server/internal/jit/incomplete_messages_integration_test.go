@@ -118,3 +118,52 @@ func TestIntegrationIncompleteMessages(t *testing.T) {
 		t.Fatalf("the complete report left the lease %q", s)
 	}
 }
+
+// TestIntegrationExchangeNeverGoesBack: a lease report cannot take back a credential use the device reported before, so
+// a void after it does not give the approval's slot back.
+func TestIntegrationExchangeNeverGoesBack(t *testing.T) {
+	e := newLifeEnv(t, nil)
+	now := time.Now().UTC().Format(time.RFC3339)
+	attID, promptID := newUUID(), newUUID()
+	rs := find(e.up("request", e.nativeRequest("B1", attID, promptID, "displayed", "program", true)), "request_state")
+	if rs == nil || rs["state"] != "awaiting_approval" {
+		t.Fatalf("native request: %v", rs)
+	}
+	id := int64(rs["request_id"].(float64))
+	e.approve(id)
+	g := e.grant(e.up("attempt", e.nativeAttempt("B1", id, attID, promptID, "displayed")))
+	if g == nil {
+		t.Fatal("no grant")
+	}
+	uid := newUUID()
+	report := func(state string) {
+		e.up("lease", leaseBodyV2(map[string]any{"lease_id": uid, "grant_id": g["grant_id"], "local_id": "B1", "attempt_id": attID,
+			"kind": "native", "route": "native_uac", "exchange": map[string]any{"state": state, "prepared_at": now, "released_at": nil,
+				"authenticated_at": nil, "started_at": nil, "credential_closed_at": nil, "reason_code": nil}}))
+	}
+	conflicts := 0
+	for _, c := range []struct {
+		report, stored string
+		conflict       bool
+	}{
+		{"prepared", "prepared", false}, {"released", "released", false}, {"prepared", "released", true},
+		{"failed", "failed", false}, {"authenticated", "authenticated", false}, {"started", "started", false},
+		{"prepared", "started", true}, {"dropped", "started", true}, {"started", "started", false},
+	} {
+		report(c.report)
+		var stored string
+		e.must(e.a.DB.QueryRow(e.ctx, `select exchange->>'state' from jit_leases where device_id = $1 and lease_uid = $2`, e.deviceID, uid).Scan(&stored))
+		if c.conflict {
+			conflicts++
+		}
+		if stored != c.stored || e.events("native.exchange_conflict") != conflicts {
+			t.Fatalf("after a report of %s: stored %s (want %s), %d conflicts (want %d)", c.report, stored, c.stored,
+				e.events("native.exchange_conflict"), conflicts)
+		}
+	}
+	report("prepared")
+	e.up("grant_state", grantStateBody(g, "void", "credential_dropped"))
+	if st, _ := e.decisionOf(id); st != "spent" {
+		t.Fatalf("a void after a reported sign-in left the decision %s", st)
+	}
+}

@@ -380,6 +380,7 @@ const BROKER_WARNINGS = new Set(["native.first_process_unseen", "native.foreign_
 const nativeAudit = () => ([
   ["native.attempt", 118, { attempt_id: "a-118-1", state: "waiting", evidence_class: "displayed", prompt_kind: "program", verified: true }],
   ["native.attempt_conflict", 118, { attempt_id: "a-118-1" }],
+  ["native.exchange_conflict", 118, { lease_id: "l-118-1", state: "prepared", recorded: "started" }],
   ["native.attempt_malformed", null, { attempt_id: "a-0-1", why: "native.evidence_class" }],
   ["native.ungranted", 118, { attempt_id: "a-118-1" }],
   ["native.released", 115, { grant_id: "g-115", attempt_id: "a-115-1" }],
