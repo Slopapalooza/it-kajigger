@@ -250,6 +250,12 @@ func (m *module) updateUser(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	// Single sign-on finds an account that is not linked yet by its email, so changing one is account security too.
+	if e := strings.TrimSpace(deref(in.Email)); e != "" && !strings.EqualFold(e, before.Email) {
+		if err := noAPIKey(me); err != nil {
+			return err
+		}
+	}
 	tag, err := tx.Exec(r.Context(), `update users set
 			name = coalesce(nullif(trim($2), ''), name), email = coalesce(nullif(trim($3), ''), email), role_id = coalesce($4, role_id),
 			disabled = coalesce($5, disabled), password_hash = coalesce($6, password_hash),

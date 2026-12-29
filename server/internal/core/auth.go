@@ -479,7 +479,7 @@ func (m *module) changePassword(w http.ResponseWriter, r *http.Request) error {
 	if hash == nil {
 		return httpx.BadRequest("your account signs in with single sign-on and has no password; ask an administrator to set one")
 	}
-	if ok, err := auth.CheckPassword(r.Context(), *hash, in.Current); err != nil {
+	if ok, err := checkOwnPassword(r.Context(), u, *hash, in.Current); err != nil {
 		return err
 	} else if !ok {
 		return httpx.BadRequest("current password is incorrect")
@@ -522,6 +522,25 @@ func (m *module) changePassword(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
+// confirmLimiter counts wrong passwords given inside a session (changing the password or two-factor, making an API
+// key), so a stolen session cannot be used to guess the password. It is apart from the sign-in limiter: guesses here
+// never keep the technician from signing in.
+var confirmLimiter = &loginLimiter{fails: map[string][]time.Time{}}
+
+// checkOwnPassword checks a signed-in technician's password, limitPerIP wrong ones in limitWindow per account.
+func checkOwnPassword(ctx context.Context, u *auth.User, hash, password string) (bool, error) {
+	key, all := fmt.Sprintf("u%d|", u.ID), fmt.Sprintf("*|u%d", u.ID)
+	at, hit := confirmLimiter.take(key, all, false)
+	if hit != hitNone {
+		return false, &httpx.Error{Status: http.StatusTooManyRequests, Message: "too many wrong passwords; try again in a few minutes"}
+	}
+	ok, err := auth.CheckPassword(ctx, hash, password)
+	if ok || err != nil {
+		confirmLimiter.forgive(at, key, all)
+	}
+	return ok, err
+}
+
 // reauthWindow is how recent a single sign-on must be to stand in for a password (accounts without one).
 const reauthWindow = 10 * time.Minute
 
@@ -551,7 +570,7 @@ func (m *module) confirmIdentity(r *http.Request, u *auth.User, password, what s
 	if password == "" {
 		return wrong
 	}
-	if ok, err := auth.CheckPassword(r.Context(), *hash, password); err != nil {
+	if ok, err := checkOwnPassword(r.Context(), u, *hash, password); err != nil {
 		return err
 	} else if !ok {
 		return wrong
@@ -668,7 +687,7 @@ func (m *module) checkPassword(r *http.Request, u *auth.User, password string) e
 	if password == "" {
 		return &httpx.Error{Status: http.StatusForbidden, Code: "password_required", Message: "enter your current password to set up two-factor authentication"}
 	}
-	if ok, err := auth.CheckPassword(r.Context(), *hash, password); err != nil {
+	if ok, err := checkOwnPassword(r.Context(), u, *hash, password); err != nil {
 		return err
 	} else if !ok {
 		return &httpx.Error{Status: http.StatusForbidden, Code: "password_required", Message: "enter your current password to set up two-factor authentication"}
@@ -726,7 +745,7 @@ func (m *module) totpDisable(w http.ResponseWriter, r *http.Request) error {
 	if hash == nil {
 		return httpx.BadRequest("password is incorrect")
 	}
-	if ok, err := auth.CheckPassword(r.Context(), *hash, in.Password); err != nil {
+	if ok, err := checkOwnPassword(r.Context(), u, *hash, in.Password); err != nil {
 		return err
 	} else if !ok {
 		return httpx.BadRequest("password is incorrect")
