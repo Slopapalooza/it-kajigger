@@ -81,9 +81,17 @@ func (m *module) pollMailboxes(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return nil
 		}
-		if _, err := m.pollMailbox(ctx, mb); err != nil {
-			slog.Warn("mailbox check failed", "mailbox", mb.Name, "err", err)
-		}
+		func() {
+			// Attachments go into the data folder: an update waits for a mailbox being read, and the others wait for it.
+			done, on := m.a.Maint.Begin()
+			if on != nil {
+				return
+			}
+			defer done()
+			if _, err := m.pollMailbox(ctx, mb); err != nil {
+				slog.Warn("mailbox check failed", "mailbox", mb.Name, "err", err)
+			}
+		}()
 	}
 	return nil
 }

@@ -22,12 +22,22 @@ var allowedInMaintenance = map[string]bool{
 
 // MaintenanceGuard refuses changes while maintenance mode is on: every write anywhere (technician API, client
 // portal, payment and webhook endpoints, agent and remote access reports) and new agent sessions get 503 with
-// code "maintenance". Agents treat that as "try again later" and keep final job results until they reconnect.
+// code "maintenance". Agents treat that as "try again later" and keep final job results until they reconnect. Changes
+// it lets through are counted, so an update waits for those still running before it backs up (beginInstall).
 func MaintenanceGuard(a *app.App) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			info := a.Maint.Info()
-			if info == nil || allowed(r) {
+			if allowed(r) {
+				next.ServeHTTP(w, r)
+				return
+			}
+			done, info := a.Maint.Begin()
+			if info == nil {
+				if r.Method == http.MethodGet {
+					done() // an agent session lasts for days; maintenance mode closes it (rmm.MountAgent)
+				} else {
+					defer done()
+				}
 				next.ServeHTTP(w, r)
 				return
 			}

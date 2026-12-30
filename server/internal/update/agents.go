@@ -48,7 +48,13 @@ func (m *module) importAgentBuilds(ctx context.Context, rn *run) {
 	var lines []string
 	for _, b := range builds {
 		res := map[string]any{"component": b.Component, "version": b.Version, "os": b.OS, "arch": b.Arch, "asset": b.Asset}
+		// Counted, so that another update does not back up the data folder while this writes to it.
+		done, err := m.a.Maint.BeginAfter(ctx)
+		if err != nil {
+			return
+		}
 		out, err := m.importOne(ctx, by, rn, b, token)
+		done()
 		switch {
 		case err != nil:
 			res["error"] = err.Error()

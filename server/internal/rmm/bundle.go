@@ -26,6 +26,9 @@ import (
 // Registering never starts an agent rollout: a new agent build waits under Agent updates for a technician. The
 // admin access module and the ITKJ Remote module are offered as their newest published build, the same as after an
 // upload, so devices that have one of them turned on move to the new version.
+//
+// Registering waits while maintenance mode is on, and an update waits for the build being signed: the update's backup
+// must not see the files come and go (app.Maintenance.Settle).
 
 // bundleSettingKey lists the builds registered from a bundle ("component/version/os/arch"). A bundled build a
 // technician deleted is not registered again.
@@ -136,7 +139,12 @@ func (m *module) registerBundle(ctx context.Context) {
 	failed := 0
 	for _, b := range todo {
 		label := b.Component + " " + b.Version
-		err := m.registerBundled(ctx, by, dir, b)
+		finished, err := m.a.Maint.BeginAfter(ctx)
+		if err != nil {
+			return // the server is stopping; the next start continues
+		}
+		err = m.registerBundled(ctx, by, dir, b)
+		finished()
 		switch {
 		case errors.Is(err, errAlreadyRegistered):
 			lines = append(lines, label+" was already on this server")

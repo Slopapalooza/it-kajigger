@@ -27,7 +27,8 @@ type App struct {
 	DB    *pgxpool.Pool
 	Vault *vault.Vault
 	Auth  *auth.Service
-	// Maint is maintenance mode (maintenance.go). Modules check Maint.Active() before background work.
+	// Maint is maintenance mode (maintenance.go). Modules check Maint.Active() before background work, and use
+	// Maint.Begin for background work that writes or removes files in the data folder, so update backups wait for it.
 	Maint *Maintenance
 
 	// The operating mode (mode.go): MSP or single company.

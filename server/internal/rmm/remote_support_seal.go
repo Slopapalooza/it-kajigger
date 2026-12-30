@@ -94,8 +94,6 @@ func (m *module) resealSupport() {
 }
 
 func (m *module) resealSupportOnce(ctx context.Context) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
-	defer cancel()
 	s, err := m.loadRemoteSettings(ctx)
 	if err != nil {
 		slog.Warn("support: reseal", "err", err)
@@ -123,23 +121,35 @@ func (m *module) resealSupportOnce(ctx context.Context) {
 	rows.Close()
 	by := &auth.User{ID: 0, Name: "System", Role: "admin", Perms: map[string]bool{auth.Admin: true}, AllClients: true}
 	for _, b := range builds {
-		// The same path as "Sign again" (signRelease), with all its checks, in the System's name.
-		req, err := http.NewRequestWithContext(auth.WithUser(ctx, by), http.MethodPost, "/api/v1/rmm/agent-releases/"+strconv.FormatInt(b.id, 10)+"/sign", nil)
+		// Not while an update backs up: the new file replaces the old one (see bundle.go).
+		done, err := m.a.Maint.BeginAfter(ctx)
 		if err != nil {
 			return
 		}
-		rc := chi.NewRouteContext()
-		rc.URLParams.Add("id", strconv.FormatInt(b.id, 10))
-		req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rc))
-		req.RemoteAddr = "127.0.0.1:0"
-		rec := &captureWriter{header: http.Header{}, status: http.StatusOK}
-		if err := m.signRelease(rec, req); err != nil {
-			slog.Warn("support: reseal", "version", b.version, "err", err)
-			m.a.LogActivity(ctx, app.Activity{Kind: "remote.support", Severity: "error",
-				Message: fmt.Sprintf("ITKJ Remote Support %s could not be signed again with the support address %s, so the support page does not offer it: %v", b.version, want, err)})
-			continue
-		}
-		m.a.LogActivity(ctx, app.Activity{Kind: "remote.support", Severity: "info",
-			Message: fmt.Sprintf("ITKJ Remote Support %s was signed again with the support address %s.", b.version, want)})
+		m.resealSupportBuild(auth.WithUser(ctx, by), b.id, b.version, want)
+		done()
 	}
+}
+
+func (m *module) resealSupportBuild(ctx context.Context, id int64, version, want string) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
+	defer cancel()
+	// The same path as "Sign again" (signRelease), with all its checks, in the System's name.
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "/api/v1/rmm/agent-releases/"+strconv.FormatInt(id, 10)+"/sign", nil)
+	if err != nil {
+		return
+	}
+	rc := chi.NewRouteContext()
+	rc.URLParams.Add("id", strconv.FormatInt(id, 10))
+	req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rc))
+	req.RemoteAddr = "127.0.0.1:0"
+	rec := &captureWriter{header: http.Header{}, status: http.StatusOK}
+	if err := m.signRelease(rec, req); err != nil {
+		slog.Warn("support: reseal", "version", version, "err", err)
+		m.a.LogActivity(ctx, app.Activity{Kind: "remote.support", Severity: "error",
+			Message: fmt.Sprintf("ITKJ Remote Support %s could not be signed again with the support address %s, so the support page does not offer it: %v", version, want, err)})
+		return
+	}
+	m.a.LogActivity(ctx, app.Activity{Kind: "remote.support", Severity: "info",
+		Message: fmt.Sprintf("ITKJ Remote Support %s was signed again with the support address %s.", version, want)})
 }

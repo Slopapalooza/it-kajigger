@@ -135,6 +135,11 @@ func (m *module) loadAgentBuilds(ctx context.Context) ([]agentBuild, error) {
 // pruneOldBuilds deletes the agent builds (with their tray builds) that the keep_builds setting no longer keeps and
 // nothing needs, and returns their versions.
 func (m *module) pruneOldBuilds(ctx context.Context) []string {
+	done, on := m.a.Maint.Begin()
+	if on != nil {
+		return nil // the files may be going into a backup; the hourly pass deletes them later
+	}
+	defer done()
 	s, err := m.loadAgentUpdateSettings(ctx)
 	if err != nil {
 		slog.Error("agent update settings", "err", err)

@@ -32,6 +32,10 @@ const (
 	updateMaintenance = app.MaxMaintenance
 )
 
+// How long work that was running when maintenance mode began (signing a build, a slow upload) may take before the run
+// is given up. Well under staleTimeout: the updater reports nothing new while it waits for the install request.
+var settleTimeout = 5 * time.Minute
+
 var errNoRun = errors.New("no such update run")
 
 type run struct {
@@ -311,8 +315,7 @@ func (m *module) tick(ctx context.Context) {
 	case st.State == release.StatePrepared && rn.InstallAt == nil:
 		m.beginInstall(ctx, rn)
 	case time.Since(st.UpdatedAt) > staleTimeout && !touchedSystem(&st):
-		_ = release.WriteJSON(dir, release.RequestFile, release.Request{RunID: rn.ID, Phase: release.PhaseCancel,
-			Manifest: rn.Manifest, Signature: rn.Signature, RequestedBy: "System", RequestedAt: time.Now()}, 0o600)
+		m.cancelPrepared(rn)
 		m.finish(ctx, rn, release.StateFailed, "The updater stopped reporting before it changed anything. Nothing was changed; check the updater with docker compose logs updater.", &st)
 	}
 }
@@ -333,14 +336,19 @@ func touchedSystem(st *release.Status) bool {
 	return false
 }
 
+// cancelPrepared tells the updater to drop a run it has not started to install.
+func (m *module) cancelPrepared(rn *run) {
+	_ = release.WriteJSON(m.a.Cfg.UpdateDir, release.RequestFile, release.Request{RunID: rn.ID, Phase: release.PhaseCancel,
+		Manifest: rn.Manifest, Signature: rn.Signature, RequestedBy: "System", RequestedAt: time.Now()}, 0o600)
+}
+
 // beginInstall turns maintenance mode on and tells the updater to install (an update) or restore (a restore).
 func (m *module) beginInstall(ctx context.Context, rn *run) {
 	// An administrator started maintenance mode by hand while the run was being prepared: they are working on
 	// something, and the install would take their window over, restart the server under them, and end their
 	// maintenance mode when it finishes. Cancel the run instead; it can be started again afterwards.
 	if cur := m.a.Maint.Info(); manualWindow(cur, rn.ID) {
-		_ = release.WriteJSON(m.a.Cfg.UpdateDir, release.RequestFile, release.Request{RunID: rn.ID, Phase: release.PhaseCancel,
-			Manifest: rn.Manifest, Signature: rn.Signature, RequestedBy: "System", RequestedAt: time.Now()}, 0o600)
+		m.cancelPrepared(rn)
 		m.finish(ctx, rn, release.StateCanceled, "Maintenance mode was started by hand ("+cur.Reason+") while the "+runNoun(rn.Kind)+
 			" was being prepared, so it was canceled before it changed anything. Start it again when that maintenance has ended.", nil)
 		return
@@ -359,11 +367,26 @@ func (m *module) beginInstall(ctx context.Context, rn *run) {
 		slog.Error("start maintenance for update", "err", err)
 		return
 	}
-	// Give requests in flight and agent sessions a moment to finish before the backup starts.
+	// Give agent sessions a moment to close before the backup starts, then wait for the changes still being made. The
+	// backup copies the database first and the data folder after it, and fails on a file that disappears meanwhile (a
+	// build being signed has temporary files there). Worse, it would not notice a build file that a new signature
+	// replaced between the two copies: the database copy would name a file the archive does not have.
 	time.Sleep(3 * time.Second)
+	sctx, cancel := context.WithTimeout(ctx, settleTimeout)
+	err := m.a.Maint.Settle(sctx)
+	cancel()
+	if ctx.Err() != nil {
+		return // the server is stopping; the next start continues the run
+	}
+	if err != nil {
+		m.cancelPrepared(rn)
+		_, _ = m.a.Maint.End(ctx, rn.ID)
+		m.finish(ctx, rn, release.StateFailed, "The server was still changing files when the backup should have started (for example signing "+
+			"a Windows build, or taking an upload) and did not finish in time. Nothing was changed. Try again in a few minutes.", nil)
+		return
+	}
 	req := release.Request{RunID: rn.ID, Phase: release.PhaseInstall, Manifest: rn.Manifest, Signature: rn.Signature,
 		RequestedBy: rn.RequestedByName, RequestedAt: time.Now()}
-	var err error
 	if rn.Kind == release.RunUpdate {
 		var mf *release.Manifest
 		mf, err = release.Verify([]byte(rn.Manifest), rn.Signature, version.PublicKey())
