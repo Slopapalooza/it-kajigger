@@ -396,6 +396,8 @@ from a backup of a lost one instead, choose **Restore a backup** on that page: [
 4. Optional: set up remote access ([docs/remote-access.md](docs/remote-access.md), "Setting it up") and online
    payments and accounting (**Administration > Receivables** and **Accounting**).
 
+[docs/user-guide.md](docs/user-guide.md) covers the everyday work from there.
+
 A reverse proxy must allow WebSocket upgrades on `/agent/v1/ws`, pass `/remote/v1/` to the server when remote
 access is used, and keep `itkj-remote-viewer:` in `frame-src` if it sets its own Content-Security-Policy. A proxy on
 the same host that uses port 443 needs `KAJIGGER_HTTPS_PORT=127.0.0.1:8443` in `.env`, or the server cannot start.
@@ -447,6 +449,7 @@ software, or power state; use it on a machine you care about. More in [agent/REA
 
 | Document | What it covers |
 |---|---|
+| [docs/user-guide.md](docs/user-guide.md) | Everyday work: adding devices, updates, tickets, invoices, and the actions that can do damage |
 | [docs/agent-protocol.md](docs/agent-protocol.md) | Enrollment, the WebSocket protocol, job kinds, policy format, self-update, signing, Ghost Shell, SNMP relay |
 | [docs/api](docs/api) | REST API reference for PSA, billing, RMM, NetBox, reports, and server backups |
 | [docs/remote-access.md](docs/remote-access.md) | ITKJ Remote design, setup, code signing, and test results |
@@ -467,16 +470,8 @@ software, or power state; use it on a machine you care about. More in [agent/REA
 
 ## Contributing
 
-Issues and pull requests are welcome. Before opening a pull request:
-
-- Server: `go vet ./... && go build ./...` from `server/`. UI: `npm run build` from `web/`. Agent:
-  `cargo test --workspace` and `cargo clippy --all-targets` from `agent/`.
-- A change to the agent/server contract updates both sides and [docs/agent-protocol.md](docs/agent-protocol.md)
-  together.
-- Schema changes are new migration files in `server/internal/db/migrations`.
-- Code, comments, UI text, and docs use American English.
-
-Project conventions (packages, handlers, API shape, secrets handling) are summarized in [CLAUDE.md](CLAUDE.md).
+Bug reports, ideas, and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) says how to report a bug, how to
+send a change, and what a change needs. For a security problem, see [SECURITY.md](SECURITY.md) instead.
 
 ## License and attribution
 

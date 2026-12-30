@@ -20,6 +20,9 @@ maintainer included, so changes go through pull requests.
 
 The results are public, on the repository's Actions page. Commits have been signed since December 18, 2026.
 
+New features and changed behavior come with tests in the same pull request, and a bug fix comes with a test that fails
+without it. [CONTRIBUTING.md](../CONTRIBUTING.md) lists everything a change needs.
+
 ## What a person decides
 
 - What gets built, and how. Larger features start as a written plan, and the maintainer approves it before the code
