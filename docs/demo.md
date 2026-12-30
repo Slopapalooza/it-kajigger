@@ -37,8 +37,9 @@ a fictional MSP, Brightline IT, and its clients Summit Ridge Accounting, Harborv
   `src/demo/install.ts` before the first render. That file replaces `fetch` for `/api/v1/...` with the fake API.
   Because the import sits behind a build-time constant, the normal build (`npm run build`) contains no demo code or
   data. To check: `grep -rl "Brightline" ../server/web/dist` after `npm run build` finds nothing.
-- `SystemBanners.tsx` shows a slim banner saying that the data is fictional and nothing is saved. It also shows the
-  project's OpenSSF badges, the only thing the demo loads from another site (bestpractices.dev).
+- `SystemBanners.tsx` shows a slim banner saying that the data is fictional and nothing is saved. It links to the
+  security commitment in the README and shows the project's OpenSSF badges, the only thing the demo loads from another
+  site (bestpractices.dev).
 
 The workflow `.github/workflows/demo.yml` builds the demo on every push to `main` that touches `web/` and deploys it
 with the official Pages actions. Pages is set up in Settings > Pages: Source "GitHub Actions" and the custom domain

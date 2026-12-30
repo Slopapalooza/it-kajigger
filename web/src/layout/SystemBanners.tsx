@@ -32,9 +32,11 @@ export default function SystemBanners() {
 }
 
 const OPENSSF = "https://www.bestpractices.dev/projects/19083";
+const REPO = "https://github.com/Slopapalooza/it-kajigger";
 
 /** The demo build (docs/demo.md): says what this is, so nobody mistakes the sample data for a real company's, and
- * shows the project's OpenSSF badges. Their images come from bestpractices.dev, so they always show the current level. */
+ * shows the project's OpenSSF badges and a link to its security commitment in the README. The badge images come from
+ * bestpractices.dev, so they always show the current level. */
 function DemoBanner() {
   return (
     <div role="note" className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-brand-200 bg-brand-50 px-4 py-1.5 text-[13px] text-brand-900 print:hidden">
@@ -43,11 +45,12 @@ function DemoBanner() {
         <strong className="font-semibold">Demo:</strong> all data is fictional and runs in your browser.
         <span className="max-sm:hidden"> Changes last until you reload; remote control, scripts, payments, and email don't work here.</span>
       </span>
-      <span className="flex shrink-0 items-center gap-2 max-xl:order-last max-xl:basis-full sm:max-xl:pl-7">
+      <span className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 max-xl:order-last max-xl:basis-full sm:max-xl:pl-7">
         <a href={OPENSSF} target="_blank" rel="noreferrer"><img src={`${OPENSSF}/badge`} alt="OpenSSF Best Practices badge" referrerPolicy="no-referrer" className="h-4" /></a>
         <a href={`${OPENSSF}/baseline-1`} target="_blank" rel="noreferrer"><img src={`${OPENSSF}/baseline`} alt="OpenSSF Baseline badge" referrerPolicy="no-referrer" className="h-4" /></a>
+        <a href={`${REPO}#our-security-commitment`} target="_blank" rel="noreferrer" className="underline underline-offset-2 xl:ml-1">Our security commitment</a>
       </span>
-      <a href="https://github.com/Slopapalooza/it-kajigger" target="_blank" rel="noreferrer" className="shrink-0 font-semibold underline-offset-2 hover:underline">Get IT-Kajigger</a>
+      <a href={REPO} target="_blank" rel="noreferrer" className="shrink-0 font-semibold underline-offset-2 hover:underline">Get IT-Kajigger</a>
     </div>
   );
 }
