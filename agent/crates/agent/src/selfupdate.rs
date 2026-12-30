@@ -667,7 +667,7 @@ pub async fn ensure_tray_matches(core: Arc<Core>) {
     // An `update` message handled at the same time downloads to the same `<tray>.new`: the file
     // checked here could be replaced by a half-written one before it is swapped in. Whichever of
     // the two starts first has the files to itself; an update that arrives meanwhile is ignored and
-    // offered again by the server a few minutes later.
+    // offered again by the server an hour later, or when the agent connects again.
     let Some(_claim) = Updating::claim() else {
         log::info!(target: "update", "the tray helper check is skipped: an update is in progress");
         return;
@@ -828,8 +828,12 @@ struct Updating;
 
 impl Updating {
     /// `None` when another update holds it.
+    ///
+    /// `then`, not `then_some`: that one makes the value whether or not it is wanted, and dropping the unwanted one
+    /// clears the flag of the update that holds it. Up to agent 0.1.52 every third `update` message that arrived
+    /// during an update started a second one over the first one's files.
     fn claim() -> Option<Updating> {
-        (!UPDATING.swap(true, Ordering::SeqCst)).then_some(Updating)
+        (!UPDATING.swap(true, Ordering::SeqCst)).then(|| Updating)
     }
 }
 
@@ -960,7 +964,11 @@ mod tests {
     #[test]
     fn one_download_beside_the_binaries_at_a_time() {
         let first = Updating::claim().expect("free at first");
-        assert!(Updating::claim().is_none(), "held by the first");
+        // More than once: a refused claim must not let go of what the first one holds.
+        for _ in 0..3 {
+            assert!(Updating::claim().is_none(), "held by the first");
+            assert!(in_progress(), "a refused claim leaves the first in place");
+        }
         drop(first);
         let again = Updating::claim().expect("free once the first is done");
         drop(again);

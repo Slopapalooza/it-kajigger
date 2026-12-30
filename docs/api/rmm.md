@@ -1689,6 +1689,11 @@ minutes, then 1, 4, 12, and 24 hours; after five failures the server stops until
 without a rollout is only used for new installs, pinned policies, and "update now". Agents in safe mode are never
 offered updates. While an agent is replacing itself (up to five minutes after it reports `started`) new jobs wait.
 
+A device that was offered an update is offered nothing else for an hour, unless it reports a failure or connects again:
+it is downloading the build or waiting for running jobs. The same goes for every device while the server registers the
+builds that came with its own update, usually a few seconds. In both cases `agent_update.state` is `waiting` with the
+reason, and "update now" answers `offered: false` with it; the request is kept and acted on afterward.
+
 For two minutes after an update succeeded or was rolled back, nothing further is offered to that device, in any of
 the four cases; its `agent_update.state` is `waiting` with the reason, and "update now" answers `offered: false`
 with it. The server looks at the device again when the two minutes are over. The reason: the restart helper of
@@ -1789,7 +1794,7 @@ the same version again reuses it.
 `GET /rmm/devices/{id}` adds `agent_update`: `{current_version, newest_version, target_version, source, state, reason,
 requested, policy: {auto, pin_version, window}, last_attempt}`. `state` is `current` (nothing to do; `reason` may say
 why a newer build is not for this device yet), `pending` (will be offered at the next check or connect), `waiting`
-(for the window, a retry time, or an update in progress), `off` (automatic updates are off by policy), or `blocked`
+(for the window, a retry time, an answer to the last offer, or an update in progress), `off` (automatic updates are off by policy), or `blocked`
 (needs a person: the pinned or requested version is not published, or the update failed five times).
 
 Activity kinds: `agent.update_offered`, `agent.update_requested`, `agent.update_succeeded`, `agent.update_failed`,

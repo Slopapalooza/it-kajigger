@@ -21,8 +21,8 @@ use ring::signature::{RsaKeyPair, RSA_PKCS1_SHA256};
 use sha2::{Digest, Sha256};
 
 use super::decide::{
-    decide, Accepted, FileSignature, CERT_E_EXPIRED, CERT_E_UNTRUSTEDROOT, TRUSTED, TRUST_E_BAD_DIGEST,
-    TRUST_E_NOSIGNATURE, TRUST_E_SUBJECT_FORM_UNKNOWN,
+    decide, Accepted, FileSignature, CERT_E_EXPIRED, CERT_E_UNTRUSTEDROOT, CRYPT_E_FILE_ERROR, TRUSTED,
+    TRUST_E_BAD_DIGEST, TRUST_E_NOSIGNATURE, TRUST_E_SUBJECT_FORM_UNKNOWN,
 };
 use super::subject::SubjectName;
 use super::trust::TrustStore;
@@ -599,6 +599,35 @@ fn a_file_signed_with_the_pinned_certificate_is_accepted_though_windows_does_not
     );
     let err = decide(&signature, &[certificate_publisher(&other.der)]).expect_err("another certificate");
     assert!(err.contains("is not a publisher this server named"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A signed file that something still has open for writing, such as a second download to the same path: refused, and
+/// the reason says that the file could not be opened, not that its signer is unknown.
+#[test]
+fn a_file_open_for_writing_is_refused_as_one_windows_could_not_open() {
+    let dir = temp_dir();
+    let key = test_key();
+    let certificate = valid_certificate(&key, "Kajigger Test Signer");
+    let path = dir.join("signed.exe");
+    std::fs::write(&path, sign(&own_program(), &key, &certificate)).expect("write");
+    let publishers = [certificate_publisher(&certificate.der)];
+
+    let writer = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .expect("open for writing");
+    let busy = inspect(&path);
+    assert_eq!(busy.trust_result, CRYPT_E_FILE_ERROR, "0x{:08X}", busy.trust_result);
+    assert_eq!(busy.signer, None);
+    let reason = decide(&busy, &publishers).expect_err("a file that could not be read");
+    assert!(reason.starts_with("Windows could not open the file"), "{reason}");
+
+    drop(writer);
+    assert!(
+        decide(&inspect(&path), &publishers).is_ok(),
+        "accepted once nothing holds it"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

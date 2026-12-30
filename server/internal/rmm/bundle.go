@@ -134,6 +134,15 @@ func (m *module) registerBundle(ctx context.Context) {
 			Message: fmt.Sprintf("This server accepts only builds you sign yourself, so it did not register the %d Windows builds that come with it. Sign them (the GitHub release attaches them) and upload them under Administration › Agent updates and Remote access.", len(todo))})
 		return
 	}
+	// Every build registered has all connected devices considered for an update, and after an update of the server they
+	// connect in these same seconds. They wait until the last build is in, and are then considered once.
+	m.bundling.Store(true)
+	defer func() {
+		m.bundling.Store(false)
+		if ctx.Err() == nil {
+			m.offerUpdatesToAll()
+		}
+	}()
 	by := &auth.User{ID: 0, Name: "System", Role: "admin", Perms: map[string]bool{auth.Admin: true}, AllClients: true}
 	var lines []string
 	failed := 0

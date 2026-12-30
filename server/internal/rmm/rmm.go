@@ -6,6 +6,7 @@ import (
 	"context"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -36,6 +37,8 @@ type module struct {
 	sealer supportSealer
 	// bitlocker is what the sweep of bitlocker parts remembers between passes (configurations_bitlocker.go).
 	bitlocker bitlockerSweep
+	// bundling is true while the builds that came with the server are registered (bundle.go): no agent update is offered.
+	bundling atomic.Bool
 }
 
 var (

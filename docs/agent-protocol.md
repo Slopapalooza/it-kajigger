@@ -665,9 +665,18 @@ until no job is running, swaps its binaries, and restarts its service.
 The server decides when: on every connect, about every five minutes while the agent stays connected, and when a
 release, rollout, or policy changes, it works out the version the device should run (a technician's "update now",
 a version pinned by policy, or the newest release whose rollout includes the device, inside the policy's update
-window) and sends `update` if that differs from the version in `hello`. The same message may arrive again while an
-update is in progress; the agent handles one at a time and ignores the rest. The policy's `agent_update` section is
+window) and sends `update` if that differs from the version in `hello`. The policy's `agent_update` section is
 acted on by the server and is not part of the policy sent to agents.
+
+An offer stands for an hour on the connection it was sent on. Until then the server sends no other `update` on that
+connection, for this version or another, unless the agent reports that the update failed or was rolled back. A new
+connection is offered the update again. While the server registers the builds that came with its own update, it offers
+nothing; it considers every connected device once when the last build is in.
+
+The same message may still arrive again while an update is in progress; the agent must handle one at a time and ignore
+the rest. Agents before 0.1.53 ignore only every other repeat: the third `update` that arrives during an update starts a
+second one that writes to the same files, and one of the two then fails, for example with `the downloaded agent was
+refused: Windows could not tell who signed the file`. This is why the server holds repeats back.
 
 The agent decides whether it is safe, in this order:
 
@@ -753,8 +762,8 @@ ask for "the newest tray build", which is not always the version they are moving
 The server treats the version in `hello` as success, and an `agent_updated` event only when it names the version
 the connection said hello with (the event is durable, so one from a version that was rolled back can arrive late).
 It counts a `started` update as failed when the device has not reported the new version 20 minutes later (whether
-it is offline or back online on its old version without having said why), and an offer that was repeated 36 times
-without the device ever starting on it as failed too.
+it is offline or back online on its old version without having said why), and an update that was offered 36 times
+(when the device connects, then every hour) without the device ever starting on it as failed too.
 
 A device that could not download the build does not count toward the number of failed devices that pauses a rollout
 (`docs/api/rmm.md`, Pausing after failures). The server recognizes it by the `reason` of a `failed` event that no
