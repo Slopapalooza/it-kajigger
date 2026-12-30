@@ -24,6 +24,7 @@ import (
 	"kajigger/internal/auth"
 	"kajigger/internal/billing"
 	"kajigger/internal/branding"
+	"kajigger/internal/clientexport"
 	"kajigger/internal/config"
 	"kajigger/internal/core"
 	"kajigger/internal/db"
@@ -133,6 +134,7 @@ func run() error {
 		psa.Mount(api, priv, a)
 		billing.Mount(api, priv, a)
 		netbox.Mount(api, priv, a)
+		clientexport.Mount(priv, a)
 		rmm.Mount(api, priv, a)
 		jit.Mount(api, priv, a)
 		fields.Mount(priv, a)
@@ -182,6 +184,7 @@ func run() error {
 		rmm.StartWorkers(ctx, a)
 		jit.StartWorkers(ctx, a)
 		psa.StartWorkers(ctx, a)
+		clientexport.StartWorkers(ctx, a)
 		billing.StartWorkers(ctx, a)
 		accounting.StartWorkers(ctx, a)
 		update.StartWorkers(ctx, a)

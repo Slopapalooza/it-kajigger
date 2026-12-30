@@ -268,6 +268,7 @@ export default function ClientSettings() {
   const canWrite = useCan("clients.edit") && writable;
   const canPolicies = useCan("automation.edit") && writable;
   const canBilling = useCan("billing.edit") && canWrite;
+  const canExport = useCanEdit("clients.export");
   const isAdmin = useIsAdmin();
   const invalidate = useInvalidate();
   const { toast, confirm } = useFeedback();
@@ -352,7 +353,10 @@ export default function ClientSettings() {
           <div className="flex flex-wrap items-center justify-between gap-4 p-4">
             <div className="max-w-2xl">
               <div className="text-sm font-medium text-ink-900">Archive this client</div>
-              <p className="mt-0.5 text-[13px] text-ink-500">Hides the client and its records without deleting anything. You can restore it later.</p>
+              <p className="mt-0.5 text-[13px] text-ink-500">
+                Hides the client and its records without deleting anything. You can restore it later.
+                {canExport && <> Moving to another provider? <Link to={scope.to("/client-export")} className="text-brand-700 hover:underline">Make a client export</Link> first.</>}
+              </p>
             </div>
             <Button variant="danger" icon={Archive} onClick={archive}>Archive client</Button>
           </div>

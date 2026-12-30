@@ -62,6 +62,12 @@ type diskInfo struct {
 	id                 string // the file system, to tell folders on one disk from folders on two
 }
 
+// FreeBytes returns how much the server can still write to the file system that holds path.
+func FreeBytes(path string) (uint64, error) {
+	d, err := readDisk(path)
+	return d.avail, err
+}
+
 type cgroupInfo struct {
 	version     int
 	memoryUsed  uint64  // without page cache the kernel can drop

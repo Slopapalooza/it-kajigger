@@ -328,6 +328,7 @@ var auditTypes = map[string][]string{
 		"autopay_method", "purchase payment method", "work type"},
 	"docs.view":        {"contact", "vendor", "document", "file", "folder", "domain", "certificate", "software", "software_assignment"},
 	"credentials.view": {"credential"},
+	"clients.export":   {"client_export"},
 	"devices.view": {"device", "device group", "device_folder", "alert", "patch", "patch_rule", "policy", "script",
 		"scheduled task", "job", "backup_monitor", "backup_unmatched", "enrollment_token", "remote_session", "remote_guest_link",
 		"remote_support", "library_file", "recovery_key"},

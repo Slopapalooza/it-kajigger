@@ -78,6 +78,13 @@ export const WHATS_NEW: WhatsNewRelease[] = [
         admin: true,
       },
       {
+        title: "Hand a client over to another provider",
+        body: "Documentation › Client export makes one encrypted ZIP with a client's passwords as a KeePass vault, its documentation as Markdown, and its files. The page shows the keys that open both. The file and the keys are deleted after the days you choose, 30 at most. Give a role the Export clients permission to let technicians make one.",
+        to: "/client-export",
+        link: "Open Client export",
+        admin: true,
+      },
+      {
         title: "Decide when failed updates pause an agent rollout",
         body: "Agent updates now has a setting for how many failed devices pause a rollout, also for rollouts that start on their own, or to never pause one. It stays at 2 devices until you change it. Devices that could not download the update, for example because they could not reach the server, no longer count.",
         to: "/admin/agent-updates",

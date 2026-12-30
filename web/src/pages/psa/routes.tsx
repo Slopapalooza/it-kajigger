@@ -1,5 +1,7 @@
 import { Route } from "react-router";
+import { msp } from "@/components/MspOnly";
 import Certificates from "./Certificates";
+import ClientExport from "./ClientExport";
 import Contacts from "./Contacts";
 import Credentials from "./Credentials";
 import DocumentPage, { NewDocument } from "./Document";
@@ -35,6 +37,7 @@ export function psaRoutes() {
       <Route path="certificates" element={<Certificates />} />
       <Route path="licenses" element={<Licenses />} />
       <Route path="files" element={<Files />} />
+      <Route path="client-export" element={msp(<ClientExport />)} />
     </>
   );
 }

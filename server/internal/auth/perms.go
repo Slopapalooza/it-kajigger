@@ -28,6 +28,7 @@ var Permissions = []Permission{
 	{Key: "billing.edit", Group: "Billing", Label: "Manage billing", Help: "Create and send invoices and quotes, record payments and refunds, manage agreements and purchases.", Write: true},
 
 	{Key: "clients.edit", Group: "Clients", Label: "Manage clients", Help: "Create, edit, and archive clients, and give contacts access to the client portal. Creating clients needs access to all clients.", Write: true},
+	{Key: "clients.export", Group: "Clients", Label: "Export clients", Help: "Make and download an encrypted file with everything stored for a client, for its hand-off to another provider. It holds every password, recovery key, document, and file of the client, also those the role does not show otherwise. Every export and download is in the audit log.", Write: true},
 
 	{Key: "docs.view", Group: "Documentation", Label: "View documentation", Help: "Contacts, vendors, knowledge base, files, domains, certificates, and licenses."},
 	{Key: "docs.edit", Group: "Documentation", Label: "Edit documentation", Help: "Change those records.", Write: true},

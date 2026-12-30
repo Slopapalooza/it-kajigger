@@ -1129,7 +1129,7 @@ type KeyRow = {
   volume_type: string; protector_id: string; active: boolean; first_seen_at: string; last_seen_at: string;
 };
 const keyId = (seed: string) => guid(`protector:${seed}`).toUpperCase();
-const recoveryKeys: KeyRow[] = [];
+export const recoveryKeys: KeyRow[] = [];
 // The drive being encrypted has its key stored already: the agent sends it before encryption starts. The suspended
 // drive keeps the key it had.
 for (const d of devices.filter((x) => encrypted(x) || bitlockerState(x) === "encrypting" || bitlockerState(x) === "suspended")) {
