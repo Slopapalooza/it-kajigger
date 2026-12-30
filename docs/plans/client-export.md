@@ -1,7 +1,6 @@
 # Client export: design plan
 
-Date: 2026-12-29. Status: **built on branch `claude/client-export`; the choices in section 8 are open until it is
-merged**. Read against `main` at 680ccf00 (server 0.1.27 alphas).
+Date: 2026-12-29. Status: **built and merged, with the choices in section 8 as recommended there**. Read against `main` at 680ccf00 (server 0.1.27 alphas).
 
 ## 1. What it is
 

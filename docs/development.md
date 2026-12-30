@@ -32,7 +32,7 @@ The results are public, on the repository's Actions page. Commits have been sign
 
 - **No second person reviews the code.** Two reviews of the whole code, on December 18 and 22, 2026, were done by AI.
 - **No independent security assessment** has been done.
-- **Some features in alpha releases have not run on a real Windows device.** Alpha releases say so.
+- **Some features are released before they have run on a real Windows device.** The release notes say which.
 
 [threat-model.md](threat-model.md) says what an attacker could do, and [verify-a-release.md](verify-a-release.md) how
 to check that a release was built from this source.

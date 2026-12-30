@@ -68,7 +68,7 @@ gh attestation verify "oci://ghcr.io/slopapalooza/it-kajigger@$digest" \
 A Windows build, downloaded from the release page (the agent has its own version number):
 
 ```sh
-gh attestation verify itkj-agent-0.1.50-windows-x86_64.exe \
+gh attestation verify itkj-agent-0.1.51-windows-x86_64.exe \
   --repo Slopapalooza/it-kajigger \
   --signer-workflow Slopapalooza/it-kajigger/.github/workflows/release.yml \
   --source-ref "refs/tags/v$v"
