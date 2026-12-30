@@ -130,7 +130,8 @@ announces it on whatever page is open. Requests already waiting at load are not 
 
 `leaseFacts.ts` (lease facts), `publisherFacts.ts` (the publisher line's state), `eventFacts.ts` (the reported
 process name's label), `renewFacts.ts` (the renewal lengths the server can accept), `waitingFacts.ts` (which waiting
-requests are new) and `detailsFacts.ts` (whether a prompt's details were read) need no React. Their tests use Node's own runner (no test framework); from `web/`:
+requests are new), `detailsFacts.ts` (whether a prompt's details were read) and `decisionFacts.ts` (what the page says
+after a decision) need no React. Their tests use Node's own runner (no test framework); from `web/`:
 
 ```powershell
 node --test src/pages/jit/*.test.mjs

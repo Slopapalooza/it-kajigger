@@ -2253,7 +2253,8 @@ a found file, 6 hours for `not_found`, 5 minutes after an error. A token bucket 
   expiry, design 8.5) can. The server adds the digest to `hard_denies` in every device's policy bundle, so automatic
   local rules (D13) stop matching it too, and refuses to issue grants for it.
 - `review_at_malicious` [1] and `review_at_suspicious` [1]: below the deny threshold but at or above these, the
-  request is never approved automatically: it goes to support approval with the flag `reputation_flagged`.
+  request is never approved automatically: it goes to support approval with the flag `reputation_flagged`. A request
+  already waiting for user confirmation moves there too, and technicians are notified of it.
 - `revoke_on_detection` [true]: when a digest crosses the deny threshold while a lease is running it, the server
   revokes that lease with `urgent: true` and raises an alert.
 - `pending` and `unavailable` never block on their own; they are shown as missing evidence and follow the guardrail

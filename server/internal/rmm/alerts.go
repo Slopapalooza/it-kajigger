@@ -48,6 +48,14 @@ var severityOrder = []string{"none", "minor", "moderate", "major", "critical"}
 
 var severityRank = map[string]int{"none": 0, "minor": 1, "moderate": 2, "major": 3, "critical": 4}
 
+// knownSeverity returns s when it is one of the alert severities, else moderate.
+func knownSeverity(s string) string {
+	if _, ok := severityRank[s]; !ok {
+		return "moderate"
+	}
+	return s
+}
+
 // alertNotify sends the notification of a new alert; tests replace it to see what would be sent.
 var alertNotify = (*module).notify
 
@@ -55,9 +63,7 @@ var alertNotify = (*module).notify
 // maintenance mode or not approved. With Escalate, an open alert for the key that is less severe is replaced. It
 // returns true when a new alert was created.
 func (m *module) raiseAlert(ctx context.Context, in alertInput) bool {
-	if _, ok := severityRank[in.Severity]; !ok {
-		in.Severity = "moderate"
-	}
+	in.Severity = knownSeverity(in.Severity)
 	data := []byte("{}")
 	if in.Data != nil {
 		data, _ = json.Marshal(in.Data)

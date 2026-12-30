@@ -401,7 +401,7 @@ func (m *module) vtError(ctx context.Context, call vtCall) {
 			Message: "VirusTotal refused the API key. Admin access reputation lookups are off until it is replaced."})
 		m.notify(Notice{Severity: "major", Title: "VirusTotal API key refused",
 			Message: "VirusTotal refused the API key used for admin access reputation lookups. Replace it under Administration › Settings › VirusTotal.",
-			Link:    "/settings/virustotal"})
+			Link:    "/admin/settings?tab=virustotal"})
 	}
 }
 
@@ -441,14 +441,29 @@ func (m *module) applyReputation(ctx context.Context, sum string, r Reputation, 
 		slog.Warn("jit reputation evidence", "err", err)
 	}
 	if level == "review" {
-		// A user-confirmation request would be approved without a technician: send it to support approval.
+		// A user-confirmation request would be approved without a technician: send it to support approval, and tell the
+		// technicians. It leaves awaiting_confirmation here and nothing puts it back, so it is announced once.
+		type moved struct {
+			ID, DeviceID   int64
+			Display, Asker string
+		}
+		var list []moved
 		rows, err := m.a.DB.Query(ctx, `update jit_requests set state = 'awaiting_approval', version = version + 1, updated_at = now()
-			where sha256 = $1 and state = 'awaiting_confirmation' returning id`, sum)
+			where sha256 = $1 and state = 'awaiting_confirmation' returning id, device_id, display_name, requester_name`, sum)
 		if err == nil {
-			ids, _ := pgx.CollectRows(rows, pgx.RowTo[int64])
-			for _, id := range ids {
-				m.sendRequestState(ctx, id)
+			list, err = pgx.CollectRows(rows, pgx.RowToStructByPos[moved])
+		}
+		if err != nil {
+			slog.Warn("jit reputation: send requests to support approval", "err", err)
+		}
+		for _, x := range list {
+			m.sendRequestState(ctx, x.ID)
+			d, err := m.loadDevice(ctx, x.DeviceID)
+			if err != nil {
+				slog.Warn("jit reputation: announce a request", "request", x.ID, "err", err)
+				continue
 			}
+			m.announce(ctx, x.ID, d, x.Display, x.Asker, false)
 		}
 	}
 	if level != "deny" || prevLevel == "deny" {

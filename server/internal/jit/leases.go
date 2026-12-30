@@ -1003,7 +1003,7 @@ func (m *module) onLeaseNoRecord(ctx context.Context, u *upCtx, r leaseReport) e
 	}
 	m.resolveAlert(ctx, u.DeviceID, staleAlertKey(r.LeaseID), "The lease was closed without a device record")
 	m.resolveStaleLocalCap(ctx, u.DeviceID) // a lease under a taken-back local approval may have ended (review W1T3d4c3-N2)
-	m.notify(Notice{Severity: "warning", Title: "Admin access lease closed without a device record",
+	m.notify(Notice{Severity: "major", Title: "Admin access lease closed without a device record",
 		Message: fmt.Sprintf("%s reported that it has no record of admin access lease %s (its journal was probably removed). "+
 			"The lease is closed as unverified; check the device for a leftover temporary administrator.", nonEmpty(device, "A device"), r.LeaseID),
 		Device: device, ClientID: clientID, DeviceID: u.DeviceID, Link: link})

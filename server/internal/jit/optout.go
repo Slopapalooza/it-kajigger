@@ -468,7 +468,7 @@ func (m *module) onRetire(ctx context.Context, u *upCtx) error {
 	if len(leases) > 0 {
 		var device string
 		_ = m.a.DB.QueryRow(ctx, `select coalesce(display_name, hostname) from devices where id = $1`, u.DeviceID).Scan(&device)
-		m.notify(Notice{Severity: "warning", Title: "Admin access leases closed without verified cleanup",
+		m.notify(Notice{Severity: "major", Title: "Admin access leases closed without verified cleanup",
 			Message: fmt.Sprintf("The admin access module was removed from %s while the server still showed %d lease(s) open. They are closed as unverified; "+
 				"check the device for a leftover temporary administrator.", nonEmpty(device, "a device"), len(leases)),
 			Device: device, ClientID: u.ClientID, DeviceID: u.DeviceID, Link: fmt.Sprintf("/c/%d/jit/leases", u.ClientID)})

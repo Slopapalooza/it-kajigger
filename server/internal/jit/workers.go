@@ -474,7 +474,7 @@ func (m *module) upgradeBindings(ctx context.Context) error {
 		}
 		m.event(ctx, 0, deref(x.client), 0, kind, systemActor, data)
 		if kind == "rule.items_unbound" && x.state == "published" && bindingApplies(x.body) {
-			m.notify(Notice{Severity: "warning", Title: "An admin access rule is out of force until it is reviewed again",
+			m.notify(Notice{Severity: "moderate", Title: "An admin access rule is out of force until it is reviewed again",
 				Message: fmt.Sprintf("The %s rule %q names a catalog item that changed after the rule was reviewed, so it no longer approves anything. "+
 					"Review it again to put it back in force.", strings.ReplaceAll(x.body.Action, "_", " "), x.body.Name),
 				ClientID: deref(x.client), Link: fmt.Sprintf("/jit/rules/%d", x.rule)})

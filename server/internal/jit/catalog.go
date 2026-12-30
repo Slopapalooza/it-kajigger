@@ -793,7 +793,7 @@ func (m *module) itemChanged(r *http.Request, itemID string, clientID *int64, wh
 	for _, x := range rules {
 		m.event(ctx, 0, deref(x.client), 0, "rule.items_changed", techActor(auth.From(ctx)), map[string]any{"rule_id": x.id,
 			"revision": x.revision, "action": x.action, "item_id": itemID, "why": why})
-		m.notify(Notice{Severity: "warning", Title: "A catalog item named by an admin access rule changed",
+		m.notify(Notice{Severity: "moderate", Title: "A catalog item named by an admin access rule changed",
 			Message: fmt.Sprintf("Catalog item %s %s. The %s rule %q still applies to it: check that it still says what was meant.",
 				itemID, why, strings.ReplaceAll(x.action, "_", " "), x.name),
 			ClientID: deref(x.client), Link: fmt.Sprintf("/jit/rules/%d", x.id)})
@@ -902,7 +902,7 @@ func (m *module) reportGuards(r *http.Request, guards []itemGuard, itemID, why s
 		m.event(ctx, 0, deref(g.RuleClient), 0, "rule.items_changed", techActor(auth.From(ctx)), map[string]any{"rule_id": g.RuleID,
 			"action": g.Action, "item_id": g.ItemID, "changed_item_id": itemID, "why": why, "made": made})
 		if made {
-			m.notify(Notice{Severity: "warning", Title: "A catalog item named by an admin access rule changed",
+			m.notify(Notice{Severity: "moderate", Title: "A catalog item named by an admin access rule changed",
 				Message:  fmt.Sprintf("Catalog item %s %s, which %s names. Check that the rule still says what was meant.", itemID, why, g.describe()),
 				ClientID: deref(g.RuleClient), Link: fmt.Sprintf("/jit/rules/%d", g.RuleID)})
 		}
