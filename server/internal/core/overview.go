@@ -31,6 +31,8 @@ func (m *module) clientOverview(w http.ResponseWriter, r *http.Request) error {
 		(select count(*) from contacts where client_id = $1 and archived_at is null) as contacts,
 		(select count(*) from tickets where client_id = $1 and status not in ('resolved','closed')) as open_tickets,
 		(select count(*) from tickets where client_id = $1 and status not in ('resolved','closed') and assigned_to is null) as unassigned_tickets,
+		(select count(*) from tickets where client_id = $1 and status = 'new') as new_tickets,
+		(select count(*) from tickets where client_id = $1 and status not in ('resolved','closed') and due_at < now()) as overdue_tickets,
 		(select count(*) from credentials where client_id = $1 and archived_at is null) as credentials,
 		(select count(*) from documents where client_id = $1 and archived_at is null) as documents,
 		(select count(*) from domains where client_id = $1 and archived_at is null) as domains,
@@ -38,6 +40,7 @@ func (m *module) clientOverview(w http.ResponseWriter, r *http.Request) error {
 		(select count(*) from software where client_id = $1 and archived_at is null) as software,
 		(select count(*) from devices where client_id = $1 and approval = 'approved') as devices,
 		(select count(*) from devices where client_id = $1 and approval = 'approved' and online) as devices_online,
+		(select count(*) from devices where client_id = $1 and approval = 'approved' and role = 'server' and not online) as servers_offline,
 		(select count(*) from devices where client_id = $1 and approval = 'pending') as devices_pending,
 		(select count(*) from devices where client_id = $1 and approval = 'approved' and health = 'unhealthy') as devices_unhealthy,
 		(select count(*) from devices where client_id = $1 and approval = 'approved' and health = 'attention') as devices_attention,
@@ -86,12 +89,12 @@ func (m *module) clientOverview(w http.ResponseWriter, r *http.Request) error {
 	}
 	if !u.Can("devices.view") {
 		activity = []map[string]any{}
-		hide("devices", "devices_online", "devices_pending", "devices_unhealthy", "devices_attention", "devices_unknown", "devices_reboot_pending",
+		hide("devices", "devices_online", "servers_offline", "devices_pending", "devices_unhealthy", "devices_attention", "devices_unknown", "devices_reboot_pending",
 			"devices_isolated", "open_alerts", "active_threats", "patches_pending", "patches_failed")
 	}
 	if !u.Can("tickets.view") {
 		tickets = []map[string]any{}
-		hide("open_tickets", "unassigned_tickets")
+		hide("open_tickets", "unassigned_tickets", "new_tickets", "overdue_tickets")
 	}
 	if !u.Can("docs.view") {
 		hide("contacts", "documents", "domains", "certificates", "software")

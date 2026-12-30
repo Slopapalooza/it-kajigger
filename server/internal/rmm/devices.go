@@ -182,11 +182,8 @@ var deviceSorts = map[string]string{
 	"patches": "coalesce(" + jsonNumber("d.patch_summary", "pending") + ", 0) + coalesce(" + jsonNumber("d.patch_summary", "failed") + ", 0)",
 }
 
-// jsonNumber is a number in a jsonb object as float8, or null when it is missing or not a number. jsonb holds numbers that
-// float8 refuses, so one far too large or too close to zero is brought within bounds first.
-func jsonNumber(object, key string) string {
-	return "(case when jsonb_typeof(" + object + "->'" + key + "') = 'number' then round(least(greatest((" + object + "->>'" + key + "')::numeric, -1e30), 1e30), 20)::float8 end)"
-}
+// jsonNumber is devices.JSONNumber.
+func jsonNumber(object, key string) string { return devices.JSONNumber(object, key) }
 
 // GET /rmm/devices
 func (m *module) listDevices(w http.ResponseWriter, r *http.Request) error {

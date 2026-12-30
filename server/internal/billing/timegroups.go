@@ -45,6 +45,10 @@ type groupFilter struct {
 const unbilledEntries = `e.invoice_id is null and e.agreement_id is null and e.billable and coalesce(wt.billable, true) and (t.id is null or t.billable)
 	and coalesce(t.client_id, e.client_id) is not null`
 
+// UnbilledTimeSQL is unbilledEntries for the dashboard's Unbilled time card, over the same aliases: e time_entries, t its
+// ticket, wt its work type (both left joins).
+const UnbilledTimeSQL = unbilledEntries
+
 // unbilledGroups returns the unbilled time grouped into invoice lines, ordered by client, ticket number, and work type.
 func unbilledGroups(ctx context.Context, db dbtx, s Settings, f groupFilter) ([]timeGroup, error) {
 	lock := ""

@@ -18,6 +18,26 @@ export type WhatsNewRelease = { version: string; items: WhatsNewItem[] };
 
 export const WHATS_NEW: WhatsNewRelease[] = [
   {
+    version: "0.1.28",
+    items: [
+      {
+        title: "Arrange your dashboard",
+        body: "Customize on the dashboard moves, resizes, adds, and removes cards. The page of a client has its own layout, which counts for every client. Your layouts follow you to every browser you sign in with.",
+        to: "/",
+        link: "Open the dashboard",
+      },
+      {
+        title: "More cards to choose from",
+        body: "Among them: your own, late, and unassigned tickets, tickets opened and closed per day, your logged time, unbilled time, disks almost full, devices to approve, backup problems, agent versions, and a client's contacts.",
+      },
+      {
+        title: "Set the dashboard technicians start with",
+        body: "While you arrange a dashboard, the menu beside Reset to default makes your layout the default. Technicians who arranged their own keep it.",
+        admin: true,
+      },
+    ],
+  },
+  {
     version: "0.1.27",
     items: [
       {
