@@ -45,6 +45,7 @@ type Settings struct {
 	NativeUnidentified         wire.NativeUnidentified `json:"native_unidentified"`
 	NativeDisplayed            wire.NativeDisplayed    `json:"native_displayed"`
 	NativeAutoContinue         wire.NativeAutoContinue `json:"native_auto_continue"`
+	NativeOtherProviders       bool                    `json:"native_other_providers"`
 	PresenceLossCloseTechmodeS int                     `json:"presence_loss_close_techmode_s"` // 0 is off (D30)
 	PresenceLossCloseLoginS    int                     `json:"presence_loss_close_login_s"`    // 0 is off (D30)
 	// RouteOverrides turn a route off for a range of Windows builds (D26). The global and client lists add up: a

@@ -97,11 +97,12 @@ export function TextControl({ id, shown, long, short, maxLength, placeholder, on
     : <Input className={short ? "w-56" : "w-full max-w-xl"} {...common} />;
 }
 
-export function SwitchControl({ label, checked, disabled, onChange }: { label: string; checked: boolean; disabled?: boolean; onChange: (v: boolean) => void }) {
+/** `yesNo` for a label that says what is done ("Allow ..."), where On and Off would read two ways. */
+export function SwitchControl({ label, checked, disabled, yesNo, onChange }: { label: string; checked: boolean; disabled?: boolean; yesNo?: boolean; onChange: (v: boolean) => void }) {
   return (
     <span className="inline-flex w-[10.5rem] items-center">
       <Switch checked={checked} disabled={disabled} onChange={onChange}
-        label={<><span className="sr-only">{label}: </span><span className="text-[13px] text-ink-600">{checked ? "On" : "Off"}</span></>} />
+        label={<><span className="sr-only">{label}: </span><span className="text-[13px] text-ink-600">{yesNo ? (checked ? "Yes" : "No") : checked ? "On" : "Off"}</span></>} />
     </span>
   );
 }

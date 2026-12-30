@@ -3016,6 +3016,9 @@ not know either; what this section describes starts with 0.1.26 and is not relea
   registers nothing, and the broker reports the route `unsupported` with its reason. `install` also runs again when
   `native_uac` changes. Repair checks one more registration: the elevation provider must name the module's DLL while
   `native_uac` is true and the route is certified, and must be absent otherwise. The install state gains `NativeUac`.
+  From agent 0.1.52 the running broker also keeps `NativeUacReady` there: 1 while the route could be used if the
+  provider were registered. With `native_uac` true, the agent repairs when it is 1 and the provider is not registered,
+  so a setting that allows the route on a device takes effect without a new install (`docs/jit-admin.md` section 11.8).
 - **Remove** also needs the elevation provider registration gone.
 - **Inventory** section `jit` gains `elevation_provider`, whether the elevation provider is registered with Windows.
   Whether the route is certified is not in the inventory: the broker reports it in its own signed registration,

@@ -783,6 +783,42 @@ pub fn windows_component(path: &str, system32: &Path) -> bool {
     signer::is_windows_signer(&signature.state, signature.subject.as_deref())
 }
 
+/// Whether another product's sign-in add-on may run beside a released credential where the policy allows such add-ons
+/// (`native_other_providers`): a plain file on a fixed local drive, reached through no link, which only administrators
+/// can change (the file, its folder, and every folder above), with a signature Windows trusts. Returns the signer, or why
+/// not. Unlike [`windows_component`] it takes any signer and any protected folder.
+pub fn protected_component(path: &str) -> Result<String, String> {
+    let open = NoWaitOpen {
+        access: win::GENERIC_READ_RIGHT,
+        // A loaded DLL may be open elsewhere; the check reads a fact, it binds nothing.
+        share: win::SHARE_ALL,
+        folders: false,
+        as_itself: true,
+        patience: OPEN_PATIENCE,
+    };
+    let target = Path::new(path);
+    let file = win::open_without_waiting(target, open).map_err(|e| format!("it could not be opened: {e}"))?;
+    if !win::file_facts(&file).is_ok_and(|f| f.is_plain()) {
+        return Err("it is not a plain file".into());
+    }
+    let reasons = win::check_chain(target, win::FILE_CHANGES, false, Some(&file)).map_err(|e| e.to_string())?;
+    if !reasons.is_empty() {
+        return Err(format!(
+            "someone other than an administrator can change it ({})",
+            reasons.join(", ")
+        ));
+    }
+    let signature = authenticode::inspect(target, &file).evidence;
+    if signature.state != crate::wire::signature_state::TRUSTED {
+        return Err(format!("its signature is {}", signature.state));
+    }
+    Ok(signature
+        .subject
+        .as_deref()
+        .and_then(|s| signer::name_attribute(s, "CN"))
+        .unwrap_or_else(|| "an unnamed signer".into()))
+}
+
 /// Whether Defender can scan one file on demand here (`providers.scan.on_demand`).
 pub fn scan_on_demand() -> bool {
     defender::on_demand()
@@ -815,6 +851,27 @@ mod tests {
     use super::*;
 
     const LEASE: &str = "0b7e3c1a-2f4d-4e6a-9b8c-1d2e3f4a5b6c";
+
+    /// `native_other_providers`: a signed file only administrators can change passes, whoever signed it and wherever it
+    /// is; one that is missing, unsigned, a folder, or not on a local drive does not.
+    #[test]
+    fn another_products_add_on_must_be_signed_and_protected() {
+        let system32 = crate::sys::fs::system_dir();
+        let own = system32.join("authui.dll");
+        let signer = protected_component(&own.to_string_lossy()).expect("a Windows DLL");
+        assert!(signer.starts_with("Microsoft"), "{signer}");
+        let missing = system32.join("itkj-no-such-provider.dll");
+        assert!(protected_component(&missing.to_string_lossy()).is_err());
+        assert!(protected_component(&system32.to_string_lossy()).is_err(), "a folder");
+        for path in ["authui.dll", r"\\server\share\provider.dll", ""] {
+            assert!(protected_component(path).is_err(), "{path:?}");
+        }
+        let dir = crate::store::test_dir("add-on");
+        let unsigned = dir.join("provider.dll");
+        std::fs::write(&unsigned, b"MZ not signed").unwrap();
+        assert!(protected_component(&unsigned.to_string_lossy()).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn input<'a>(path: &'a str, staging_root: &'a Path) -> EvidenceInput<'a> {
         EvidenceInput {

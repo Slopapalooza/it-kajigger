@@ -2,10 +2,13 @@
 
 What each execution route of the JIT admin module can do on each Windows configuration, and the lab evidence behind
 it. The broker compiles in the certification table below and reports, per device, what it finds (`docs/jit-admin.md`
-D26 and section 12). A row changes only through a code change that cites lab evidence recorded here. The server keeps
-no copy of this table: it acts on what each broker reports.
+D26 and section 12). A row changes only through a code change, recorded here with its lab evidence or with the
+statement that there is none yet. The server keeps no copy of this table: it acts on what each broker reports.
 
-Current table revision (`matrix_rev`): `2026.12.1`. The native route is certified nowhere yet.
+Current table revision (`matrix_rev`): `2026.12.2`. **The native route is offered on the Windows releases below and
+acceptance tested on none of them.** The maintainer decided on 2026-12-30 to offer it before the end-to-end lab ran, on
+workgroup and domain-joined PCs, with a notice: such a device reports the route `certified` with `acceptance_tested`
+`false`, and the portal shows "Not acceptance tested yet" beside it. Until then the route was offered nowhere.
 
 ## 1. Certification table
 
@@ -14,8 +17,12 @@ Current table revision (`matrix_rev`): `2026.12.1`. The native route is certifie
 | `fixed_task` | Windows devices the module installs on | `certified` | 1 | The 0.1.25 build and its lab tests |
 | `managed_launch` | Windows devices the module installs on, except domain controllers and devices with Administrator protection (D18) | `certified` | 1 | The 0.1.25 build and its lab tests |
 | `technician_login` | As `managed_launch` | `certified` | 1 | The 0.1.25 build and its lab tests |
-| `native_uac` | First candidate (plan decision U14): Windows 11 25H2, workgroup, local accounts, a standard user's prompt on the secure desktop, console session | `unsupported` (`not_installed`) until certified; automatic rules `off` for good (rerun R2 failed; gate review C1 and its rerun ruling) | 1 | Prototype gates P0 to P3 passed on build 26200.7840; reruns R1 to R9 on build 26200.9974; gate review verdict "go, with conditions" (2026-12-08), unchanged by its rerun ruling. Pending: the end-to-end lab on the product (plan S2.7, WS8) |
+| `native_uac` | Windows 11 25H2 (build 26200); workgroup, domain-joined, or hybrid-joined; a standard user's prompt on the secure desktop, console session | `certified`, `acceptance_tested` `false`; automatic rules `off` for good (rerun R2 failed; gate review C1 and its rerun ruling) | 1 | Prototype gates P0 to P3 passed on build 26200.7840; reruns R1 to R9 on build 26200.9974, both in a workgroup with local accounts; gate review verdict "go, with conditions" (2026-12-08), unchanged by its rerun ruling. Pending: the end-to-end lab on the product (plan S2.7, WS8) |
+| `native_uac` | Windows 11 21H2 (22000), 22H2 (22621), 23H2 (22631), 24H2 (26100), and 26H2 (26300); Windows 10 21H2 (19044) and 22H2 (19045); otherwise as above | As above | 1 | None. The values of the 25H2 row are assumed. No technical reason against these releases is known |
 | `native_uac` | Everything else | `unsupported` | 1 | Not tested (section 3) |
+
+In this table and in the report, `certified` means that the server sends work for the route. Whether the acceptance
+tests ran is `acceptance_tested`, which only the native route reports.
 
 A device's own facts can still take a certified route away: the broker reports `unsupported` with a reason (for
 example `uac_setting` when UAC is off) or `off` (`policy`, `override`). The reasons are listed in `docs/jit-admin.md`
@@ -62,7 +69,11 @@ certify nothing.
   3. the prompt's close time measured with and without the opening, so that it is known whether the opening restarts
      Windows' count (not tested in the prototype).
 
-  Until all three are recorded, the opening is off on that row: the observer only reads, `observation` is
+  **Since `2026.12.2` the opening is on for every offered row although conditions 2 and 3 are not recorded** (the
+  maintainer's decision of 2026-12-30): without it nearly every prompt hides its path and is `unidentified`, which the
+  default settings deny, so the route would do nothing. What is not known until the lab records them: whether a
+  password typed in the moment the details open arrives intact (the user can type it again), and whether the opening
+  restarts Windows' two-minute count. On a row where the opening is off, the observer only reads, `observation` is
   `name_publisher`, and a prompt that hides its path is `unidentified` with `details_not_read` (`docs/jit-admin.md`
   delegation item 107), as is any prompt whose details the observer did not read, the opening's guard failing
   included. Opening details moves keyboard focus to
@@ -81,7 +92,7 @@ certify nothing.
   `0xC000010B`; it is normal and is not a failed sign-in. Rerun R3 measured what Windows logs for a typed password,
   with and without the provider (`docs/research/native-uac-prototype.md`).
 - **Checks from the security review's second round** (2026-12-08). The contract rests on these, and a row is
-  certified only once it records them:
+  acceptance tested only once it records them:
   1. The password option is unchanged (N1, D5): a wrong administrator password and then the right one on the
      password tile behave the same with the module on and off (same prefilled name, same error, the right password
      accepted). The provider never touches the serialized credential Windows hands it after a rejected password.
@@ -101,7 +112,7 @@ certify nothing.
 
 | Configuration | Prompt wait limit (gate P1t) | Observation (gate P3) | Continuation | Sign-in seen within (gate P6) | Credential closed at | Date, `matrix_rev`, evidence |
 | --- | --- | --- | --- | --- | --- | --- |
-| Windows 11 25H2, workgroup, console (certification) | not measured (`native_wait_s` at most 105 s, gate review C3) | not measured | not measured | not measured | | |
+| Every offered release (acceptance tests) | not measured (`native_wait_s` at most 105 s, gate review C3) | not measured | not measured | not measured | | |
 | Prototype on the same configuration (builds 26200.7840 for gates P0 to P7 and 26200.9974 for reruns R1 to R9; not a certification) | **122 s** (`prompt_limit_s`; **passed**, R3 and R4): Windows closes the prompt 122.0 to 122.2 s after the user's last input in it. A click, a keyboard "Yes" and pointer movement each restart the count; the same with the provider unregistered; status updates do not extend it. The same on both builds. Late approvals at 110 s (5 of 5) and 118 s (3 of 3) continued (R5); the one outlier did not repeat in 10 runs (R7) | `name_publisher` without opening (20 of 20); `path` with the observer's opening (20 of 20, focus moves to the link); condition 1 passed (R6), conditions 2 and 3 not yet measured | `auto` measured: 10 of 10 continued, 0 of 10 fired when not allowed | 620 ms at most (84 good releases); no false sign-in in 10 rejected ones | Sign-in: safe in 64 of 64 runs, closed 496 ms after release (median) | 2026-12-08, `2026.12.1`, prototype gates P1t, P3, P1, P6 and reruns R1 to R9 |
 
 The gate review's reruns (2026-12-08, build 26200.9974; results in `docs/research/native-uac-prototype.md`, ruling in
@@ -116,12 +127,21 @@ the gate review's "Rerun ruling"):
 | R7 | Closed 122.03 to 122.06 s after the tile click, 10 of 10 | The limit is "122 s after the user's last input" |
 | R8, R9 | 15 release requests from verified hosts in 9 runs, 0 delivered; an administrator's own prompt 10 of 10 with and without the provider | Repeated against the product in the WS8 lab |
 
-## 3. Unsupported until tested (native route)
+## 3. Unsupported (native route)
 
 Reported `unsupported`, with the elevation provider not registered: standard-user requests denied by policy, UAC off,
-prompts not on the secure desktop, an administrator's own prompt under Administrator protection, Windows 10, Windows
-Server, domain-joined and Entra-joined devices, remote desktop sessions, other third-party credential providers or
-filters present, interactive sign-in limited to smart cards, and local accounts denied local sign-in.
+prompts not on the secure desktop, an administrator's own prompt under Administrator protection, Windows releases not
+in section 1, Windows Server, devices joined only to Entra ID, remote desktop sessions, interactive sign-in limited to
+smart cards, and local accounts denied local sign-in.
+
+**Other products' sign-in add-ons** (credential providers and filters). Windows loads each one into `consent.exe`,
+beside the released credential. The broker checks them in this order (`docs/jit-admin.md` section 11.8):
+
+| Found on the device | Reason |
+| --- | --- |
+| A credential provider filter | `credential_provider_filters`, whatever the settings say |
+| A provider that is not validly signed, that someone other than an administrator can change, or whose file is missing or cannot be read | `credential_providers_unverified`, whatever the settings say |
+| Only providers that pass both checks | `credential_providers`, unless the setting `native_other_providers` is on |
 
 ## 4. Surface table
 
@@ -152,17 +172,17 @@ every row (section 2, rerun R2), and a native prompt is never `identified`. Ever
 
 1. The lab runs the gates for that configuration on a throwaway machine (plan S2.5 and WS8), including the D5
    regression (gate P0) on that build, and the evidence is stored with the date and build.
-2. A code change in the broker's certification table (`agent/crates/jit-broker/src/broker/caps.rs`) adds or changes
-   the row, raises `matrix_rev`, and records the evidence in this file in the same commit.
+2. A code change in the broker's certification table (`agent/crates/jit-broker/src/broker/caps.rs`) sets the row's
+   `acceptance_tested`, raises `matrix_rev`, and records the evidence in this file in the same commit. A release can be
+   offered before step 1, as all of them are today: its row then has `acceptance_tested` false, and this file says so.
 3. Certification is per Windows feature release (for example 25H2), not per monthly build. After a bad monthly
    update, `route_overrides` in the policy bundle turn the route off for a build range at once, without a new module
    (`docs/jit-admin.md` D26).
 
-Lab certification builds exist only so step 1 can run the gates on the product: the shipped table certifies no native
-row, so a release build never registers the elevation provider. A broker built with the Cargo feature
-`lab-certification` (`cargo build --release -p kajigger-jit-broker --features lab-certification`) matches devices
-against a lab table: the candidate row with `certified` and `opening_certified` true, everything else as shipped,
-automatic rules still off. Every capability report from it carries `matrix_rev` with `-lab` (`2026.12.1-lab`), so the
+Lab certification builds were needed for step 1 while the shipped table offered no native row. Since `2026.12.2` they
+use the shipped table and differ only in what they report, so the lab can run the gates on a release build. Every
+capability report from a broker built with the Cargo feature `lab-certification` (`cargo build --release -p
+kajigger-jit-broker --features lab-certification`) carries `matrix_rev` with `-lab` (`2026.12.2-lab`), so the
 server shows it is a lab build, and refuses it unless the server runs with `KAJIGGER_JIT_ALLOW_LAB_BROKERS=1` (`1` or
 `true` turns it on; empty, `0`, or `false` leaves it off; any other value stops the server at startup), which only the
 lab server sets (`docs/api/jit.md`, "Lab builds"; review B1). On a server started by Docker Compose, set it under the

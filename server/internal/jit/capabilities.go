@@ -597,12 +597,14 @@ func (m *module) getCapabilities(w http.ResponseWriter, r *http.Request) error {
 		AdapterRev int             `json:"adapter_rev"`
 		AutoRules  *wire.AutoRules `json:"auto_rules"`
 		Automatic  routeAutomatic  `json:"automatic"`
+		// AcceptanceTested is false where the device offers the native route on a Windows release the lab has not tested.
+		AcceptanceTested *bool `json:"acceptance_tested"`
 	}
 	stateOf := func(d capDevice, rt wire.Route) routeOut {
 		st, why := routeState(d.B, rt, overrides[d.ClientID])
 		rep := routeOf(d.B.report().Routes, rt)
 		return routeOut{State: st, Reason: nilIfEmptyPtr(why), AdapterRev: rep.AdapterRev, AutoRules: rep.AutoRules,
-			Automatic: automaticOn(d.B, rt, overrides[d.ClientID])}
+			Automatic: automaticOn(d.B, rt, overrides[d.ClientID]), AcceptanceTested: rep.AcceptanceTested}
 	}
 	keep := func(o routeOut) bool {
 		return (len(states) == 0 || slices.Contains(states, string(o.State))) &&

@@ -24,7 +24,7 @@ function Details() {
       path="native_uac"
       label="Request access from the UAC prompt"
       help={'When a program asks Windows for administrator rights, the UAC prompt offers "Request access from IT" under More choices. A technician sees what the prompt showed and what Admin Access could check about the file; on approval, Windows starts the program as a temporary administrator.'}
-      hint={<>Needs agent 0.1.26 or later, and works only on Windows builds where it is supported; other devices say why under <Link to="/jit/capabilities" className="font-medium text-brand-700 hover:underline">Admin access › Device support</Link>. A technician decides every such request: automatic rules do not apply to it yet.</>}
+      hint={<>Needs agent 0.1.52 or later. Works on Windows 10 (21H2 and 22H2) and Windows 11, joined to a domain or not, but is not acceptance tested on any Windows version yet: try it on a few devices first. Devices where it cannot be used say why under <Link to="/jit/capabilities" className="font-medium text-brand-700 hover:underline">Admin access › Device support</Link>. A technician decides every such request: automatic rules do not apply to it yet.</>}
       fallback={false}
     />
     </>

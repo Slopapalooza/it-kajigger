@@ -764,11 +764,19 @@ func TestChildPolicyObserved(t *testing.T) {
 
 func TestReadCapabilities(t *testing.T) {
 	b := v2Broker(t, wire.RouteCertified)
-	if b.ReportV != 2 || !b.ReportOK || b.Report.MatrixRev != "2026.12.1" {
+	if b.ReportV != 2 || !b.ReportOK || b.Report.MatrixRev != "2026.12.2" {
 		t.Fatalf("v2 sample: v%d ok %v %q", b.ReportV, b.ReportOK, b.Report.MatrixRev)
 	}
 	if st, _ := routeState(b, wire.RouteNativeUAC, nil); st != wire.RouteCertified {
 		t.Fatalf("native: %s", st)
+	}
+	// Certified, and said to be not acceptance tested. Older brokers say nothing about it, which is not "tested".
+	if at := b.Report.Routes.NativeUAC.AcceptanceTested; at == nil || *at || b.Report.Routes.ManagedLaunch.AcceptanceTested != nil {
+		t.Fatalf("acceptance tested: %v", at)
+	}
+	var older wire.RouteReport
+	if err := json.Unmarshal([]byte(`{"state": "certified", "adapter_rev": 1, "identity": "temp_account"}`), &older); err != nil || older.AcceptanceTested != nil {
+		t.Fatalf("an older broker's route: %v %v", older.AcceptanceTested, err)
 	}
 	// Only a v2 report is read: a v2 report the server cannot read, contract 1's flat report, or another version
 	// certifies nothing.
@@ -1065,7 +1073,7 @@ func TestAckState(t *testing.T) {
 
 func TestSettingsV2(t *testing.T) {
 	s, err := settingsFrom(
-		[]byte(`{"native_wait_s": 500, "native_unidentified": "maybe", "native_displayed": "deny", "native_auto_continue": "yes",
+		[]byte(`{"native_wait_s": 500, "native_unidentified": "maybe", "native_displayed": "deny", "native_auto_continue": "yes", "native_other_providers": true,
 			"presence_loss_close_techmode_s": 5, "route_overrides": [{"route": "native_uac", "min_build": "10.0.26200.8000", "max_build": null, "reason": null}],
 			"conflict_result": "deny"}`),
 		[]byte(`{"route_overrides": [{"route": "managed_launch", "min_build": null, "max_build": "10.0.22631", "reason": "x"}]}`))
@@ -1073,19 +1081,20 @@ func TestSettingsV2(t *testing.T) {
 		t.Fatal(err)
 	}
 	if s.NativeWaitS != wire.NativeWaitMaxS || s.NativeUnidentified != wire.NativeUnidentifiedDeny || s.NativeDisplayed != wire.NativeDisplayedDeny ||
-		s.NativeAutoContinue != wire.NativeAutoContinueOff || s.PresenceLossCloseTechmodeS != 30 || len(s.RouteOverrides) != 2 {
+		s.NativeAutoContinue != wire.NativeAutoContinueOff || !s.NativeOtherProviders || s.PresenceLossCloseTechmodeS != 30 || len(s.RouteOverrides) != 2 {
 		t.Fatalf("%+v", s)
 	}
 	d := defaultSettings()
 	d.clamp()
 	if d.NativeDisplayed != wire.NativeDisplayedTechnician || d.PresenceLossCloseTechmodeS != 120 || d.PresenceLossCloseLoginS != 0 ||
-		d.PilotRuleDays != 14 || d.AttemptGrantS != 60 || d.RouteOverrides == nil {
+		d.PilotRuleDays != 14 || d.AttemptGrantS != 60 || d.RouteOverrides == nil || d.NativeOtherProviders {
 		t.Fatalf("defaults %+v", d)
 	}
 	for name, mut := range map[string]func(*Settings){
 		"native_unidentified":            func(s *Settings) { s.NativeUnidentified = wire.NativeUnidentifiedTechnician },
 		"native_displayed":               func(s *Settings) { s.NativeDisplayed = wire.NativeDisplayedTechnician },
 		"native_auto_continue":           func(s *Settings) { s.NativeAutoContinue = wire.NativeAutoContinueOn },
+		"native_other_providers":         func(s *Settings) { s.NativeOtherProviders = true },
 		"presence_loss_close_techmode_s": func(s *Settings) { s.PresenceLossCloseTechmodeS = 0 },
 		"native_wait_s":                  func(s *Settings) { s.NativeWaitS = 100 },
 		"route_overrides":                func(s *Settings) { s.RouteOverrides = nil },
@@ -1399,7 +1408,15 @@ func TestBundlePath(t *testing.T) {
 	b := withAutoRules(v2Broker(t, wire.RouteCertified), true)
 	withPath := nativeRule(1, digestA, "/S", wire.RouteManagedLaunch, wire.RouteNativeUAC)
 	managed := autoRule(2, "device", 42, digestB, "")
-	p := buildPolicyV2(testDevice(), b, testConfig(withPath, managed))
+	cfg := testConfig(withPath, managed)
+	if buildPolicyV2(testDevice(), b, cfg).Settings.NativeOtherProviders {
+		t.Fatal("other sign-in add-ons are allowed by default")
+	}
+	cfg.Settings.NativeOtherProviders = true
+	p := buildPolicyV2(testDevice(), b, cfg)
+	if !p.Settings.NativeOtherProviders {
+		t.Fatal("the bundle leaves out native_other_providers")
+	}
 	if len(p.AutoRules) != 2 {
 		t.Fatalf("rules %+v", p.AutoRules)
 	}

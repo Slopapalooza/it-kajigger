@@ -41,6 +41,19 @@ export const WHATS_NEW: WhatsNewRelease[] = [
         to: "/admin/agent-updates",
         link: "Open Agent updates",
       },
+      {
+        title: "Request administrator access from the UAC prompt",
+        body: "Where a policy turns it on, it now works on Windows 10 and 11, also on PCs joined to a domain. It is not acceptance tested on any Windows version yet, so try it on a few devices first. Device support shows where it can be used, and why not elsewhere. Needs agent 0.1.52.",
+        to: "/jit/capabilities",
+        link: "Open Device support",
+      },
+      {
+        title: "UAC prompts beside other sign-in add-ons",
+        body: "Remote support tools often add their own sign-in option to Windows, which keeps UAC prompt requests off on a device. A new setting under UAC prompts in the admin access settings can allow them, for all clients or for one.",
+        to: "/jit/settings?tab=prompts",
+        link: "Open the settings",
+        admin: true,
+      },
     ],
   },
   {

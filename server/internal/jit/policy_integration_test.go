@@ -212,7 +212,7 @@ func TestIntegrationJITPolicyV2(t *testing.T) {
 	}
 	item := body["items"].([]any)[0].(map[string]any)
 	nat := item["routes"].(map[string]any)["native_uac"].(map[string]any)
-	if nat["state"] != "unsupported" || nat["reason"] != "uac_setting" || item["proto"].(float64) != 2 || item["matrix_rev"] != "2026.12.1" ||
+	if nat["state"] != "unsupported" || nat["reason"] != "uac_setting" || item["proto"].(float64) != 2 || item["matrix_rev"] != "2026.12.2" ||
 		nat["automatic"].(map[string]any)["available"] != false || nat["automatic"].(map[string]any)["reason"] != "uac_setting" ||
 		item["routes"].(map[string]any)["managed_launch"].(map[string]any)["automatic"].(map[string]any)["available"] != true {
 		t.Fatalf("device row: %v", item)

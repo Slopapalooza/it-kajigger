@@ -236,10 +236,11 @@ stops every approval for every client, and every request, decision, and session 
 **The Windows prompt route.** Off by default. A policy can add one choice to a standard user's elevation prompt,
 "Request access from IT" under "More choices". The user's session waits at the prompt while IT decides, and after an
 approval the user's own "Yes" lets Windows continue as a temporary administrator. Typing an administrator's password
-works exactly as it always did, whether or not the module is running. The route runs only on configurations that
-passed lab testing (so far Windows 11 25H2, workgroup devices, local accounts, at the console). A device with another
-credential provider installed, which many remote-support tools add, keeps the route off, and its users ask through the
-Admin Access app instead.
+works exactly as it always did, whether or not the module is running. It is offered on Windows 10 (21H2 and 22H2) and
+Windows 11, on workgroup and domain-joined PCs, for users at the console. It is not acceptance tested on any Windows
+version yet, and the portal says so on every device that offers it. Another product's credential provider, which many
+remote-support tools install, keeps the route off unless a setting allows it, for one client or for all; users then ask
+through the Admin Access app instead.
 
 The design, the agent and server contract, and what the product does not claim are in
 [docs/jit-admin.md](docs/jit-admin.md); which Windows configurations support which route is in

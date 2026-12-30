@@ -351,14 +351,46 @@ pub fn clear_native_uac_state() -> io::Result<()> {
     }
 }
 
-/// Removes the `Version`, `QrLogin`, and `NativeUac` values, the `Accounts` key when empty, the `Volatile` key, and
-/// `HKLM\SOFTWARE\ITKJ\JIT` itself when empty afterward (and `HKLM\SOFTWARE\ITKJ` when empty).
+/// The install state's `NativeOtherProviders`: the policy's `native_other_providers` as the running broker last recorded
+/// it ([`write_native_uac_hints`]). `install` and `repair` have no policy and read it here; absent reads as no.
+pub fn read_other_providers_allowed() -> bool {
+    open_read(PRODUCT_KEY)
+        .and_then(|k| k.get_value::<u32, _>("NativeOtherProviders"))
+        .is_ok_and(|v| v != 0)
+}
+
+/// Records in the install state what the running broker knows and the other programs cannot: whether the policy allows
+/// other products' sign-in add-ons (`NativeOtherProviders`, for `install` and `repair`), then whether the native route
+/// could be used here with the elevation provider registered (`NativeUacReady`, for the agent, which runs `repair` when
+/// it is set and the provider is missing). Writes only values that changed. Nothing when there is no install state.
+pub fn write_native_uac_hints(other_providers: bool, ready: bool) -> io::Result<()> {
+    let key = match open_read(PRODUCT_KEY) {
+        Ok(k) => k,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for (name, value) in [
+        ("NativeOtherProviders", u32::from(other_providers)),
+        ("NativeUacReady", u32::from(ready)),
+    ] {
+        if key.get_value::<u32, _>(name).unwrap_or(0) != value {
+            open_write(PRODUCT_KEY)?.set_value(name, &value)?;
+        }
+    }
+    Ok(())
+}
+
+/// Removes the `Version`, `QrLogin`, `NativeUac`, `NativeOtherProviders`, and `NativeUacReady` values, the `Accounts`
+/// key when empty, the `Volatile` key, and `HKLM\SOFTWARE\ITKJ\JIT` itself when empty afterward (and
+/// `HKLM\SOFTWARE\ITKJ` when empty).
 pub fn remove_install_state() -> io::Result<()> {
     match open_write(PRODUCT_KEY) {
         Ok(k) => {
             gone_ok(k.delete_value("Version"))?;
             gone_ok(k.delete_value("QrLogin"))?;
             gone_ok(k.delete_value("NativeUac"))?;
+            gone_ok(k.delete_value("NativeOtherProviders"))?;
+            gone_ok(k.delete_value("NativeUacReady"))?;
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
@@ -458,7 +490,16 @@ mod tests {
         write_install_state("0.1.22", true, true).unwrap();
         assert_eq!(read_install_state(), Some(("0.1.22".to_string(), true)));
         assert!(read_native_uac_state());
+        assert!(!read_other_providers_allowed());
+        write_native_uac_hints(true, true).unwrap();
+        assert!(read_other_providers_allowed());
         remove_install_state().unwrap();
+        assert!(!read_other_providers_allowed());
+        write_native_uac_hints(true, true).unwrap();
+        assert!(
+            !read_other_providers_allowed(),
+            "nothing is written without an install state"
+        );
         assert!(read_install_state().is_none());
         assert!(!read_native_uac_state());
         remove_install_state().unwrap();

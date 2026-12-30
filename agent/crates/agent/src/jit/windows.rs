@@ -47,7 +47,8 @@ fn hklm_key(path: &str) -> Option<winreg::RegKey> {
 
 /// Where Windows finds the Credential Provider's and the elevation provider's DLLs.
 const CLSID_KEY: &str = r"SOFTWARE\Classes\CLSID";
-/// The broker's install state: values `Version`, `QrLogin`, and `NativeUac` (`docs/jit-admin.md` section 2).
+/// The broker's install state: values `Version`, `QrLogin`, `NativeUac`, and `NativeUacReady` (`docs/jit-admin.md`
+/// section 2).
 const PRODUCT_KEY: &str = r"SOFTWARE\ITKJ\JIT";
 
 fn hklm_text(path: &str, value: &str) -> Option<String> {
@@ -295,6 +296,10 @@ impl ModuleHost for WindowsHost {
         let state_native = hklm_key(PRODUCT_KEY)
             .and_then(|k| k.get_value::<u32, _>("NativeUac").ok())
             .is_some_and(|v| v != 0);
+        // The running broker sets this once the route can be used here, and never registers the provider itself.
+        let state_ready = hklm_key(PRODUCT_KEY)
+            .and_then(|k| k.get_value::<u32, _>("NativeUacReady").ok())
+            .is_some_and(|v| v != 0);
         let registered = self.elevation_provider_registered();
         if setup.native_uac && state_native {
             let dll = self.dir.join(ELEVPROV_DLL);
@@ -307,6 +312,10 @@ impl ModuleHost for WindowsHost {
         } else if registered {
             gaps.push(
                 "the elevation provider is registered although the install state says the broker did not register it",
+            );
+        } else if setup.native_uac && state_ready {
+            gaps.push(
+                "the elevation provider is not registered although the native route can be used on this device now",
             );
         }
         gaps

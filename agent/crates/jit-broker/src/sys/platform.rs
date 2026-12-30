@@ -554,6 +554,7 @@ pub(crate) fn feature_release_of(display_version: Option<&str>, build: u32) -> O
         }
     }
     let known = match build {
+        26300 => "26H2",
         26200 => "25H2",
         26100 => "24H2",
         22631 => "23H2",

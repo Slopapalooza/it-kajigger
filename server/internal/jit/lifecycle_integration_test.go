@@ -5911,7 +5911,7 @@ func TestIntegrationLifecycleLabBuild(t *testing.T) {
 	HandleUp(e.ctx, e.deviceID, e.clientID, br2.registerCaps(labCaps()))
 	e.sent.take()
 	if n := e.count(`select count(*) from jit_brokers where device_id = $1 and state = 'changed_pending'
-		and capabilities->>'matrix_rev' = '2026.12.1' and pending_capabilities->>'matrix_rev' = $2`, e.deviceID, labRev); n != 1 {
+		and capabilities->>'matrix_rev' = '2026.12.2' and pending_capabilities->>'matrix_rev' = $2`, e.deviceID, labRev); n != 1 {
 		t.Fatal("the held lab build's report was not kept with its key")
 	}
 	refusedBefore := e.events("broker.lab_build_refused")
@@ -5950,7 +5950,7 @@ func TestIntegrationLifecycleLabBuild(t *testing.T) {
 			e.deviceID, rev)
 		e.must(err)
 	}
-	setRev("2026.12.1")
+	setRev("2026.12.2")
 	sumLate := strings.Repeat("9", 63) + "a"
 	e.approve(late)
 	release, err := e.m.loadBroker(e.ctx, e.deviceID)

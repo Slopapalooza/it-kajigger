@@ -580,7 +580,7 @@ function capabilities(d: DemoDevice) {
     security: {
       admin_protection: false, uac: { enabled: true, user_prompt: "credentials_secure_desktop", secure_desktop: true, enumerate_admins: false },
       app_control: "off", applocker: "off", credential_guard: ws, lsa_protection: true, hvci: ws ? true : null, join: "domain",
-      credential_providers: { third_party: 0, filters: 0 }, logon_rights: { temp_account_interactive: "allowed", smartcard_required: false },
+      credential_providers: { third_party: 0, unverified: 0, filters: 0 }, logon_rights: { temp_account_interactive: "allowed", smartcard_required: false },
     },
     providers: { scan: { engine: "defender", on_demand: true }, enforcement: { profile: "baseline", rev: 3, strict: false } },
     routes: {
@@ -663,7 +663,7 @@ const DEFAULTS = {
   pending_lifetime_s: 1800, redeem_s: 300, qr_challenge_s: 60, qr_logon_s: 60, app_max_s: 1800, techmode_default_s: 900, techmode_max_s: 3600, login_default_s: 1800,
   login_max_s: 3600, inactivity_s: 300, denial_cooldown_s: 300, closure_grace_s: 60, warn_before_s: [300, 60], qr_login: false, techmode: true,
   techmode_hotkey: "Ctrl+Alt+Shift+F12", request_rate_per_hour: 10, offline_max_policy_age_s: 86400, offline_max_lease_s: 1800, pilot_rule_days: 14, route_overrides: [],
-  attempt_grant_s: 60, native_wait_s: 100, native_auth_s: 30, native_quiet_s: 15, native_unidentified: "deny", native_displayed: "technician", native_auto_continue: "off",
+  attempt_grant_s: 60, native_wait_s: 100, native_auth_s: 30, native_quiet_s: 15, native_unidentified: "deny", native_displayed: "technician", native_auto_continue: "off", native_other_providers: false,
   presence_loss_close_techmode_s: 120, presence_loss_close_login_s: 0, evidence_max_age_s: 900, techmode_convenience_ok: false, notify_new_requests: true,
   company_name: "", support_phone: "", support_email: "", request_text: "", denied_text: "", approved_text: "",
 };

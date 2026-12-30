@@ -34,7 +34,7 @@ deviation in its hand-over notes instead of editing this file; the integration w
 | Scanning (design 6.3) | Microsoft Defender custom scan adapter; separate evidence fields | Other EDR adapters (report `unavailable`) |
 | Descendant control (design 7.2) | Baseline profile: job object, no breakaway, kill on close, observed children | Strict profile (needs a driver or App Control): always reported unavailable, so rules that require it fail closed |
 | Mobile app and push (design 10.3) | Interfaces and `501` endpoints | APNs/FCM delivery, app enrollment |
-| Native route: credential release to the verified Windows prompt, certified per configuration (v2 3.2, S2) | An optional "Request access from IT" choice in a standard user's elevation prompt, off by default (`jit.native_uac`); first certified configuration in D27 | Continuing without the user's own Yes; workflow policies (AppLocker, App Control); the credential-free hand-off is the fallback if the lab gates fail (section 11.9) |
+| Native route: credential release to the verified Windows prompt, offered per configuration (v2 3.2, S2) | An optional "Request access from IT" choice in a standard user's elevation prompt, off by default (`jit.native_uac`); where it is offered: D27 | Continuing without the user's own Yes; workflow policies (AppLocker, App Control); the credential-free hand-off is the fallback if the lab gates fail (section 11.9) |
 | Lifecycle records (v2 5.1, 14.3) | Request, decision, attempt, grant, and lease are separate records (D23); access closure is reported apart from disposal (D25) | Reopening a denied request as a linked revision |
 | Capability matrix (v2 3.2, 3.5) | The broker reports each route's state and the surface table; the server refuses what the device does not report certified (D26, section 12) | Certification beyond the first configuration |
 
@@ -308,16 +308,18 @@ approved, nothing is replaced or opened, so the open alert stays. Lease states a
 `access_closed`, and `closure_unverified`.
 
 **D26. Capability matrix.** The certification table is compiled into the broker; a row changes only through a code
-change that cites lab evidence, recorded in `docs/jit-capability-matrix.md`. Certification is per Windows feature
-release (for example 25H2), not per monthly build. The broker combines the table with what it detects on the device
-and reports the result in its signed `register` (`capabilities` v2, section 12), sent again whenever the result
-changes. The agent's inventory is not used for this, because the agent is not trusted for authorization (D2). The
-server stores what the broker reports, keeps no second copy of the table, and refuses work whose route or
-enforcement the device does not report as certified (`unsupported_route`, `enforcement_unavailable`). The policy
-bundle's `route_overrides` turn a route off for a range of Windows builds without a new module; the broker then
-reports that route `off` with the override's reason. When a route stops being certified on a device that rules rely
-on, the server records an event and raises an alert. A grant waits for the device to acknowledge the newest policy
-revision the server sent it, for at most 10 seconds, and is then refused with a reason the technician can read.
+change, recorded in `docs/jit-capability-matrix.md` with its lab evidence. The native route may be offered on a release
+before the lab ran there; the report then says `acceptance_tested` `false` for it and the portal shows a notice (the
+maintainer's decision of 2026-12-30). Certification is per Windows feature release (for example 25H2), not per monthly
+build. The broker combines the table with what it detects on the device and reports the result in its signed `register`
+(`capabilities` v2, section 12), sent again whenever the result changes. The agent's inventory is not used for this,
+because the agent is not trusted for authorization (D2). The server stores what the broker reports, keeps no second copy
+of the table, and refuses work whose route or enforcement the device does not report as certified (`unsupported_route`,
+`enforcement_unavailable`). The policy bundle's `route_overrides` turn a route off for a range of Windows builds without
+a new module; the broker then reports that route `off` with the override's reason. When a route stops being certified on
+a device that rules rely on, the server records an event and raises an alert. A grant waits for the device to
+acknowledge the newest policy revision the server sent it, for at most 10 seconds, and is then refused with a reason the
+technician can read.
 
 **D27. The native route.** When the device's RMM policy turns it on (`jit.native_uac`, default off) and the device
 reports the route certified, a standard user's Windows elevation prompt offers "Request access from IT" under "More
@@ -356,9 +358,10 @@ selects it (D5). Then:
   process was not seen raises a warning event; where no file was held there is nothing to compare and nothing is
   raised. Work handed to the Windows Installer service, services, and scheduled tasks runs as other identities and is
   reported as outside the lease's closure.
-- First certified configuration (plan decision U14): Windows 11 25H2, workgroup, local accounts, a standard user's
-  prompt on the secure desktop, console session. Everywhere else the route reports `unsupported` and the provider is
-  not registered.
+- Where it is offered: Windows 11 21H2 to 26H2 and Windows 10 21H2 and 22H2, on workgroup, domain-joined, and
+  hybrid-joined PCs, for a standard user's prompt on the secure desktop in the console session. It is acceptance tested
+  on none of them yet, and the report and the portal say so (the maintainer's decision of 2026-12-30, which replaces
+  plan decision U14). Everywhere else the route reports `unsupported` and the provider is not registered.
 - If the lab gates (plan S2.5) fail, the route is the credential-free hand-off instead (section 11.9), and nothing
   returns a credential to a prompt.
 
@@ -964,6 +967,8 @@ on 2026-12-08 (sections 4, 6, 11.5, D25):
      what the server may have sent; now every field section 6 shows must be there, those whose default is the stricter
      value (`native_unidentified`, `native_auto_continue`, `guardrails.require_scan`, `deny_unsigned_auto`,
      `offline_allow_vm`, and a rule's `routes`, `start_by`, and `finish_by`) and the advice `native_wait_s` included. A
+     field added after contract 2 shipped is the exception, because servers released before it do not send it: it may
+     be absent and then reads as its stricter value. There is one, `native_other_providers` (`false`). A
      field may be null only where the contract marks its value optional, and those are exactly (WS3, 9331585): the
      bundle's `client_id`; a route override's `min_build`, `max_build`, and `reason`; an automatic rule's `working_dir`,
      `until`, `start_by`, `finish_by`, and `max_launches`; a `match`'s `arguments_exact` and `path`; and a catalog
@@ -1920,7 +1925,8 @@ approval (design 5).
 **Design v2 keys** (sample `policy.json`). Beyond the example above, the bundle carries:
 
 - `settings`: `attempt_grant_s`, `native_wait_s`, `native_auth_s`, `native_quiet_s`, `native_unidentified`,
-  `native_displayed`, `native_auto_continue`, and `presence_loss_close_s` `{techmode, login}` (section 7.2).
+  `native_displayed`, `native_auto_continue`, `native_other_providers`, and `presence_loss_close_s` `{techmode, login}`
+  (section 7.2). `native_other_providers` came with server 0.1.28; a bundle without it reads as `false`.
 - `route_overrides`: `[{route, min_build, max_build, reason}]`, bounds inclusive and null for open. The route is off on
   those Windows builds whatever the device reports (D26). A build and a bound compare by their numeric parts, only
   as many as both have, as the broker does: a bound covers every build it begins (`10.0.26200` covers every
@@ -2015,6 +2021,7 @@ administrator change. Design v2 adds:
 | `native_unidentified` | `deny` | bundle | `deny`, or `technician` to let a technician with `jit.security` review an `unidentified` prompt (D28), including a prompt whose details were not read (`details_not_read`, item 107). An unknown value reads as `deny` |
 | `native_displayed` | `technician` | bundle | `technician` lets a technician approve any `displayed` prompt, told what was checked and what was not. `deny` refuses a `displayed` prompt unless the file its location line names passed every check (`class_reason` `location_from_requester`; otherwise `program_unexamined`). `deny` makes sure the blocklist and the scan ran on the named file. It does not stop a program that names one file and starts another (D28). An unknown value reads as `deny` |
 | `native_auto_continue` | `off` | bundle | `on` lets a native prompt continue without a second Yes after approval, where the device reports `continuation: auto`, the user's Yes sent the request, and the grant says `continuation: auto` (U2, section 11.4). An unknown value reads as `off` |
+| `native_other_providers` | `false` | bundle | `true` allows the native route on devices with other products' credential providers, where every one is validly signed and only administrators can change it (section 11.8). Per client or for all clients; only an administrator can turn it on. Absent reads as `false` |
 | `presence_loss_close_s` | `{"techmode": 120, "login": 0}` | bundle | Seconds without contact with the server before a technician's lease begins closure; 0 is off (D30) |
 | `pilot_rule_days` | 14 | server | A rule drafted from a request expires after this many days unless someone reviews it (D29) |
 
@@ -2840,22 +2847,45 @@ nothing runs in the session, its credentials are dead with the deleted account, 
   section 14.5); `route_overrides` in the bundle turn the route off by Windows build without a new module; the server
   refuses the route where the device does not report it certified.
 - Settings: `native_wait_s`, `native_auth_s`, `native_quiet_s`, `native_unidentified`, `native_displayed`,
-  `native_auto_continue`, and `attempt_grant_s` (section 7.2). Reason codes: section 7.3.
+  `native_auto_continue`, `native_other_providers`, and `attempt_grant_s` (section 7.2). Reason codes: section 7.3.
 
 ### 11.8 Where it is offered
 
-First certified configuration (plan decision U14): Windows 11 25H2, workgroup, local accounts, a standard user's
-prompt on the secure desktop, console session. Unsupported until tested, reported so in the matrix, with the provider
-not registered: standard-user requests denied by policy, UAC off, prompts not on the secure desktop, an
-administrator's own prompt under Administrator protection, Windows 10, Windows Server, domain-joined and Entra-joined
-devices, remote desktop sessions, other third-party credential providers or filters present, interactive sign-in
-limited to smart cards, and local accounts denied local sign-in. The broker also enforces the scope on each prompt
+Windows 11 21H2, 22H2, 23H2, 24H2, 25H2, and 26H2, and Windows 10 21H2 and 22H2, on workgroup, domain-joined, and
+hybrid-joined PCs, for a standard user's prompt on the secure desktop in the console session. **None of these is
+acceptance tested yet** (matrix section 1): the device reports `acceptance_tested` `false`, and the portal shows "Not
+acceptance tested yet" beside the route. The temporary administrator is a local account on every one of them, so
+nothing is created in or asked of the domain. If the observer does not recognize the prompt on a release, the prompt is
+`unidentified`, which `native_unidentified` denies by default; it is never approved as something it is not.
+
+Unsupported, with the provider not registered: standard-user requests denied by policy, UAC off, prompts not on the
+secure desktop, an administrator's own prompt under Administrator protection, other Windows releases, Windows Server,
+devices joined only to Entra ID, remote desktop sessions, interactive sign-in limited to smart cards, and local
+accounts denied local sign-in. The broker also enforces the scope on each prompt
 (section 11.1): a remote session, a user who is a member of Administrators, or a prompt off the secure desktop gets
 `unavailable` (`unsupported_route`), whatever the device reports.
 
-Other credential providers turn the route off for the whole device, even one that shows no tile: its DLL still loads
-into the prompt beside the released password. Remote-support tools often install one, so a device with such a tool
-reports `native_uac` as `unsupported` (`credential_providers`) and its users ask through Admin Access instead.
+**Other products' credential providers.** By default one turns the route off for the whole device, even one that shows
+no tile: its DLL still loads into the prompt beside the released password. Remote-support tools often install one, also
+when that feature is not in use. The setting `native_other_providers` allows the route beside them, for a client or for
+all clients (the maintainer's decision of 2026-12-30). What that accepts: such a DLL already runs as SYSTEM in every
+elevation prompt, and could read a released credential, which belongs to a temporary account that ends with the admin
+session. With the setting on, every other provider must still pass two checks, because a DLL that a standard user could
+replace would hand that user the credential:
+
+- its signature is `trusted`, checked as for any program (D28);
+- only administrators, SYSTEM, and TrustedInstaller can change the file or any folder above it.
+
+One that fails, or whose file is missing or unreadable, keeps the route off (`credential_providers_unverified`); the
+broker's log names it and says why. A credential provider filter always keeps it off (`credential_provider_filters`),
+because it can hide the password option or change what other providers send. The broker checks every 60 seconds, for
+every attempt, and again for every release, so an add-on that was added or replaced meanwhile counts at once.
+
+The elevation provider is registered by the module's installer, which has no policy, so the running broker leaves it
+two values beside the install state (`HKLM\SOFTWARE\ITKJ\JIT`, writable by administrators only): `NativeOtherProviders`,
+the setting as last received, and `NativeUacReady`, 1 while the route could be used if the provider were registered.
+The agent runs a repair when `NativeUacReady` is 1 and the provider is not registered (`docs/agent-protocol.md` section
+14.5). The installer runs every check itself, so neither value registers anything on its own.
 
 **TODO: per-prompt check.** Let a technician approve a provider for a client, matched by CLSID, Authenticode signer,
 and a path only administrators can write. The broker re-checks the match at every release and refuses a release only
@@ -2896,33 +2926,37 @@ D26 is the rule. `docs/jit-capability-matrix.md` holds the certification table a
 
 - `v` (2) and `matrix_rev`, the certification table revision the broker matched against.
 - `os` `{build, feature_release, product_type, arch}`.
-- `security` `{admin_protection, uac {enabled, user_prompt, secure_desktop, enumerate_admins}, app_control,
-  applocker, credential_guard, lsa_protection, hvci, join, credential_providers {third_party, filters}, logon_rights
+- `security` `{admin_protection, uac {enabled, user_prompt, secure_desktop, enumerate_admins}, app_control, applocker,
+  credential_guard, lsa_protection, hvci, join, credential_providers {third_party, unverified, filters}, logon_rights
   {temp_account_interactive, smartcard_required}}`. `user_prompt` is `credential`, `credential_secure`, `deny`, or
   `unknown`; `app_control` and `applocker` are `off`, `audit`, `enforced`, or `unknown`; `join` is `workgroup`,
-  `domain`, `entra`, `hybrid`, or `unknown`; `temp_account_interactive` is `allowed`, `denied`, or `unknown`; a null
-  boolean means the broker could not tell.
+  `domain`, `entra`, `hybrid`, or `unknown`; `unverified` counts the `third_party` providers that fail a check of
+  section 11.8 (absent from brokers before 0.1.52); `temp_account_interactive` is `allowed`, `denied`, or `unknown`; a
+  null boolean means the broker could not tell.
 - `providers` `{scan {engine, on_demand}, enforcement {profile, rev, strict}}`.
 - `routes`: one entry for each of the four routes, `{state, adapter_rev, reason, identity, observation, continuation,
-  auto_rules}`. `state` is `certified`, `handoff` (native route only, the fallback), `unsupported`, or `off`.
-  `observation` (`path`, `name_publisher`, `none`) and `continuation` (`user_yes`, or `auto` where gate P1 measured
-  automatic continuation working on the configuration; `auto` also allows `user_yes`) are set for the native route
-  only. `observation` is `path` only where the observer reads the program's location; where that takes "Show more
-  details", only once the matrix row records the opening's certification conditions (section 11.3). `auto_rules`
-  (native route only; not the bundle's `auto_rules[]` list of section 6) is `off`. The server reads any other value
-  as `off` (D28), as it reads an unknown, null, or absent value (N14).
+  auto_rules, acceptance_tested}`. `acceptance_tested` is set for the native route only, where it is `certified`:
+  `false` until the lab passed on that Windows release. Null or absent is not "tested". `state` is `certified`,
+  `handoff` (native route only, the fallback), `unsupported`, or `off`. `observation` (`path`, `name_publisher`, `none`)
+  and `continuation` (`user_yes`, or `auto` where gate P1 measured automatic continuation working on the configuration;
+  `auto` also allows `user_yes`) are set for the native route only. `observation` is `path` only where the observer
+  reads the program's location; where that takes "Show more details", only where the matrix row turns that opening on
+  (section 11.3; matrix section 2). `auto_rules` (native route only; not the bundle's `auto_rules[]` list of section 6)
+  is `off`. The server reads any other value as `off` (D28), as it reads an unknown, null, or absent value (N14).
 - `surfaces[]` (section 12.2), `is_vm`, and `offline`.
 
 Two native row columns stay off the report: `prompt_limit_s` (section 11.6), which only the broker uses, and
 `long_command_lines` (section 11.3), for which the report gains a field before any row sets it.
 
-Route `reason`, set whenever `state` is not `certified`: `not_installed` (a module file the route needs is missing),
-`os_build` (the Windows build or feature release is not certified), `product_type` (server or domain controller),
-`admin_protection`, `join` (domain or Entra joined), `uac_setting` (UAC off, requests denied, or prompts not on the
-secure desktop), `credential_providers` (other providers or filters present), `logon_rights` (temporary accounts cannot
-sign in locally, or smart cards are required), `enforcement` (the enforcement the route needs is unavailable), `policy`
-(`off`: the RMM policy turns the route off), `override` (`off`: a `route_overrides` entry), and `handoff` (the fallback
-is built instead).
+Route `reason`, set whenever `state` is not `certified`: `not_installed` (a module file the route needs is missing, or
+the elevation provider is not registered, as while the RMM policy has the native route off), `os_build` (the Windows
+build or feature release is not certified), `product_type` (server or domain controller), `admin_protection`, `join`
+(joined only to Entra ID, or the broker could not tell), `uac_setting` (UAC off, requests denied, or prompts not on the
+secure desktop), `credential_providers` (other providers present and `native_other_providers` off),
+`credential_providers_unverified` (one of them fails a check of section 11.8), `credential_provider_filters` (a filter
+is present), `logon_rights` (temporary accounts cannot sign in locally, or smart cards are required), `enforcement` (the
+enforcement the route needs is unavailable), `policy` (`off`: the RMM policy turns the route off), `override` (`off`: a
+`route_overrides` entry), and `handoff` (the fallback is built instead).
 
 ### 12.2 Surfaces
 

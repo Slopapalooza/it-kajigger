@@ -133,8 +133,11 @@ type UACFacts struct {
 	EnumerateAdmins bool   `json:"enumerate_admins"`
 }
 
+// CredentialProviderFacts counts other products' sign-in add-ons. Unverified is how many of ThirdParty are not validly
+// signed or can be changed by someone other than an administrator (0 from brokers that do not report it).
 type CredentialProviderFacts struct {
 	ThirdParty int `json:"third_party"`
+	Unverified int `json:"unverified"`
 	Filters    int `json:"filters"`
 }
 
@@ -168,7 +171,8 @@ type RouteReports struct {
 }
 
 // RouteReport is one route's state on the device. Reason is a route reason (docs/jit-admin.md section 12.1) when
-// the state is not certified; Observation, Continuation, and AutoRules are set for the native route only.
+// the state is not certified; Observation, Continuation, and AutoRules are set for the native route only, and so is
+// AcceptanceTested, where the route is certified: whether the lab ran the acceptance tests on that Windows release.
 type RouteReport struct {
 	State        RouteState        `json:"state"`
 	AdapterRev   int               `json:"adapter_rev"`
@@ -177,6 +181,8 @@ type RouteReport struct {
 	Observation  *ObservationLevel `json:"observation"`
 	Continuation *Continuation     `json:"continuation"`
 	AutoRules    *AutoRules        `json:"auto_rules"`
+
+	AcceptanceTested *bool `json:"acceptance_tested"`
 }
 
 type SurfaceRow struct {
@@ -580,7 +586,10 @@ type Settings struct {
 	NativeUnidentified NativeUnidentified `json:"native_unidentified"`
 	NativeDisplayed    NativeDisplayed    `json:"native_displayed"`
 	NativeAutoContinue NativeAutoContinue `json:"native_auto_continue"`
-	PresenceLossCloseS PresenceLossClose  `json:"presence_loss_close_s"`
+	// NativeOtherProviders keeps the native route on where other products' sign-in add-ons are registered, as long as
+	// each one is validly signed and only administrators can change it. Brokers before 0.1.52 ignore it.
+	NativeOtherProviders bool              `json:"native_other_providers"`
+	PresenceLossCloseS   PresenceLossClose `json:"presence_loss_close_s"`
 }
 
 // NativeWaitMaxS is the largest native_wait_s the server accepts (plan decision U8 as changed by the prototype's

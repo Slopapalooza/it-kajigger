@@ -13,7 +13,7 @@ import { DeviceLink } from "@/pages/rmm/parts";
 import { jitApi, jitKey, type CapabilityRow, type DeviceJit } from "./api";
 import { ROUTES, type Capabilities as Caps, type Route } from "./contract";
 import { JitNav } from "./JitNav";
-import { automaticReason, NATIVE_AUTOMATIC, ROUTE_LABELS, ROUTE_REASONS, ROUTE_STATES, routeLabel, routeReason, RouteStateBadge, surfaceLabel } from "./native";
+import { automaticReason, NATIVE_AUTOMATIC, notAcceptanceTested, NotAcceptanceTestedBadge, ROUTE_LABELS, ROUTE_REASONS, ROUTE_STATES, routeLabel, routeReason, RouteStateBadge, surfaceLabel } from "./native";
 import { MODULE_UPDATE_EFFECT, MODULE_UPDATE_TEXT, PlainText, sentence, When } from "./shared";
 
 function RouteCell({ row, route }: { row: CapabilityRow; route: Route }) {
@@ -22,6 +22,7 @@ function RouteCell({ row, route }: { row: CapabilityRow; route: Route }) {
   return (
     <span className="inline-flex flex-col items-start gap-0.5">
       <RouteStateBadge state={r.state} />
+      {notAcceptanceTested(route, r) && <NotAcceptanceTestedBadge />}
       {r.state !== "certified" && r.reason && <span className="text-[12px] text-ink-600">{routeReason(r.reason)}</span>}
       {r.state === "certified" && route === "native_uac" && <span className="text-[12px] text-ink-600">Technician approval only</span>}
       {r.state === "certified" && r.automatic && typeof r.automatic === "object" && route !== "technician_login" && route !== "native_uac" && (
@@ -161,6 +162,7 @@ export function DeviceCapabilitiesCard({ caps, effective, rev }: { caps: Caps; e
                 {state ? (
                   <>
                     <RouteStateBadge state={state} />
+                    {notAcceptanceTested(r, { state, acceptance_tested: eff?.acceptance_tested ?? (rep && typeof rep === "object" ? rep.acceptance_tested : undefined) }) && <span className="ml-2"><NotAcceptanceTestedBadge /></span>}
                     {state !== "certified" && typeof reason === "string" && reason && <span className="ml-2 text-ink-700">{routeReason(reason)}</span>}
                     {eff?.state && rep && typeof rep === "object" && rep.state && rep.state !== eff.state && (
                       <div className="mt-0.5 text-[12.5px] text-ink-600">The device reports: {ROUTE_STATES[rep.state]?.label ?? sentence(String(rep.state))}.</div>
@@ -220,7 +222,7 @@ export function DeviceCapabilitiesCard({ caps, effective, rev }: { caps: Caps; e
         <div><dt className="inline text-ink-500">Joined to: </dt><dd className="inline">{txt(s.join)}</dd></div>
         <div><dt className="inline text-ink-500">UAC: </dt><dd className="inline">{!s.uac || typeof s.uac !== "object" ? txt(null) : s.uac.enabled ? <>on, {txt(s.uac.user_prompt, (v) => sentence(v).toLowerCase())}, {s.uac.secure_desktop ? "secure desktop" : "not on the secure desktop"}</> : "off"}</dd></div>
         <div><dt className="inline text-ink-500">Administrator protection: </dt><dd className="inline">{yes(s.admin_protection, "On", "Off")}</dd></div>
-        <div><dt className="inline text-ink-500">Other credential providers: </dt><dd className="inline">{s.credential_providers && typeof s.credential_providers === "object" ? `${s.credential_providers.third_party ?? "?"} providers, ${s.credential_providers.filters ?? "?"} filters` : txt(null)}</dd></div>
+        <div><dt className="inline text-ink-500">Other programs' sign-in add-ons: </dt><dd className="inline">{s.credential_providers && typeof s.credential_providers === "object" ? `${s.credential_providers.third_party ?? "?"}${s.credential_providers.unverified ? ` (${s.credential_providers.unverified} not validly signed, or users can change it)` : ""}, ${s.credential_providers.filters ?? "?"} filters` : txt(null)}</dd></div>
         <div><dt className="inline text-ink-500">Temporary account sign-in: </dt><dd className="inline">{s.logon_rights && typeof s.logon_rights === "object" ? <>{txt(s.logon_rights.temp_account_interactive)}{s.logon_rights.smartcard_required ? ", smart card required" : ""}</> : txt(null)}</dd></div>
         <div><dt className="inline text-ink-500">Support table version: </dt><dd className="inline font-mono">{txt(caps.matrix_rev, String)}</dd></div>
         {typeof rev === "number" && <div><dt className="inline text-ink-500">Report version: </dt><dd className="inline tabular-nums">{rev}</dd></div>}

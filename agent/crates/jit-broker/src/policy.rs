@@ -1048,7 +1048,9 @@ pub mod tests {
 
     /// Decision 83 (W3V9-L1): every field of section 6 is required, so the parser has no default to judge. Leaving
     /// any key of the full sample out is `malformed`; so is `null`, except where the contract marks the value optional
-    /// (and for `match` lists, which read as empty). A hard deny whose match names no list is `malformed`.
+    /// (and for `match` lists, which read as empty). A hard deny whose match names no list is `malformed`. One field came
+    /// after contract 2 shipped and may be absent, because older servers do not send it: `native_other_providers`, which
+    /// then reads as its stricter value.
     #[test]
     fn every_field_of_the_bundle_is_required() {
         let (pk, gk) = (keypair(), keypair());
@@ -1088,7 +1090,14 @@ pub mod tests {
                 .unwrap()
                 .remove(last)
                 .expect("the key is there");
-            assert_eq!(check(&without).err(), Some(PolicyReject::Malformed), "without {path:?}");
+            if path.join(".") == "settings.native_other_providers" {
+                match check(&without) {
+                    Ok(Verified::New(p)) => assert!(!p.policy.settings.native_other_providers),
+                    _ => panic!("a bundle from a server that does not send it is refused"),
+                }
+            } else {
+                assert_eq!(check(&without).err(), Some(PolicyReject::Malformed), "without {path:?}");
+            }
 
             let mut null = full.clone();
             *value_at(&mut null, path) = Value::Null;

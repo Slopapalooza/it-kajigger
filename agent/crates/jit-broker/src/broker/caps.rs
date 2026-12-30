@@ -8,6 +8,7 @@
 //! the facts (cached for [`FACTS_TTL`]) and applies the `route_overrides` of the policy in force
 //! ([`set_route_overrides`]).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -25,7 +26,7 @@ use crate::wire::RouteOverride;
 /// The certification table revision as a literal, for [`MATRIX_REV`] and [`REPORTED_MATRIX_REV`].
 macro_rules! matrix_rev {
     () => {
-        "2026.12.1"
+        "2026.12.2"
     };
 }
 
@@ -56,7 +57,12 @@ pub mod reason {
     pub const ADMIN_PROTECTION: &str = "admin_protection";
     pub const JOIN: &str = "join";
     pub const UAC_SETTING: &str = "uac_setting";
+    /// Another product's sign-in add-on is registered, and the policy does not allow it (`native_other_providers`).
     pub const CREDENTIAL_PROVIDERS: &str = "credential_providers";
+    /// Another product's sign-in add-on is not validly signed, or someone other than an administrator can change it.
+    pub const CREDENTIAL_PROVIDERS_UNVERIFIED: &str = "credential_providers_unverified";
+    /// A credential provider filter is registered. No setting allows one.
+    pub const CREDENTIAL_PROVIDER_FILTERS: &str = "credential_provider_filters";
     pub const LOGON_RIGHTS: &str = "logon_rights";
     pub const POLICY: &str = "policy";
     pub const OVERRIDE: &str = "override";
@@ -69,12 +75,15 @@ pub struct NativeRow {
     pub feature_release: &'static str,
     /// The build number that feature release has (the third part of `10.0.26200.x`).
     pub build: u32,
-    /// The end-to-end lab certified the row (matrix section 5). Until then the route is `unsupported`/`not_installed`.
-    pub certified: bool,
+    /// The route is offered on this feature release: `unsupported` (`not_installed`) where it is not.
+    pub offered: bool,
+    /// The end-to-end lab ran the acceptance tests on this feature release and passed them (matrix section 5). An offered
+    /// row that is not acceptance tested is reported as such (`acceptance_tested` false), and the portal says so.
+    pub acceptance_tested: bool,
     /// What the observer reads without opening "Show more details".
     pub observation: ObservationLevel,
-    /// All three certification conditions for the observer's opening of "Show more details" are recorded (matrix
-    /// section 2): only then may it open it, and only then is `observation` `path` where the path hides behind it.
+    /// The observer may open "Show more details" (matrix section 2): only then is `observation` `path` where the path
+    /// hides behind it. Without it nearly every prompt is `unidentified`, which `native_unidentified` denies by default.
     pub opening_certified: bool,
     /// How a prompt continues after release (gate P1).
     pub continuation: Continuation,
@@ -97,38 +106,45 @@ pub const NATIVE_AUTO_RULES: AutoRules = AutoRules::Off;
 /// after the last input in it (pointer movement included), as the prototype measured it (P1t, matrix section 1).
 pub const PROMPT_LIMIT_S: u32 = 122;
 
-/// The native route's certification table. The first candidate (plan decision U14) is not certified yet: the
-/// prototype's values are recorded in the matrix and certify nothing. They were measured on builds 26200.7840 (gates)
-/// and 26200.9974 (reruns R1 to R9); the prompt limit of 122 s held on both (R3, R4).
-pub const NATIVE_ROWS: &[NativeRow] = &[NativeRow {
-    feature_release: "25H2",
-    build: 26200,
-    certified: false,
-    observation: ObservationLevel::NamePublisher,
-    opening_certified: false,
-    continuation: Continuation::UserYes,
-    long_command_lines: false,
-    prompt_limit_s: PROMPT_LIMIT_S,
-}];
+/// A feature release the route is offered on before the end-to-end lab has run there (the maintainer's decision of
+/// 2026-12-30, matrix section 1). The values are the prototype's, measured on 25H2 only.
+const fn untested(feature_release: &'static str, build: u32) -> NativeRow {
+    NativeRow {
+        feature_release,
+        build,
+        offered: true,
+        acceptance_tested: false,
+        observation: ObservationLevel::NamePublisher,
+        opening_certified: true,
+        continuation: Continuation::UserYes,
+        long_command_lines: false,
+        prompt_limit_s: PROMPT_LIMIT_S,
+    }
+}
 
-/// The lab certification table (feature `lab-certification`, matrix section 5): [`NATIVE_ROWS`] with the candidate
-/// row certified, its opening included, so the end-to-end lab can run the gates on the product. It certifies nothing
-/// for real: a row changes only through the code change of matrix section 5, step 2, citing the lab evidence. Every
-/// other check of the native route applies as in a release build, and automatic rules stay off
-/// ([`NATIVE_AUTO_RULES`]).
-#[cfg(feature = "lab-certification")]
-pub const LAB_ROWS: &[NativeRow] = &[NativeRow {
-    certified: true,
-    opening_certified: true,
-    ..NATIVE_ROWS[0]
-}];
+/// The native route's table. No row is acceptance tested yet. The prototype measured 25H2, on builds 26200.7840 (gates)
+/// and 26200.9974 (reruns R1 to R9); the prompt limit of 122 s held on both (R3, R4). Nothing was measured on the other
+/// releases: where the prompt's layout is not one the observer knows, the prompt is `unidentified`, never misread.
+pub const NATIVE_ROWS: &[NativeRow] = &[
+    untested("25H2", 26200),
+    untested("26H2", 26300),
+    untested("24H2", 26100),
+    untested("23H2", 22631),
+    untested("22H2", 22621),
+    untested("21H2", 22000),
+    // Windows 10
+    untested("22H2", 19045),
+    untested("21H2", 19044),
+];
 
-/// The table this build matches devices against: [`NATIVE_ROWS`], or [`LAB_ROWS`] in a lab certification build.
-#[cfg(not(feature = "lab-certification"))]
+/// The table this build matches devices against. A lab certification build (feature `lab-certification`) uses the same
+/// one and differs only in the `matrix_rev` it reports, so a lab's results are never taken for a release build's.
 const ACTIVE_ROWS: &[NativeRow] = NATIVE_ROWS;
-/// The table this build matches devices against: [`NATIVE_ROWS`], or [`LAB_ROWS`] in a lab certification build.
-#[cfg(feature = "lab-certification")]
-const ACTIVE_ROWS: &[NativeRow] = LAB_ROWS;
+
+/// How a device may be joined for the native route. The released account is a local one that the credential names with
+/// the computer's name, so a domain changes nothing the route relies on. Joined to Entra ID alone was not asked for or
+/// tried, and `unknown` is never accepted.
+const JOINS: [&str; 3] = ["workgroup", "domain", "hybrid"];
 
 /// What the module has installed that the routes need.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,6 +170,9 @@ pub struct Facts {
     pub scan: ScanProvider,
     pub is_vm: bool,
     pub install: Install,
+    /// The policy's `native_other_providers`: other products' sign-in add-ons do not turn the native route off, as long
+    /// as each one passes [`crate::evidence::protected_component`].
+    pub other_providers_allowed: bool,
 }
 
 /// The build number (third part) of a `major.minor.build.ubr` text; 0 when it cannot be read.
@@ -195,7 +214,7 @@ fn native_state<'a>(facts: &Facts, rows: &'a [NativeRow]) -> (RouteState, Option
     if s.admin_protection {
         return unsupported(reason::ADMIN_PROTECTION);
     }
-    if s.join != "workgroup" {
+    if !JOINS.contains(&s.join.as_str()) {
         return unsupported(reason::JOIN);
     }
     if !s.uac.enabled
@@ -204,21 +223,26 @@ fn native_state<'a>(facts: &Facts, rows: &'a [NativeRow]) -> (RouteState, Option
     {
         return unsupported(reason::UAC_SETTING);
     }
-    // Any other credential provider or filter turns the native route off for the whole device: another provider's
-    // DLL runs inside the elevation prompt next to the released password. Remote-support tools often install one.
-    // TODO(per-prompt check): let a technician approve a provider per client (matched by CLSID, Authenticode signer
-    // and a path only administrators can write), re-check that match at every release, and refuse a release only
-    // when a foreign tile is shown on that prompt. Filters stay refused. Until then the device falls back to managed
-    // launch for UAC prompts.
-    if s.credential_providers.third_party > 0 || s.credential_providers.filters > 0 {
+    // Another product's credential provider runs inside the elevation prompt, next to the released password.
+    // Remote-support tools often install one. It turns the native route off for the whole device unless the policy allows
+    // other providers (`native_other_providers`) and each one is validly signed and only administrators can change it.
+    // The facts are read again for every attempt and release, so a provider added or replaced meanwhile counts at once.
+    // Filters stay refused, whatever the policy says.
+    let others = &s.credential_providers;
+    if others.filters > 0 {
+        return unsupported(reason::CREDENTIAL_PROVIDER_FILTERS);
+    }
+    if others.unverified > 0 {
+        return unsupported(reason::CREDENTIAL_PROVIDERS_UNVERIFIED);
+    }
+    if others.third_party > 0 && !facts.other_providers_allowed {
         return unsupported(reason::CREDENTIAL_PROVIDERS);
     }
     if s.logon_rights.temp_account_interactive != "allowed" || s.logon_rights.smartcard_required {
         return unsupported(reason::LOGON_RIGHTS);
     }
-    // Matrix section 1: `unsupported` (`not_installed`) until the row is certified; the elevation provider is then
-    // registered only where it is.
-    if !row.certified || !facts.install.elevprov_registered {
+    // Matrix section 1: the elevation provider is registered only where the row offers the route.
+    if !row.offered || !facts.install.elevprov_registered {
         return unsupported(reason::NOT_INSTALLED);
     }
     (RouteState::Certified, None, Some(row))
@@ -233,6 +257,7 @@ fn report(state: RouteState, reason: Option<&str>, identity: Identity) -> RouteR
         observation: None,
         continuation: None,
         auto_rules: None,
+        acceptance_tested: None,
     }
 }
 
@@ -296,6 +321,7 @@ pub fn compute(facts: &Facts, overrides: &[RouteOverride], rows: &[NativeRow]) -
     let native_row = row.filter(|_| native_uac.state == RouteState::Certified);
     native_uac.observation = Some(native_row.map_or(ObservationLevel::None, observation_level));
     native_uac.continuation = native_row.map(|row| row.continuation);
+    native_uac.acceptance_tested = native_row.map(|row| row.acceptance_tested);
     // Native route only, always set, always `off` (C1, rerun ruling).
     native_uac.auto_rules = Some(NATIVE_AUTO_RULES);
 
@@ -458,37 +484,79 @@ fn surfaces(managed: bool, fixed: bool, native: bool, technician: bool) -> Vec<S
 
 // ------------------------------------------------------------------ detection
 
-/// Counts the providers (or filters) that are neither Windows' own nor this module's. An entry whose DLL cannot be
-/// checked counts; a list that cannot be read counts as one (fail closed: the native route needs zero). `Disabled`
-/// removes a provider from the count, as Windows documents for providers; a filter counts whatever its `Disabled`
-/// value, as nothing says Windows skips one (security review F16).
-fn third_party(which: &str, own: &[&str], system32: &std::path::Path) -> u32 {
+/// The providers (or filters) that are neither Windows' own nor this module's.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Others {
+    count: u32,
+    /// How many of them [`crate::evidence::protected_component`] refuses.
+    unverified: u32,
+    /// Each one in words, for the log.
+    notes: Vec<String>,
+}
+
+/// Finds the providers (or filters) that are neither Windows' own nor this module's. An entry whose DLL cannot be
+/// checked counts, as unverified; a list that cannot be read counts as one such entry (fail closed). `Disabled` removes a
+/// provider from the count, as Windows documents for providers; a filter counts whatever its `Disabled` value, as nothing
+/// says Windows skips one (security review F16).
+fn third_party(which: &str, own: &[&str], system32: &std::path::Path) -> Others {
     let honors_disabled = which == "Credential Providers";
     let entries = match sys::platform::credential_provider_entries(which) {
         Ok(entries) => entries,
         Err(e) => {
-            log::warn!(target: "caps", "{which} could not be read: {e}");
-            return 1;
+            return Others {
+                count: 1,
+                unverified: 1,
+                notes: vec![format!("{which} could not be read: {e}")],
+            };
         }
     };
-    let mut count = 0;
+    let mut others = Others::default();
     for entry in entries {
         if (entry.disabled && honors_disabled) || own.iter().any(|c| c.eq_ignore_ascii_case(&entry.clsid)) {
             continue;
         }
-        let windows = entry.dll.as_deref().is_some_and(|dll| {
-            let full = if dll.contains('\\') {
+        let full = entry.dll.as_deref().map(|dll| {
+            if dll.contains('\\') {
                 dll.to_string()
             } else {
                 format!("{}\\{dll}", system32.display())
-            };
-            crate::evidence::windows_component(&full, system32)
+            }
         });
-        if !windows {
-            count += 1;
+        if full
+            .as_deref()
+            .is_some_and(|dll| crate::evidence::windows_component(dll, system32))
+        {
+            continue;
         }
+        others.count += 1;
+        let checked = match full.as_deref() {
+            Some(dll) => crate::evidence::protected_component(dll),
+            None => Err("no DLL is registered for it".to_string()),
+        };
+        others.unverified += u32::from(checked.is_err());
+        others.notes.push(crate::util::clean_text(&format!(
+            "{which} {} ({}): {}",
+            entry.clsid,
+            full.as_deref().unwrap_or("no DLL"),
+            match &checked {
+                Ok(signer) => format!("signed by {signer}, and only administrators can change it"),
+                Err(why) => format!("not accepted: {why}"),
+            }
+        )));
     }
-    count
+    others
+}
+
+/// Logs the other products' sign-in add-ons when they differ from the last time: the capability report only counts them.
+fn log_others(notes: Vec<String>) {
+    static LAST: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+    if *last != notes {
+        for note in &notes {
+            log::info!(target: "caps", "another product's sign-in add-on: {note}");
+        }
+        *last = notes;
+    }
 }
 
 /// Reads every fact the report needs from this device.
@@ -510,6 +578,14 @@ pub fn detect() -> Facts {
             .any(|e| e.clsid.eq_ignore_ascii_case(ELEVPROV_CLSID) && e.dll.is_some())
     });
     let defender = crate::evidence::posture().defender_active;
+    let providers = third_party("Credential Providers", &own, &system32);
+    let filters = third_party("Credential Provider Filters", &own, &system32);
+    let credential_providers = CredentialProviderFacts {
+        third_party: providers.count,
+        unverified: providers.unverified,
+        filters: filters.count,
+    };
+    log_others(providers.notes.into_iter().chain(filters.notes).collect());
     Facts {
         feature_release: p::feature_release(&os.build),
         build,
@@ -524,10 +600,7 @@ pub fn detect() -> Facts {
             lsa_protection: processes.as_deref().and_then(p::lsa_protection),
             hvci,
             join: p::join().into(),
-            credential_providers: CredentialProviderFacts {
-                third_party: third_party("Credential Providers", &own, &system32),
-                filters: third_party("Credential Provider Filters", &own, &system32),
-            },
+            credential_providers,
             logon_rights: LogonRightFacts {
                 temp_account_interactive: p::temp_account_interactive().into(),
                 smartcard_required: p::smartcard_required(),
@@ -543,18 +616,25 @@ pub fn detect() -> Facts {
             qr_login: sys::reg::read_install_state().map(|(_, qr)| qr),
             elevprov_registered,
         },
+        other_providers_allowed: other_providers_allowed(),
     }
 }
 
 static FACTS: Mutex<Option<(Instant, Facts)>> = Mutex::new(None);
 static OVERRIDES: Mutex<Vec<RouteOverride>> = Mutex::new(Vec::new());
+/// The policy's `native_other_providers`; false until a policy says otherwise.
+static OTHER_PROVIDERS: AtomicBool = AtomicBool::new(false);
 
 /// The detected facts, read again when older than [`FACTS_TTL`].
 fn facts() -> Facts {
     let mut cached = FACTS.lock().unwrap_or_else(|p| p.into_inner());
     if let Some((at, facts)) = cached.as_ref() {
         if at.elapsed() < FACTS_TTL {
-            return facts.clone();
+            // The policy's answer is never a cached one.
+            return Facts {
+                other_providers_allowed: other_providers_allowed(),
+                ..facts.clone()
+            };
         }
     }
     let facts = detect();
@@ -582,6 +662,17 @@ pub fn refresh() {
 #[allow(dead_code)] // Called by the broker's policy handling (WS3), see the WS4 hand-over.
 pub fn set_route_overrides(overrides: &[RouteOverride]) {
     *OVERRIDES.lock().unwrap_or_else(|p| p.into_inner()) = overrides.to_vec();
+}
+
+/// Records the `native_other_providers` of the policy now in force. The broker calls it with [`set_route_overrides`];
+/// `install` and `repair`, which have no policy, call it with what the broker last recorded in the install state.
+pub fn set_other_providers_allowed(allowed: bool) {
+    OTHER_PROVIDERS.store(allowed, Ordering::SeqCst);
+}
+
+/// The `native_other_providers` in force ([`set_other_providers_allowed`]).
+pub fn other_providers_allowed() -> bool {
+    OTHER_PROVIDERS.load(Ordering::SeqCst)
 }
 
 fn overrides() -> Vec<RouteOverride> {
@@ -690,7 +781,8 @@ mod tests {
     use super::*;
     use crate::wire::v2::UacFacts;
 
-    /// The first candidate configuration (Windows 11 25H2, workgroup, standard user, console), everything installed.
+    /// The configuration the prototype measured (Windows 11 25H2, workgroup, standard user, console), everything
+    /// installed.
     fn candidate() -> Facts {
         Facts {
             build: "10.0.26200.7840".into(),
@@ -713,6 +805,7 @@ mod tests {
                 join: "workgroup".into(),
                 credential_providers: CredentialProviderFacts {
                     third_party: 0,
+                    unverified: 0,
                     filters: 0,
                 },
                 logon_rights: LogonRightFacts {
@@ -730,11 +823,19 @@ mod tests {
                 qr_login: Some(true),
                 elevprov_registered: true,
             },
+            other_providers_allowed: false,
         }
     }
 
-    const CERTIFIED: &[NativeRow] = &[NativeRow {
-        certified: true,
+    /// One acceptance tested row that may not open the details, so the tests tell each field apart.
+    const TESTED: &[NativeRow] = &[NativeRow {
+        acceptance_tested: true,
+        opening_certified: false,
+        ..NATIVE_ROWS[0]
+    }];
+    /// A row the table does not offer.
+    const NOT_OFFERED: &[NativeRow] = &[NativeRow {
+        offered: false,
         ..NATIVE_ROWS[0]
     }];
 
@@ -758,9 +859,9 @@ mod tests {
             opening_certified: true,
             observation: ObservationLevel::Path,
             continuation: Continuation::Auto,
-            ..CERTIFIED[0]
+            ..TESTED[0]
         }];
-        for rows in [NATIVE_ROWS, CERTIFIED, &every_row[..]] {
+        for rows in [NATIVE_ROWS, TESTED, NOT_OFFERED, &every_row[..]] {
             let n = compute(&candidate(), &[], rows).routes.native_uac;
             assert_eq!(n.auto_rules, Some(AutoRules::Off));
         }
@@ -772,12 +873,61 @@ mod tests {
         assert!(NATIVE_ROWS.iter().all(|r| r.prompt_limit_s == 122));
     }
 
+    /// The shipped table (the maintainer's decision of 2026-12-30): the route is offered on every listed release, each
+    /// report says it is not acceptance tested, and a release that is not listed stays unsupported.
     #[test]
-    fn the_shipped_table_certifies_no_native_route() {
+    fn the_shipped_table_offers_the_listed_releases_as_not_acceptance_tested() {
+        assert_eq!(MATRIX_REV, "2026.12.2");
+        assert!(NATIVE_ROWS
+            .iter()
+            .all(|r| r.offered && !r.acceptance_tested && r.opening_certified && !r.long_command_lines));
+        let releases = [
+            ("26H2", 26300),
+            ("25H2", 26200),
+            ("24H2", 26100),
+            ("23H2", 22631),
+            ("22H2", 22621),
+            ("21H2", 22000),
+            ("22H2", 19045),
+            ("21H2", 19044),
+        ];
+        assert_eq!(NATIVE_ROWS.len(), releases.len());
+        for (release, build) in releases {
+            let mut facts = candidate();
+            facts.build = format!("10.0.{build}.1000");
+            facts.feature_release = Some(release.into());
+            let c = compute(&facts, &[], NATIVE_ROWS);
+            assert_eq!((c.v, c.matrix_rev.as_str()), (2, REPORTED_MATRIX_REV));
+            let n = c.routes.native_uac;
+            assert_eq!((n.state, n.reason), (RouteState::Certified, None), "{release} {build}");
+            assert_eq!(n.acceptance_tested, Some(false), "{release} {build}");
+            assert_eq!(n.observation, Some(ObservationLevel::Path));
+            assert_eq!(n.auto_rules, Some(AutoRules::Off));
+            assert!(opening_certified(&facts, &[], NATIVE_ROWS));
+            // The name Windows gives the build is the one the table's fallback uses.
+            assert_eq!(sys::platform::feature_release_of(None, build).as_deref(), Some(release));
+        }
+        for (release, build) in [("22H2", 26200), ("1809", 17763), ("27H2", 27000)] {
+            let mut facts = candidate();
+            facts.build = format!("10.0.{build}.1000");
+            facts.feature_release = Some(release.into());
+            assert_eq!(
+                native(&facts, NATIVE_ROWS),
+                unsupported(reason::OS_BUILD),
+                "{release} {build}"
+            );
+        }
+        let n = compute(&candidate(), &[], TESTED).routes.native_uac;
+        assert_eq!(n.acceptance_tested, Some(true));
         let c = compute(&candidate(), &[], NATIVE_ROWS);
-        assert_eq!(c.v, 2);
-        assert_eq!(MATRIX_REV, "2026.12.1");
-        assert_eq!(c.matrix_rev, REPORTED_MATRIX_REV);
+        for r in [c.routes.fixed_task, c.routes.managed_launch, c.routes.technician_login] {
+            assert_eq!(r.acceptance_tested, None, "native route only");
+        }
+    }
+
+    #[test]
+    fn a_row_that_is_not_offered_gives_no_native_route() {
+        let c = compute(&candidate(), &[], NOT_OFFERED);
         let n = &c.routes.native_uac;
         assert_eq!(
             (n.state, n.reason.as_deref()),
@@ -787,10 +937,9 @@ mod tests {
         assert_eq!(n.continuation, None);
         assert_eq!(n.auto_rules, Some(AutoRules::Off));
         assert_eq!(n.identity, Identity::TempAccount);
-        assert!(NATIVE_ROWS.iter().all(|r| !r.long_command_lines));
-        assert_eq!(class_rules_for(&candidate(), &[], NATIVE_ROWS), Default::default());
-        assert!(!opening_certified(&candidate(), &[], NATIVE_ROWS));
-        assert!(NATIVE_ROWS.iter().all(|r| !r.certified && !r.opening_certified));
+        assert_eq!(n.acceptance_tested, None);
+        assert_eq!(class_rules_for(&candidate(), &[], NOT_OFFERED), Default::default());
+        assert!(!opening_certified(&candidate(), &[], NOT_OFFERED));
         let native_rows: Vec<_> = c
             .surfaces
             .iter()
@@ -802,56 +951,20 @@ mod tests {
         );
     }
 
-    /// Without `lab-certification` (the default, so plain `cargo test`, clippy and release builds) the broker matches
-    /// devices against the shipped table and reports the plain revision.
-    #[cfg(not(feature = "lab-certification"))]
+    /// Every build uses the shipped table. A lab certification build (feature `lab-certification`) says it is one in
+    /// every report, so the server can refuse it (review B1).
     #[test]
-    fn a_default_build_uses_the_shipped_table() {
+    fn only_a_lab_build_reports_the_lab_revision() {
         assert_eq!(ACTIVE_ROWS, NATIVE_ROWS);
-        assert_eq!(REPORTED_MATRIX_REV, "2026.12.1");
-        assert_eq!(native(&candidate(), ACTIVE_ROWS), unsupported(reason::NOT_INSTALLED));
-    }
-
-    /// A lab certification build (matrix section 5): the candidate row is certified, its opening included, nothing
-    /// else differs from the shipped table, every other check still applies, and every report says it is a lab build.
-    #[cfg(feature = "lab-certification")]
-    #[test]
-    fn a_lab_build_certifies_the_candidate_row_and_says_so() {
-        assert_eq!(ACTIVE_ROWS, LAB_ROWS);
-        assert_eq!(REPORTED_MATRIX_REV, "2026.12.1-lab");
-        assert_eq!(LAB_ROWS.len(), NATIVE_ROWS.len());
-        for (lab, shipped) in LAB_ROWS.iter().zip(NATIVE_ROWS) {
-            assert!(lab.certified && lab.opening_certified);
-            let uncertified = NativeRow {
-                certified: false,
-                opening_certified: false,
-                ..*lab
-            };
-            assert_eq!(uncertified, *shipped);
-        }
-
-        let c = compute(&candidate(), &[], ACTIVE_ROWS);
-        assert_eq!(c.matrix_rev, "2026.12.1-lab");
-        let n = &c.routes.native_uac;
-        assert_eq!((n.state, n.reason.as_deref()), (RouteState::Certified, None));
-        assert_eq!(n.observation, Some(ObservationLevel::Path));
-        assert_eq!(n.auto_rules, Some(AutoRules::Off));
-        assert!(class_rules_for(&candidate(), &[], ACTIVE_ROWS).opening_certified);
-
-        let mut domain = candidate();
-        domain.security.join = "domain".into();
-        assert_eq!(native(&domain, ACTIVE_ROWS), unsupported(reason::JOIN));
-        let mut other_build = candidate();
-        other_build.build = "10.0.26100.4000".into();
-        other_build.feature_release = Some("24H2".into());
-        assert_eq!(native(&other_build, ACTIVE_ROWS), unsupported(reason::OS_BUILD));
+        let lab = cfg!(feature = "lab-certification");
+        assert_eq!(REPORTED_MATRIX_REV, if lab { "2026.12.2-lab" } else { "2026.12.2" });
         let mut unregistered = candidate();
         unregistered.install.elevprov_registered = false;
         assert_eq!(native(&unregistered, ACTIVE_ROWS), unsupported(reason::NOT_INSTALLED));
         assert_eq!(
             native_state_before_registration(unregistered, &[], ACTIVE_ROWS),
             RouteState::Certified,
-            "the installer registers the elevation provider in a lab build"
+            "the installer registers the elevation provider"
         );
     }
 
@@ -930,12 +1043,12 @@ mod tests {
 
     #[test]
     fn native_reasons_in_order() {
-        assert_eq!(native(&candidate(), CERTIFIED), (RouteState::Certified, None));
+        assert_eq!(native(&candidate(), TESTED), (RouteState::Certified, None));
 
         let with = |f: &dyn Fn(&mut Facts)| {
             let mut facts = candidate();
             f(&mut facts);
-            native(&facts, CERTIFIED)
+            native(&facts, TESTED)
         };
         assert_eq!(
             with(&|f| f.product_type = ProductType::Server),
@@ -952,7 +1065,14 @@ mod tests {
             with(&|f| f.security.admin_protection = true),
             unsupported("admin_protection")
         );
-        for join in ["domain", "entra", "hybrid", "unknown"] {
+        for join in ["domain", "hybrid"] {
+            assert_eq!(
+                with(&|f| f.security.join = join.into()),
+                (RouteState::Certified, None),
+                "{join}"
+            );
+        }
+        for join in ["entra", "unknown", ""] {
             assert_eq!(with(&|f| f.security.join = join.into()), unsupported("join"), "{join}");
         }
         assert_eq!(with(&|f| f.security.uac.enabled = false), unsupported("uac_setting"));
@@ -970,14 +1090,34 @@ mod tests {
             with(&|f| f.security.uac.secure_desktop = false),
             unsupported("uac_setting")
         );
-        assert_eq!(
-            with(&|f| f.security.credential_providers.third_party = 1),
-            unsupported("credential_providers")
-        );
-        assert_eq!(
-            with(&|f| f.security.credential_providers.filters = 1),
-            unsupported("credential_providers")
-        );
+        // Other products' sign-in add-ons: off unless the policy allows them, and then only verified ones. A filter is
+        // never allowed.
+        let others = |third_party, unverified, filters, allowed| {
+            with(&|f| {
+                f.security.credential_providers = CredentialProviderFacts {
+                    third_party,
+                    unverified,
+                    filters,
+                };
+                f.other_providers_allowed = allowed;
+            })
+        };
+        assert_eq!(others(0, 0, 0, true), (RouteState::Certified, None));
+        assert_eq!(others(1, 0, 0, false), unsupported("credential_providers"));
+        assert_eq!(others(5, 0, 0, true), (RouteState::Certified, None));
+        for allowed in [false, true] {
+            assert_eq!(
+                others(2, 1, 0, allowed),
+                unsupported("credential_providers_unverified"),
+                "{allowed}"
+            );
+            assert_eq!(
+                others(0, 0, 1, allowed),
+                unsupported("credential_provider_filters"),
+                "{allowed}"
+            );
+            assert_eq!(others(2, 1, 1, allowed), unsupported("credential_provider_filters"));
+        }
         for rights in ["denied", "unknown"] {
             assert_eq!(
                 with(&|f| f.security.logon_rights.temp_account_interactive = rights.into()),
@@ -996,24 +1136,24 @@ mod tests {
         let mut unregistered = candidate();
         unregistered.install.elevprov_registered = false;
         assert_eq!(
-            native_state_before_registration(unregistered.clone(), &[], CERTIFIED),
+            native_state_before_registration(unregistered.clone(), &[], TESTED),
             RouteState::Certified
         );
         assert_eq!(
-            native_state_before_registration(unregistered.clone(), &[], NATIVE_ROWS),
+            native_state_before_registration(unregistered.clone(), &[], NOT_OFFERED),
             RouteState::Unsupported,
-            "the shipped row is not certified"
+            "the row is not offered"
         );
-        let mut domain = unregistered;
-        domain.security.join = "domain".into();
+        let mut entra = unregistered;
+        entra.security.join = "entra".into();
         assert_eq!(
-            native_state_before_registration(domain, &[], CERTIFIED),
+            native_state_before_registration(entra, &[], TESTED),
             RouteState::Unsupported
         );
         // The first failing check wins.
         assert_eq!(
             with(&|f| {
-                f.security.join = "domain".into();
+                f.security.join = "entra".into();
                 f.security.uac.enabled = false;
             }),
             unsupported("join")
@@ -1022,7 +1162,7 @@ mod tests {
 
     #[test]
     fn native_observation_and_continuation_only_where_certified() {
-        let c = compute(&candidate(), &[], CERTIFIED);
+        let c = compute(&candidate(), &[], TESTED);
         let n = &c.routes.native_uac;
         assert_eq!(
             n.observation,
@@ -1035,36 +1175,34 @@ mod tests {
             Some(AutoRules::Off),
             "a certified row still has automatic rules off"
         );
-        assert!(!opening_certified(&candidate(), &[], CERTIFIED));
+        assert!(!opening_certified(&candidate(), &[], TESTED));
         let rules_on = [NativeRow {
             long_command_lines: true,
-            ..CERTIFIED[0]
+            ..TESTED[0]
         }];
         assert!(class_rules_for(&candidate(), &[], &rules_on).long_command_lines);
-        let mut domain_joined = candidate();
-        domain_joined.security.join = "domain".into();
-        assert!(!class_rules_for(&domain_joined, &[], &rules_on).long_command_lines);
+        let mut entra_joined = candidate();
+        entra_joined.security.join = "entra".into();
+        assert!(!class_rules_for(&entra_joined, &[], &rules_on).long_command_lines);
         // WS5a item 8: the prompt limit comes from the certified row, else the prototype's value.
         let longer = [NativeRow {
             prompt_limit_s: 150,
-            ..CERTIFIED[0]
+            ..TESTED[0]
         }];
         assert_eq!(prompt_limit_for(&candidate(), &[], &longer), 150);
-        assert_eq!(prompt_limit_for(&domain_joined, &[], &longer), PROMPT_LIMIT_S);
+        assert_eq!(prompt_limit_for(&entra_joined, &[], &longer), PROMPT_LIMIT_S);
         assert_eq!(prompt_limit_for(&candidate(), &[], NATIVE_ROWS), PROMPT_LIMIT_S);
         let with_opening = [NativeRow {
             opening_certified: true,
-            ..CERTIFIED[0]
+            ..TESTED[0]
         }];
         let n = compute(&candidate(), &[], &with_opening).routes.native_uac;
         assert_eq!(n.observation, Some(ObservationLevel::Path));
         assert!(opening_certified(&candidate(), &[], &with_opening));
         // Not on another configuration, nor under an override.
-        let mut domain = candidate();
-        domain.security.join = "domain".into();
-        let n = compute(&domain, &[], &with_opening).routes.native_uac;
+        let n = compute(&entra_joined, &[], &with_opening).routes.native_uac;
         assert_eq!((n.observation, n.continuation), (Some(ObservationLevel::None), None));
-        assert!(!opening_certified(&domain, &[], &with_opening));
+        assert!(!opening_certified(&entra_joined, &[], &with_opening));
         let o = [RouteOverride {
             route: Route::NativeUac,
             min_build: None,
@@ -1077,7 +1215,7 @@ mod tests {
         assert!(!opening_certified(&candidate(), &o, &with_opening));
 
         // Native surfaces where certified.
-        let c = compute(&candidate(), &[], CERTIFIED);
+        let c = compute(&candidate(), &[], TESTED);
         let row = |name: &str| c.surfaces.iter().find(|r| r.surface == name).unwrap().clone();
         let m = row("manifest_elevation");
         assert_eq!(
@@ -1104,7 +1242,7 @@ mod tests {
             max_build: max.map(str::to_string),
             reason: None,
         };
-        let state = |overrides: &[RouteOverride]| compute(&candidate(), overrides, CERTIFIED).routes;
+        let state = |overrides: &[RouteOverride]| compute(&candidate(), overrides, TESTED).routes;
         let r = state(&[o(Route::ManagedLaunch, Some("10.0.26200"), Some("10.0.26200"))]);
         assert_eq!(
             (r.managed_launch.state, r.managed_launch.reason.as_deref()),
@@ -1159,7 +1297,7 @@ mod tests {
                         max_build: max.map(str::to_string),
                         reason: None,
                     }];
-                    let state = compute(&facts, &o, CERTIFIED).routes.managed_launch.state;
+                    let state = compute(&facts, &o, TESTED).routes.managed_launch.state;
                     assert_eq!(
                         state == RouteState::Off,
                         crate::grant::route_overridden(&o, Route::ManagedLaunch, build),
@@ -1172,7 +1310,7 @@ mod tests {
 
     #[test]
     fn the_report_serializes_like_the_sample() {
-        let mut c = compute(&candidate(), &[], CERTIFIED);
+        let mut c = compute(&candidate(), &[], NATIVE_ROWS);
         // The sample shows a release build; a lab certification build reports the same revision with `-lab`.
         assert_eq!(c.matrix_rev, REPORTED_MATRIX_REV);
         c.matrix_rev = MATRIX_REV.into();
@@ -1193,8 +1331,7 @@ mod tests {
         c.surfaces.retain(|r| wanted.contains(&r.surface));
         let mut ours = serde_json::to_value(&c).unwrap();
         let mut theirs = sample["capabilities"].clone();
-        // The sample shows the native route as certified on name and publisher, as a certified row would; its
-        // packaged-app row predates the matrix's surface table (section 4), which this build follows.
+        // The sample's packaged-app row predates the matrix's surface table (section 4), which this build follows.
         for v in [&mut ours, &mut theirs] {
             v["surfaces"]
                 .as_array_mut()
@@ -1217,12 +1354,11 @@ mod tests {
         assert!(
             ["allowed", "denied", "unknown"].contains(&facts.security.logon_rights.temp_account_interactive.as_str())
         );
+        let others = &facts.security.credential_providers;
+        assert!(others.unverified <= others.third_party, "{others:?}");
+        assert!(!facts.other_providers_allowed, "no policy, so not allowed");
         let c = compute(&facts, &[], NATIVE_ROWS);
-        assert_ne!(
-            c.routes.native_uac.state,
-            RouteState::Certified,
-            "no row is certified in this build"
-        );
+        assert_ne!(c.routes.native_uac.acceptance_tested, Some(true));
         eprintln!("{}", serde_json::to_string_pretty(&c.security).unwrap());
     }
 }
