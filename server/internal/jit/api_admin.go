@@ -189,7 +189,7 @@ func limitsJSON() map[string]any {
 }
 
 // looseningBools are settings whose true value is less strict.
-var looseningBools = []string{"qr_login", "techmode", "techmode_convenience_ok"}
+var looseningBools = []string{"qr_login", "techmode", "techmode_convenience_ok", "native_other_providers"}
 
 // PUT /jit/settings {client_id, settings}. The submitted keys are merged into that level's stored values (a key sent as
 // null is removed, so it inherits again). Administrators may set anything within the hard limits; for anyone else the
@@ -1071,7 +1071,7 @@ func (m *module) getDevice(w http.ResponseWriter, r *http.Request) error {
 					state, why := routeState(b, rt, st.RouteOverrides)
 					rep := routeOf(b.report().Routes, rt)
 					routes[string(rt)] = map[string]any{"state": state, "reason": nilIfEmpty(why), "adapter_rev": rep.AdapterRev,
-						"auto_rules": rep.AutoRules, "automatic": automaticOn(b, rt, st.RouteOverrides)}
+						"auto_rules": rep.AutoRules, "automatic": automaticOn(b, rt, st.RouteOverrides), "acceptance_tested": rep.AcceptanceTested}
 				}
 				out["routes"] = routes
 			}

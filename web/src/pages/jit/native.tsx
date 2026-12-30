@@ -4,7 +4,7 @@
 // follows docs/jit-admin.md section 9: an approval releases a credential to Windows; it does not choose the program.
 import { AlertTriangle, CheckCircle2, CircleDashed, CircleHelp, LockKeyhole, MinusCircle, XCircle } from "lucide-react";
 import type { ReactNode } from "react";
-import { Badge, Card, cx, type Tone } from "@/components/ui";
+import { Badge, Card, cx, Tooltip, type Tone } from "@/components/ui";
 import { fmtDateTime } from "@/lib/format";
 import type { Evidence, RequestAttempt, RequestDetail, TraceEntry } from "./api";
 import type {
@@ -33,9 +33,9 @@ export function RouteBadge({ route }: { route: string | null | undefined }) {
 }
 
 export const ROUTE_STATES: Record<RouteState, { label: string; tone: Tone; help: string }> = {
-  certified: { label: "Supported", tone: "green", help: "Tested on this Windows configuration; the server sends work for it." },
+  certified: { label: "Supported", tone: "green", help: "The server sends work for it." },
   handoff: { label: "Admin Access app only", tone: "yellow", help: "The UAC prompt sends the user to the Admin Access app; no credential is given to Windows." },
-  unsupported: { label: "Not supported", tone: "red", help: "Not tested on this Windows configuration; the server refuses work for it." },
+  unsupported: { label: "Not supported", tone: "red", help: "It cannot be used on this device as it is; the server refuses work for it." },
   off: { label: "Off", tone: "gray", help: "Turned off by policy or a build override." },
 };
 
@@ -44,15 +44,33 @@ export function RouteStateBadge({ state }: { state: string | null | undefined })
   return <Badge tone={s?.tone ?? "gray"}>{s?.label ?? (state ? sentence(state) : "Not reported")}</Badge>;
 }
 
+/**
+ * The native route is offered on Windows releases where the acceptance tests have not run yet (the maintainer's decision
+ * of 2026-12-30). Anything but true says so: a report that leaves it out was not tested either.
+ */
+export const notAcceptanceTested = (route: string, r: { state?: string; acceptance_tested?: boolean | null } | null | undefined) =>
+  route === "native_uac" && r?.state === "certified" && r.acceptance_tested !== true;
+export const NOT_ACCEPTANCE_TESTED = "UAC prompt requests are not acceptance tested on this Windows version yet. If Admin Access does not recognize the prompt, the request is refused unless the client's settings send it to a technician.";
+
+export function NotAcceptanceTestedBadge() {
+  return (
+    <Tooltip content={NOT_ACCEPTANCE_TESTED}>
+      <span tabIndex={0}><Badge tone="yellow">Not acceptance tested yet</Badge></span>
+    </Tooltip>
+  );
+}
+
 /** Why a method (route) is not supported (section 12.1). */
 export const ROUTE_REASONS: Record<string, string> = {
-  not_installed: "A file of Admin Access that this method needs is missing",
-  os_build: "This Windows build is not supported",
+  not_installed: "Off in the device's RMM policy, or not set up on the device yet",
+  os_build: "This Windows version is not supported",
   product_type: "Windows Server or a domain controller",
   admin_protection: "Administrator protection is on",
-  join: "Joined to a domain or Entra ID",
+  join: "Joined to Entra ID only, or how it is joined could not be read",
   uac_setting: "UAC is off, denies requests, or does not use the secure desktop",
-  credential_providers: "Other credential providers or filters are present",
+  credential_providers: "Another program's sign-in add-on is installed, and the settings for UAC prompts do not allow that",
+  credential_providers_unverified: "Another program's sign-in add-on is not validly signed, or users can change it",
+  credential_provider_filters: "Another program controls which sign-in options Windows shows (a credential provider filter)",
   logon_rights: "Temporary accounts cannot sign in locally, or smart cards are required",
   enforcement: "A protection this method needs is not available",
   policy: "Turned off in the device's RMM policy",

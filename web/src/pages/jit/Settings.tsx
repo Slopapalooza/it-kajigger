@@ -38,7 +38,7 @@ type Unit = "min" | "s" | "h" | "d" | "n";
 
 /** zeroOff: 0 turns the setting off (the loosest value); otherwise the limit's range applies. `count` names a plain number. */
 type NumItem = { kind: "num"; key: NumKey; label: string; unit: Unit; count?: string; help?: string; zeroOff?: boolean; advanced?: boolean };
-type BoolItem = { kind: "bool"; key: BoolKey; label: string; help?: string; loosening?: boolean; note?: string; advanced?: boolean };
+type BoolItem = { kind: "bool"; key: BoolKey; label: string; help?: string; loosening?: boolean; yesNo?: boolean; note?: string; advanced?: boolean };
 type ChoiceItem = { kind: "choice"; key: ChoiceKey; advanced?: boolean };
 type TextItem = { kind: "text"; key: TextKey; label: string; help?: string; long?: boolean; short?: boolean; advanced?: boolean };
 type WarnItem = { kind: "warn"; advanced?: boolean };
@@ -132,6 +132,9 @@ const SECTIONS: Section[] = [
       { kind: "choice", key: "native_displayed" },
       { kind: "choice", key: "native_unidentified" },
       { kind: "choice", key: "native_auto_continue" },
+      { kind: "bool", key: "native_other_providers", label: "Allow UAC prompt requests on devices with other sign-in add-ons", loosening: true, yesNo: true,
+        help: "Remote support tools often install one, even when that feature is not in use. Windows loads it into every UAC prompt, where it could see the temporary administrator's credential. Every add-on must be validly signed and in a folder only administrators can change; otherwise UAC prompt requests stay off on that device.",
+        note: "Needs agent 0.1.52 or later. A change reaches a device within a few minutes." },
       { kind: "num", key: "native_wait_s", label: "Tell the user the request is still waiting after", unit: "s", help: `The prompt stays open, and the user may choose No without losing the request. At most ${NATIVE_WAIT_MAX_S} seconds: Windows closes the prompt about two minutes after the last input.` },
       { kind: "num", key: "native_auth_s", label: "Take back the credential given to Windows after at most", unit: "s", advanced: true, help: "The temporary administrator's credential is closed when it signs in, or at this limit. This does not end work that already started; the end of the admin session does." },
       { kind: "num", key: "native_quiet_s", label: "End the admin session once no program has run for", unit: "s", advanced: true, help: "An admin session from a UAC prompt ends early when the temporary administrator has had no running program this long." },
@@ -448,8 +451,8 @@ export default function Settings() {
     const inherited = !!parent[it.key];
     return (
       <SettingRow key={it.key} label={it.label} help={it.help} error={boolProblem(it)} note={it.note ? <RowNote>{it.note}</RowNote> : undefined}>
-        <SwitchControl label={it.label} checked={own ?? inherited} onChange={(v) => set({ [it.key]: v } as Partial<JitSettings>)} />
-        <Source isSet={own !== undefined} parentWord={parentWord} parentShown={inherited ? "on" : "off"} onReset={() => reset(it.key)} />
+        <SwitchControl label={it.label} checked={own ?? inherited} yesNo={it.yesNo} onChange={(v) => set({ [it.key]: v } as Partial<JitSettings>)} />
+        <Source isSet={own !== undefined} parentWord={parentWord} parentShown={it.yesNo ? (inherited ? "Yes" : "No") : inherited ? "on" : "off"} onReset={() => reset(it.key)} />
       </SettingRow>
     );
   };

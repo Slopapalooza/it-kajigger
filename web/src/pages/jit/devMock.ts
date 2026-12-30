@@ -181,7 +181,7 @@ const defaults = {
   pending_lifetime_s: 1800, redeem_s: 300, qr_challenge_s: 60, qr_logon_s: 60, app_max_s: 1800, techmode_default_s: 900, techmode_max_s: 3600, login_default_s: 1800,
   login_max_s: 3600, inactivity_s: 300, denial_cooldown_s: 300, closure_grace_s: 60, warn_before_s: [300, 60], qr_login: false, techmode: true,
   techmode_hotkey: "Ctrl+Alt+Shift+F12", request_rate_per_hour: 10, offline_max_policy_age_s: 86400, offline_max_lease_s: 1800, pilot_rule_days: 14, route_overrides: [],
-  attempt_grant_s: 60, native_wait_s: 100, native_auth_s: 30, native_quiet_s: 15, native_unidentified: "deny", native_displayed: "technician", native_auto_continue: "off",
+  attempt_grant_s: 60, native_wait_s: 100, native_auth_s: 30, native_quiet_s: 15, native_unidentified: "deny", native_displayed: "technician", native_auto_continue: "off", native_other_providers: false,
   presence_loss_close_techmode_s: 120, presence_loss_close_login_s: 0,
   evidence_max_age_s: 900, techmode_convenience_ok: false, notify_new_requests: true, company_name: "", support_phone: "", support_email: "", request_text: "",
   denied_text: "", approved_text: "",
@@ -499,13 +499,13 @@ const capabilities2 = () => ({
   security: {
     admin_protection: false, uac: { enabled: true, user_prompt: "credentials_secure_desktop", secure_desktop: true, enumerate_admins: false },
     app_control: "off", applocker: "off", credential_guard: true, lsa_protection: true, hvci: null, join: "workgroup",
-    credential_providers: { third_party: 0, filters: 0 }, logon_rights: { temp_account_interactive: "allowed", smartcard_required: false },
+    credential_providers: { third_party: 2, unverified: 1, filters: 0 }, logon_rights: { temp_account_interactive: "allowed", smartcard_required: false },
   },
   providers: { scan: { engine: "defender", on_demand: true }, enforcement: { profile: "baseline", rev: 3, strict: false } },
   routes: {
     fixed_task: routeReport("certified", null, { identity: "broker_task" }),
     managed_launch: routeReport("certified", null, { observation: "path" }),
-    native_uac: routeReport("certified", null, { observation: "path", continuation: "auto", auto_rules: "off" }),
+    native_uac: routeReport("certified", null, { observation: "path", continuation: "auto", auto_rules: "off", acceptance_tested: false }),
     technician_login: routeReport("unsupported", "credential_providers", { identity: "temp_login" }),
   },
   surfaces: [
@@ -532,16 +532,16 @@ const withAuto = (routes: Record<string, { state: string; reason: string | null;
 const updateRoutes = () => Object.fromEntries(["fixed_task", "managed_launch", "native_uac", "technician_login"].map((r) => [r, { state: "unsupported", reason: "update_required" }]));
 const capabilitiesUpdate = () => ({ ...capabilities2(), routes: Object.fromEntries(Object.keys(capabilities2().routes).map((r) => [r, routeReport("unsupported", "update_required")])) });
 const capabilityRows = () => capabilityRows1().map((d) => ({ ...d, module_update_required: d.device_id === 43, routes: withAuto(d.device_id === 43 ? updateRoutes() : d.routes) }));
-const capabilityRows1 = (): { device_id: number; client_id: number; routes: Record<string, { state: string; reason: string | null; adapter_rev?: number }>; [k: string]: unknown }[] => [
+const capabilityRows1 = (): { device_id: number; client_id: number; routes: Record<string, { state: string; reason: string | null; adapter_rev?: number; acceptance_tested?: boolean }>; [k: string]: unknown }[] => [
   { device_id: 42, device_name: "CONTOSO-LT-014", client_id: 7, client_name: "Contoso", matrix_rev: "2026-12-08.1", updated_at: iso(-240),
-    routes: { native_uac: { state: "certified", reason: null, adapter_rev: 1 }, managed_launch: { state: "certified", reason: null }, fixed_task: { state: "certified", reason: null }, technician_login: { state: "unsupported", reason: "credential_providers" } } },
+    routes: { native_uac: { state: "certified", reason: null, adapter_rev: 1, acceptance_tested: false }, managed_launch: { state: "certified", reason: null }, fixed_task: { state: "certified", reason: null }, technician_login: { state: "unsupported", reason: "credential_providers" } } },
   { device_id: 43, device_name: "CONTOSO-WS-002", client_id: 7, client_name: "Contoso", matrix_rev: null, updated_at: null, routes: {} },
   { device_id: 46, device_name: "CONTOSO-DC-01", client_id: 7, client_name: "Contoso", matrix_rev: "2026-12-08.1", updated_at: iso(-7200),
     routes: { native_uac: { state: "unsupported", reason: "product_type" }, managed_launch: { state: "unsupported", reason: "product_type" }, fixed_task: { state: "certified", reason: null } } },
   { device_id: 47, device_name: "CONTOSO-LT-030", client_id: 7, client_name: "Contoso", matrix_rev: "2026-12-01.2", updated_at: iso(-86400),
     routes: { native_uac: { state: "handoff", reason: "handoff" }, managed_launch: { state: "certified", reason: null } } },
   { device_id: 77, device_name: "FAB-PC-1", client_id: 9, client_name: "Fabrikam", matrix_rev: "2026-12-08.1", updated_at: iso(-600),
-    routes: { native_uac: { state: "off", reason: "policy" }, managed_launch: { state: "certified", reason: null }, fixed_task: { state: "certified", reason: null } } },
+    routes: { native_uac: { state: "unsupported", reason: "credential_providers" }, managed_launch: { state: "certified", reason: null }, fixed_task: { state: "certified", reason: null } } },
 ];
 
 /** A rule that adds the native route to an automatic decision (shows the note and the technician-only state); its pilot ended. */

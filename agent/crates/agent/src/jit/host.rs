@@ -124,9 +124,9 @@ pub trait ModuleHost: Send + Sync {
     /// What the installer sets up for an install with `setup` that is missing or not as it wrote it: the user
     /// interface's Run entry, the context menu, the backstop task, the install state, the Credential Provider
     /// registration (expected only with QR sign-in, and never on a domain controller), and the elevation provider
-    /// registration (expected only with `native_uac` while the install state says the broker registered it, which
-    /// it does only where the route is certified), each as a short sentence. Empty when the install is whole. The
-    /// program files and the services are checked separately.
+    /// registration (expected only with `native_uac`, while the install state says the broker registered it or that
+    /// the route can be used now; it is registered only where the route is certified), each as a short sentence.
+    /// Empty when the install is whole. The program files and the services are checked separately.
     fn install_gaps(&self, setup: Setup) -> Vec<&'static str>;
 
     /// Creates the program folder when needed, locks it to SYSTEM and Administrators (users may read and execute),

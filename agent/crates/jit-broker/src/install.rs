@@ -361,6 +361,7 @@ pub fn install(qr_login: bool, native_uac: bool) -> i32 {
 }
 
 fn install_inner(qr_login: bool, native_uac: bool) -> anyhow::Result<()> {
+    crate::broker::caps::set_other_providers_allowed(sys::reg::read_other_providers_allowed());
     unregister_elevprov_first(native_uac)?;
     let paths = Paths::system();
     let broker_exe = paths.broker_exe();
@@ -474,6 +475,7 @@ pub fn repair(qr_login: bool, native_uac: bool) -> i32 {
 }
 
 fn repair_inner(qr_login: bool, native_uac: bool) -> anyhow::Result<()> {
+    crate::broker::caps::set_other_providers_allowed(sys::reg::read_other_providers_allowed());
     // Also where the programs or a service are missing: the agent's step back to a build without the elevation
     // provider runs this `repair` to remove the registration before the older broker, which does not know it, is
     // installed. A failure here is reported with the rest; it stops neither the checks nor the service starts.

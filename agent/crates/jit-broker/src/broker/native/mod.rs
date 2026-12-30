@@ -212,6 +212,12 @@ impl RouteWatch {
         // The state with the provider counted as registered: `caps::native_uac_state()` says `not_installed` while it
         // is not, which would hide a certified route from the pipe.
         let route = crate::install::native_route_state();
+        // `install` and `repair` run without the policy, and only they register the provider: the agent runs `repair`
+        // once the route could be used here (the policy now allows other sign-in add-ons, say) and it is not registered.
+        let ready = route == RouteState::Certified;
+        if let Err(e) = crate::sys::reg::write_native_uac_hints(super::caps::other_providers_allowed(), ready) {
+            log::warn!("the install state could not be updated for the native route (tried again later): {e}");
+        }
         let steps = self.step(route, crate::sys::reg::elevprov_registered());
         if steps.serve {
             match super::pipes::serve(shared, PipeKind::Elevate) {

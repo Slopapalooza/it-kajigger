@@ -724,6 +724,7 @@ export type JitSettings = {
 export type NativeSettings = {
   attempt_grant_s?: number; native_wait_s?: number; native_auth_s?: number; native_quiet_s?: number;
   native_unidentified?: "deny" | "technician"; native_displayed?: "technician" | "deny"; native_auto_continue?: "off" | "on";
+  native_other_providers?: boolean;
   presence_loss_close_techmode_s?: number; presence_loss_close_login_s?: number; pilot_rule_days?: number;
   /**
    * Routes turned off for a range of Windows builds. Global and client lists add up: a client can add one, never

@@ -579,6 +579,11 @@ pub struct Settings {
     pub native_unidentified: NativeUnidentified,
     pub native_displayed: NativeDisplayed,
     pub native_auto_continue: NativeAutoContinue,
+    /// Whether the native route stays on where another product's sign-in add-on is registered, as long as each one is
+    /// validly signed and only administrators can change it. The one setting that may be absent: servers before 0.1.28
+    /// do not send it, and it then reads as `false`.
+    #[serde(default)]
+    pub native_other_providers: bool,
     pub presence_loss_close_s: PresenceLossClose,
 }
 
@@ -609,6 +614,7 @@ impl Default for Settings {
             native_unidentified: NativeUnidentified::Deny,
             native_displayed: NativeDisplayed::Technician,
             native_auto_continue: NativeAutoContinue::Off,
+            native_other_providers: false,
             presence_loss_close_s: PresenceLossClose::default(),
         }
     }
@@ -1104,6 +1110,18 @@ mod tests {
         assert_eq!(p.auto_rules[0].routes, vec![Route::ManagedLaunch, Route::NativeUac]);
         assert_eq!(p.route_overrides[0].route, Route::NativeUac);
         assert_eq!(p.settings.native_unidentified, NativeUnidentified::Deny);
+        assert!(!p.settings.native_other_providers);
+        // Servers before 0.1.28 do not send it; anything but a boolean is malformed.
+        let mut older: Value = serde_json::from_str(t).unwrap();
+        older["settings"]
+            .as_object_mut()
+            .unwrap()
+            .remove("native_other_providers");
+        let older: Policy = serde_json::from_value(older).unwrap();
+        assert!(!older.settings.native_other_providers);
+        let mut odd: Value = serde_json::from_str(t).unwrap();
+        odd["settings"]["native_other_providers"] = "yes".into();
+        assert!(serde_json::from_value::<Policy>(odd).is_err());
     }
 
     /// Manifest v2 (D24): SHA-256 over `itkj-jit-manifest-v2`, a newline, and the manifest as canonical JSON (keys

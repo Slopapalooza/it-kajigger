@@ -31,6 +31,7 @@
     "native_unidentified": "deny",
     "native_displayed": "technician",
     "native_auto_continue": "off",
+    "native_other_providers": false,
     "presence_loss_close_s": { "techmode": 120, "login": 0 }
   },
   "guardrails": {

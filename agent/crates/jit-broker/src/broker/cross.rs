@@ -557,16 +557,11 @@ fn requester() -> wire::Requester {
 }
 
 /// The capability report of the fixed device: Windows 11 25H2 workstation, everything installed, matched against the
-/// lab certification of the first candidate row (every route certified).
+/// table's 25H2 row (every route certified).
 fn capabilities() -> Value {
-    use super::caps::{compute, Facts, Install, NativeRow, NATIVE_ROWS};
+    use super::caps::{compute, Facts, Install, NATIVE_ROWS};
     use crate::sys::platform::ProductType;
     use crate::wire::v2::{CredentialProviderFacts, LogonRightFacts, ScanProvider, SecurityFacts, UacFacts};
-    const CERTIFIED: &[NativeRow] = &[NativeRow {
-        certified: true,
-        opening_certified: true,
-        ..NATIVE_ROWS[0]
-    }];
     let facts = Facts {
         build: OS_BUILD.into(),
         feature_release: Some("25H2".into()),
@@ -588,6 +583,7 @@ fn capabilities() -> Value {
             join: "workgroup".into(),
             credential_providers: CredentialProviderFacts {
                 third_party: 0,
+                unverified: 0,
                 filters: 0,
             },
             logon_rights: LogonRightFacts {
@@ -605,8 +601,9 @@ fn capabilities() -> Value {
             qr_login: Some(true),
             elevprov_registered: true,
         },
+        other_providers_allowed: false,
     };
-    serde_json::to_value(compute(&facts, &[], CERTIFIED)).expect("capabilities")
+    serde_json::to_value(compute(&facts, &[], NATIVE_ROWS)).expect("capabilities")
 }
 
 /// File evidence: a staged copy of a download (managed launch), or the file in place (`protected`, native prompt).

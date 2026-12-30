@@ -953,10 +953,12 @@ fn start() -> anyhow::Result<Shared> {
     Ok(shared)
 }
 
-/// Tells the capability report which bundle `route_overrides` are in force (D26; WS4 item 2). Called whenever a bundle
-/// is applied or dropped: at startup (an empty list when no bundle is in force) and when a new bundle is accepted.
+/// Tells the capability report which bundle `route_overrides` are in force (D26; WS4 item 2), and whether the bundle
+/// allows other products' sign-in add-ons (`native_other_providers`). Called whenever a bundle is applied or dropped: at
+/// startup (an empty list and `false` when no bundle is in force) and when a new bundle is accepted.
 pub(crate) fn route_overrides_in_force(policy: Option<&ActivePolicy>) {
     caps::set_route_overrides(policy.map_or(&[][..], |p| crate::policy::overrides_in_force(&p.policy)));
+    caps::set_other_providers_allowed(policy.is_some_and(|p| p.policy.settings.native_other_providers));
 }
 
 /// The policy status at start, and the refused newer bundle carried onto the stored one (decision 84): a refusal the

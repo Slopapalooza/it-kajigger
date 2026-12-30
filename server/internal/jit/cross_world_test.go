@@ -56,13 +56,13 @@ func crossPub(k ed25519.PrivateKey) ed25519.PublicKey { return k.Public().(ed255
 
 // crossCaps is the capability report the server holds for the device: every route certified, the native route with
 // the user_yes continuation, the baseline enforcement profile at rev 1 (the shape caps::compute writes).
-const crossCaps = `{"v":2,"matrix_rev":"2026.12.1","os":{"build":"10.0.26200.7840","feature_release":"25H2","product_type":"workstation","arch":"x86_64"},` +
-	`"security":{"admin_protection":false,"uac":{"enabled":true,"user_prompt":"credential","secure_desktop":true,"enumerate_admins":false},"app_control":"off","applocker":"off","credential_guard":false,"lsa_protection":null,"hvci":true,"join":"workgroup","credential_providers":{"third_party":0,"filters":0},"logon_rights":{"temp_account_interactive":"allowed","smartcard_required":false}},` +
+const crossCaps = `{"v":2,"matrix_rev":"2026.12.2","os":{"build":"10.0.26200.7840","feature_release":"25H2","product_type":"workstation","arch":"x86_64"},` +
+	`"security":{"admin_protection":false,"uac":{"enabled":true,"user_prompt":"credential","secure_desktop":true,"enumerate_admins":false},"app_control":"off","applocker":"off","credential_guard":false,"lsa_protection":null,"hvci":true,"join":"workgroup","credential_providers":{"third_party":0,"unverified":0,"filters":0},"logon_rights":{"temp_account_interactive":"allowed","smartcard_required":false}},` +
 	`"providers":{"scan":{"engine":"defender","on_demand":true},"enforcement":{"profile":"baseline","rev":1,"strict":false}},` +
-	`"routes":{"fixed_task":{"state":"certified","adapter_rev":1,"reason":null,"identity":"broker_task","observation":null,"continuation":null,"auto_rules":null},` +
-	`"managed_launch":{"state":"certified","adapter_rev":1,"reason":null,"identity":"temp_account","observation":null,"continuation":null,"auto_rules":null},` +
-	`"native_uac":{"state":"certified","adapter_rev":1,"reason":null,"identity":"temp_account","observation":"name_publisher","continuation":"user_yes","auto_rules":"off"},` +
-	`"technician_login":{"state":"certified","adapter_rev":1,"reason":null,"identity":"temp_login","observation":null,"continuation":null,"auto_rules":null}},` +
+	`"routes":{"fixed_task":{"state":"certified","adapter_rev":1,"reason":null,"identity":"broker_task","observation":null,"continuation":null,"auto_rules":null,"acceptance_tested":null},` +
+	`"managed_launch":{"state":"certified","adapter_rev":1,"reason":null,"identity":"temp_account","observation":null,"continuation":null,"auto_rules":null,"acceptance_tested":null},` +
+	`"native_uac":{"state":"certified","adapter_rev":1,"reason":null,"identity":"temp_account","observation":"path","continuation":"user_yes","auto_rules":"off","acceptance_tested":false},` +
+	`"technician_login":{"state":"certified","adapter_rev":1,"reason":null,"identity":"temp_login","observation":null,"continuation":null,"auto_rules":null,"acceptance_tested":null}},` +
 	`"surfaces":[],"is_vm":false,"offline":true}`
 
 const crossOS = `{"build":"10.0.26200.7840","product_type":"workstation","arch":"x86_64"}`

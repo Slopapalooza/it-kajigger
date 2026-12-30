@@ -261,6 +261,8 @@ export type RouteReport = {
   continuation: "user_yes" | "auto" | null;
   /** Native route only: whether automatic rules may approve a prompt here; "off" until reruns R1 and R2 (D28). */
   auto_rules: AutoRules | null;
+  /** Native route only, where it is certified: false (or left out) until the acceptance tests ran on that Windows release. */
+  acceptance_tested?: boolean | null;
 };
 
 /** An unknown value reads as "off". */
@@ -280,6 +282,7 @@ export type CapabilityRouteSummary = {
   adapter_rev: number;
   auto_rules: AutoRules | null;
   automatic: RouteAutomatic;
+  acceptance_tested?: boolean | null;
 };
 
 export type SurfaceRow = {
@@ -308,7 +311,8 @@ export type Capabilities = {
     lsa_protection: boolean | null;
     hvci: boolean | null;
     join: string;
-    credential_providers: { third_party: number; filters: number };
+    /** unverified: how many of third_party are not validly signed, or can be changed by someone other than an administrator. */
+    credential_providers: { third_party: number; unverified?: number; filters: number };
     logon_rights: { temp_account_interactive: string; smartcard_required: boolean };
   };
   providers: {

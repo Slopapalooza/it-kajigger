@@ -14,7 +14,7 @@ import { Banner } from "@/pages/rmm/parts";
 import { deviceName } from "@/pages/rmm/types";
 import { capabilitiesOf, jitApi, jitKey, PERM, type CatalogItem, type DeviceJit, type TechmodeLease } from "./api";
 import { DeviceCapabilitiesCard } from "./Capabilities";
-import { LeaseLines, MismatchFacts, ROUTE_STATES } from "./native";
+import { LeaseLines, MismatchFacts, notAcceptanceTested, NotAcceptanceTestedBadge, ROUTE_STATES, routeReason } from "./native";
 import { EmergencyButton } from "./Emergency";
 import { DeviceGuardrailsCard } from "./guardrails";
 import { END_NOT_CONFIRMED_TODO, LeaseActions } from "./Leases";
@@ -172,6 +172,7 @@ export default function AdminAccessTab() {
   const running = live.filter((l) => l.state === "starting" || l.state === "active" || l.state === "closing");
   const unconfirmed = live.filter((l) => l.state === "closure_unverified");
   const nativeRoute = d.routes?.native_uac?.state ?? null;
+  const nativeReason = d.routes?.native_uac?.reason ?? null;
   const m = d.module;
 
   return (
@@ -252,8 +253,8 @@ export default function AdminAccessTab() {
           <Row label="UAC prompts" help="Whether standard users can ask for administrator rights from Windows' own UAC prompt (&quot;Request access from IT&quot;). A technician approves each one.">
             {d.native_hold ? <span className="font-medium text-red-700">Paused (see above)</span>
               : !d.rmm_policy?.native_uac ? <span className="text-ink-500">Off in the device's policy</span>
-              : nativeRoute && nativeRoute !== "certified" ? <span className="text-amber-800">On in the policy, but {(ROUTE_STATES[nativeRoute]?.label ?? sentence(nativeRoute)).toLowerCase()} on this device</span>
-              : <span className="text-emerald-700">On</span>}
+              : nativeRoute && nativeRoute !== "certified" ? <span className="text-amber-800">On in the policy, but {(ROUTE_STATES[nativeRoute]?.label ?? sentence(nativeRoute)).toLowerCase()} on this device{nativeReason && <>: {routeReason(nativeReason)}</>}</span>
+              : <span className="text-emerald-700">On{notAcceptanceTested("native_uac", d.routes?.native_uac) && <span className="ml-2"><NotAcceptanceTestedBadge /></span>}</span>}
           </Row>
           <Row label="Policy" help="The signed admin access policy (settings, safety limits, blocklist, offline rules) the server sent. The device applies a change only once it has the new version.">
             {/* The version numbers are in Setup details; a refusal says it all, so "update pending" is not repeated. */}

@@ -1012,7 +1012,9 @@ opens, or after the last input (pointer movement included); the wait is advice, 
 `native_unidentified` (`deny` or `technician`), `native_displayed` (`technician` or `deny`; `deny` refuses a
 `displayed` prompt unless its `class_reason` is `location_from_requester`, which makes sure the blocklist and the
 scan ran on the named file but does not stop a program that names one file and starts another),
-`native_auto_continue` (`off` or `on`), `presence_loss_close_techmode_s` and
+`native_auto_continue` (`off` or `on`), `native_other_providers` (default `false`; `true` allows the UAC prompt route on
+devices with other products' credential providers that are validly signed and that only administrators can change, and
+only an administrator can turn it on), `presence_loss_close_techmode_s` and
 `presence_loss_close_login_s` (0 is off), and the server-only `pilot_rule_days`. For non-administrators,
 `native_unidentified: technician`, `native_displayed: technician`, `native_auto_continue: on`, a presence-loss value
 of 0, and any longer time count as looser. The settings page says plainly that with `native_auto_continue` on,
@@ -1022,7 +1024,7 @@ approved work starts without a second Yes.
 
 | Method | Path | Notes |
 |---|---|---|
-| GET | `/jit/capabilities` [view] | Filters `route`, `state`, `reason`, `client_id`. `{items[] {device_id, device_name, client_id, client_name, matrix_rev, proto, module_update_required, module_refusal, routes {<route>: {state, reason, adapter_rev, auto_rules, automatic {available, reason}}}, updated_at}, total, inactive_rules[] {rule_id, name, route, devices, reasons[]}}`. For a technician limited to selected clients, a rule for every client is named only "A rule for all clients". `501` until the capability work lands |
+| GET | `/jit/capabilities` [view] | Filters `route`, `state`, `reason`, `client_id`. `{items[] {device_id, device_name, client_id, client_name, matrix_rev, proto, module_update_required, module_refusal, routes {<route>: {state, reason, adapter_rev, auto_rules, acceptance_tested, automatic {available, reason}}}, updated_at}, total, inactive_rules[] {rule_id, name, route, devices, reasons[]}}`. For a technician limited to selected clients, a rule for every client is named only "A rule for all clients". `acceptance_tested` is a boolean for `native_uac` where it is `certified`, else null; anything but `true` means the acceptance tests have not run on that Windows release. `501` until the capability work lands |
 
 `automatic` is derived by the server, so a later contract that changes it needs no web release: `available` is true
 when the route is `certified` and automatic rules can approve on it, which is never for `technician_login` or
@@ -1058,7 +1060,7 @@ accepting the key adopts them, never the old installation's (reviews W1C-L1, B1)
 its report certifies nothing until it registers again.
 
 **Lab builds (review B1).** A broker built with the `lab-certification` feature certifies the capability matrix's
-candidate rows, and its capability report says so: its `matrix_rev` carries `-lab` (for example `2026.12.1-lab`). The
+candidate rows, and its capability report says so: its `matrix_rev` carries `-lab` (for example `2026.12.2-lab`). The
 server refuses such a broker unless it runs with `KAJIGGER_JIT_ALLOW_LAB_BROKERS=1`, which only the lab server sets
 (`1` or `true` is on; empty, `0`, or `false` is off; any other value stops the server at startup). A refused lab build is
 handled like a broker that needs an update: its report is stored and shown with its `matrix_rev`, but every route

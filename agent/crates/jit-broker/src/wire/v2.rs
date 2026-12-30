@@ -172,6 +172,10 @@ pub struct UacFacts {
 pub struct CredentialProviderFacts {
     /// Credential providers registered by anything other than Windows and this module.
     pub third_party: u32,
+    /// How many of `third_party` are not validly signed or can be changed by someone other than an administrator. The
+    /// native route is off while there is one, whatever the policy says. Absent in reports of older brokers.
+    #[serde(default)]
+    pub unverified: u32,
     /// Credential provider filters registered.
     pub filters: u32,
 }
@@ -227,6 +231,9 @@ pub struct RouteReport {
     /// Native route only: whether automatic rules may approve a prompt here (D28). `off` until the matrix row
     /// records reruns R1 and R2.
     pub auto_rules: Option<AutoRules>,
+    /// Native route only, where it is `certified`: whether the end-to-end lab ran the acceptance tests on this Windows
+    /// feature release. The portal says so wherever this is not true. Null elsewhere.
+    pub acceptance_tested: Option<bool>,
 }
 
 /// One row of the surface table (section 12): how a way of asking for administrator rights is handled here.
