@@ -38,7 +38,7 @@ type Alert struct {
 
 // Notice is a technician notification through the configured channels.
 type Notice struct {
-	Severity string
+	Severity string // minor | moderate | major | critical
 	Title    string
 	Message  string
 	Device   string

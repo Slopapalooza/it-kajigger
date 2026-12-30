@@ -1269,7 +1269,7 @@ func (m *module) guestConnected(ctx context.Context, linkID, sid, peerIP string)
 				cid = *clientID
 			}
 			m.notify(notification{Severity: "minor", Title: "Guest connected", Message: msg, Device: deviceName, ClientID: cid,
-				DeviceID: deviceID, Link: m.a.PublicURL() + "/guest-links"})
+				DeviceID: deviceID, Link: "/guest-links"})
 		}
 	}()
 }

@@ -209,7 +209,7 @@ to revoke (`revoke_requested_at` set), since the form only answers a revoke. It 
 `closure_unverified` (`verified: false`, `no_record: true`, `outcome {verified: false, no_record: true, details}`,
 disposal `intervention`), ends the lease's Technician Mode lease (end reason "the device has no record of it"), adds a
 ticket note, records the event `lease.closure_unverified` with `data.no_record: true` and an audit entry
-`jit.lease_no_record` (by the system), and sends one warning notification ("Admin access lease closed without a device
+`jit.lease_no_record` (by the system), and sends one `major` notification ("Admin access lease closed without a device
 record"). It raises no per-lease closure alert, but the lease counts in `access=unverified` and the summary's
 `closure_unverified`, since nobody verified the access was removed. The form is refused as malformed when it carries
 any other field that is not null (`grant_id`, `local_id`, `attempt_id`, `logon_id`, `account`, `process`, `exchange`,
@@ -286,7 +286,7 @@ to resend for it; the device gets its `revoke` again each time it reports it.
 | PUT | `/jit/rules/{id}` [policy] | A Rule. Every edit makes a new working revision in `draft` (an unpublished revision it replaces becomes `superseded`; a published one stays in force until the new one is published). A rule cannot move to another client |
 | POST | `/jit/rules/{id}/submit` [policy] | `draft` → `in_review` |
 | POST | `/jit/rules/{id}/approve` [publish] | `{revision, content_hash}` (from GET) → `in_review` → approved. Anyone in `editor_ids` cannot approve. A different revision or hash is `409 stale_version`. Every item the rule names must exist (`409 missing_item`) and be one the reviewer can see, as `named_items` lists them (`409 hidden_item`); the same holds for publishing |
-| POST | `/jit/rules/{id}/publish` [publish] | `{revision, content_hash}` → puts the working revision in force (the previous one becomes `superseded`); `409 stale_version` as above. Automatic approval (`auto_approve`, `user_confirm`) for anything beyond one device (folder, client, global), a device rule whose `match` is already published as an automatic device rule, without a second person, on 2 other devices of the client, and any rule with `overrides_rule_id`, must be approved by a second person (not in `editor_ids`) first. Approving and publishing are refused for API keys (`403`), like accepting a changed key, lifting a halt or suspension (`resume`, `resume_technician`), creating an exception, and changing guardrails or settings; halting, suspending, and blocking a digest stay open to them. Approval and publication record the content hash (kind, adapter, `allowed`, client, and `techmode_only`) of every catalog item the rule names. For rules that grant automatically (`auto_approve`, `user_confirm`), editing such an item takes the published rule out of force (evaluation and bundles) until a revision is approved and published against the new content. Restrictive rules (`deny`, `security_review`, `support_approval`) keep matching by item ID whatever the item holds; editing an item they name records `rule.items_changed` and sends a warning notification. `409 stale_version` when an item changed between approval and publication |
+| POST | `/jit/rules/{id}/publish` [publish] | `{revision, content_hash}` → puts the working revision in force (the previous one becomes `superseded`); `409 stale_version` as above. Automatic approval (`auto_approve`, `user_confirm`) for anything beyond one device (folder, client, global), a device rule whose `match` is already published as an automatic device rule, without a second person, on 2 other devices of the client, and any rule with `overrides_rule_id`, must be approved by a second person (not in `editor_ids`) first. Approving and publishing are refused for API keys (`403`), like accepting a changed key, lifting a halt or suspension (`resume`, `resume_technician`), creating an exception, and changing guardrails or settings; halting, suspending, and blocking a digest stay open to them. Approval and publication record the content hash (kind, adapter, `allowed`, client, and `techmode_only`) of every catalog item the rule names. For rules that grant automatically (`auto_approve`, `user_confirm`), editing such an item takes the published rule out of force (evaluation and bundles) until a revision is approved and published against the new content. Restrictive rules (`deny`, `security_review`, `support_approval`) keep matching by item ID whatever the item holds; editing an item they name records `rule.items_changed` and sends a `moderate` notification. `409 stale_version` when an item changed between approval and publication |
 | POST | `/jit/rules/{id}/archive` [policy; publish when it is published] | Takes the rule out of force |
 | POST | `/jit/rules/simulate` [policy] | `{rule: Rule}` (with `id` to replace that rule's published revision) → `{rule, devices[] {id, name, client_id, client_name, folder_id, jit_registered}, device_count, requests[] {request_id, device_id, client_id, display_name, state, created_at, original_result, effective_result, reason_code, changed, trace}, request_count, changed_count, needs_second_person, in_bundle}` over the last 90 days (at most 500 requests), evaluated with today's policy and fresh evidence. `403` for a scope the technician may not write rules for, as when saving the rule |
 
@@ -314,7 +314,7 @@ migration marked:
   Otherwise, and when the hash does not match, it is left, so the rule stays out of force; an item changed after
   review records `rule.items_unbound` with the items in `changed_items`.
 
-Either upgrade leaving a published granting rule out of force sends a warning notification ("An admin access rule is
+Either upgrade leaving a published granting rule out of force sends a `moderate` notification ("An admin access rule is
 out of force until it is reviewed again").
 
 Changed bundles are sent afterwards. Revisions without a binding that no migration marked stay out of force.
@@ -374,6 +374,9 @@ Settings keys (defaults of design 17): `pending_lifetime_s` 1800, `redeem_s` 300
 `techmode_convenience_ok` false, `notify_new_requests` true; branding texts `company_name` (default: the client's
 name), `support_phone`, `support_email`, `request_text`, `denied_text`, `approved_text`.
 
+Notifications go to the alert notification channels (docs/api/rmm.md) whose `min_severity` they meet. A request that
+starts waiting for a technician sends one `moderate` notification, when `notify_new_requests` is on.
+
 QR sign-in is turned on by the device's RMM policy (`jit.qr_login`, which installs the sign-in tile). The `qr_login`
 setting defaults to true, so it is allowed wherever that policy puts the tile; a global or client setting of false
 turns it off there. The server refuses sign-in challenges and login grants unless both are on.
@@ -401,7 +404,7 @@ permission (`jit.publish`) as well, and are refused with `403` and a message nam
   otherwise fall to support approval.
 
 Either way each rule concerned gets the event `rule.items_changed` (`data.made` false for a refused change, true for
-one made, with `changed_item_id`), and a change made sends a warning notification. The checks, the save, and what the
+one made, with `changed_item_id`), and a change made sends a `moderate` notification. The checks, the save, and what the
 change did are one transaction; the effects below follow from it.
 
 When a save changes an item's content (kind, adapter, `allowed`, client, `techmode_only`), disables it, or deletes it,
@@ -524,7 +527,7 @@ Effects:
   `urgent: true` and a critical alert on the device.
 - At `review_at_malicious` malicious or `review_at_suspicious` suspicious verdicts (below the deny threshold): never
   automatic; support approval with the flag `reputation_flagged` (a request waiting for user confirmation moves to
-  support approval).
+  support approval, and technicians are notified of it like any new request).
 - `pending` and `unavailable` change nothing unless `deny_on_reputation_unavailable` is on (then `scan_unavailable`).
 - An automatic rule (`auto_approve`, `user_confirm`) naming a digest at the deny threshold cannot be published, and an
   automatic catalog item cannot be saved with one: `409` with `code: reputation_malicious`.
@@ -627,7 +630,7 @@ Event `kind` values (the `kind` filter matches a prefix, such as `lease` or `qr.
   (`retired_at` set, `first_use_after_retire` true); waiting requests are canceled as under Turning admin access off;
   every issued grant is revoked; leases the server still shows `starting`, `active`, or `closing` are closed as
   unverified with `outcome.details` "The admin access module was removed while the server still showed this lease
-  open." (event `lease.closed` with `data.retired: true` each; their requests close; one warning notification names
+  open." (event `lease.closed` with `data.retired: true` each; their requests close; one `major` notification names
   how many); open Technician Mode leases end; the `jit:supervisor` and `jit:presence` alerts resolve; event
   `broker.retired`; and the server sends `key_status` `retired` before the `ack`. A refused `retire` is acknowledged
   and recorded (`broker.retire_refused` with the reason); nothing changes. A repeated `retire` from a retired broker is

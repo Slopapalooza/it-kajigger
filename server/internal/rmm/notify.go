@@ -29,7 +29,7 @@ type notification struct {
 	ClientID int64
 	DeviceID int64
 	AlertID  int64
-	Link     string // the page to open, when it is not the device
+	Link     string // the page to open, when it is not the device: a path below the public URL
 	Test     bool
 }
 
@@ -69,8 +69,10 @@ func (m *module) loadChannels(ctx context.Context, onlyID int64) ([]channel, err
 // instead of opening hundreds of connections to the same chat service.
 var notifySlots = make(chan struct{}, 4)
 
-// notify fans an alert out to every enabled channel whose minimum severity it meets.
+// notify fans an alert out to every enabled channel whose minimum severity it meets. An unknown severity counts as
+// moderate, as in raiseAlert: it would otherwise rank below every channel's minimum and reach nobody.
 func (m *module) notify(n notification) {
+	n.Severity = knownSeverity(n.Severity)
 	notifySlots <- struct{}{}
 	defer func() { <-notifySlots }()
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)

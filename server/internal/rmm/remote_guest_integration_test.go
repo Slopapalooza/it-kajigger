@@ -44,10 +44,10 @@ func TestRemoteGuest(t *testing.T) {
 	mustDo(t, err)
 
 	const serverKey = "OeVuKk5nlHiXp+APNn0Y3pC1Iwpwn44JGqrQCsWqmBw="
-	off := false
+	tellChannels := false
 	m.remote.inst = &remoteInstance{Ready: true, Rendezvous: "rmm.example.com:21116", Relay: "rmm.example.com:21117", Key: serverKey,
 		Settings: remoteSettings{Enabled: true, SessionTTLSeconds: 120, DeviceTokenCheck: true, GuestEnabled: true,
-			GuestURL: "https://support.example.com", GuestMaxLinkDays: 7, GuestNotifyChannels: &off}}
+			GuestURL: "https://support.example.com", GuestMaxLinkDays: 7, GuestNotifyChannels: &tellChannels}}
 	m.remote.at = time.Now().Add(time.Hour) // stays fresh for the test
 	key, err := m.remoteTokenKey(ctx)
 	mustDo(t, err)
@@ -247,7 +247,13 @@ func TestRemoteGuest(t *testing.T) {
 		return w.Body.String()
 	}
 	post("audit/conn", `{"id":"900000002","conn_id":5,"ip":"`+ip+`","action":"new","conn_audit_ref":"`+sid+`"}`)
+	hook := webhookChannel(t, m, "minor")
+	tellChannels = true
 	post("audit/conn", `{"id":"900000002","conn_id":5,"peer":["987654321","PAT-LAPTOP"]}`)
+	if n := hook.next(t); n["title"] != "Guest connected" || n["url"] != m.a.PublicURL()+"/guest-links" || n["severity"] != "minor" {
+		t.Errorf("the guest connection's channel message: %v", n)
+	}
+	tellChannels = false
 	drain() // keepArmed arms again for reconnects
 	var used int
 	var status string

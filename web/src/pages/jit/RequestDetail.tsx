@@ -23,6 +23,7 @@ import {
   OWNER_ALLOWANCE_TEXT, routeLabel, TRACE_DETAILS, type AcknowledgmentField, type NativeApproval,
 } from "./native";
 import type { Continuation } from "./contract";
+import { decisionMessage } from "./decisionFacts";
 import { DETAILS_NOT_READ } from "./detailsFacts";
 import { leaseContextFrom } from "./leaseFacts";
 import { publisherState } from "./publisherFacts";
@@ -951,15 +952,8 @@ function DecisionDialog({ r, kind, onClose, onConflict }: { r: Detail; kind: Exc
     };
     try {
       const res = await jitApi.decide(r.id, body);
-      if (native && res?.continuation === "auto") {
-        toast("Approved. The work starts on the device without a second Yes.");
-      } else if (native) {
-        toast("Approved. The user chooses Yes on the prompt to continue; if it closed, they start the program again.");
-      } else if (res?.grant_state === "refused") {
-        toast(`The approval is recorded, but the server refused to issue the grant${res.grant_refusal ? `: ${res.grant_refusal}` : "."}`, "error");
-      } else {
-        toast(kind === "approve" ? "Approved once." : kind === "deny" ? "Denied. The user sees your note." : "Sent to the user.");
-      }
+      const said = decisionMessage(kind, !!native, res);
+      toast(said.text, said.error ? "error" : undefined);
       invalidate("jit", "list", "nav-counts");
       onClose();
     } catch (e) {
