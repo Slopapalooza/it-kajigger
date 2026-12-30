@@ -17,7 +17,7 @@ export function ListCard<T>({ title, help, to, list, rows, empty, note, children
   return (
     <Card title={title} help={help} pad={false} actions={to && <Link to={to} className={linkClass}>{list.total > shown.length ? `View all ${list.total.toLocaleString()}` : "View all"}</Link>}>
       {note}
-      {shown.length === 0 ? <p className="px-4 py-8 text-center text-[13px] text-ink-500">{empty}</p> : <ul className="divide-y divide-ink-100">{shown.map(children)}</ul>}
+      {shown.length === 0 ? <p className="px-4 py-6 text-center text-[13px] text-ink-500">{empty}</p> : <ul className="divide-y divide-ink-100">{shown.map(children)}</ul>}
     </Card>
   );
 }
@@ -71,7 +71,7 @@ const TREND = [["opened", "Opened", LINE], ["closed", "Closed", "#16a34a"]] as c
 export function TrendChart({ days }: { days: { day: string; opened: number; closed: number }[] }) {
   const [ref, width] = useWidth<HTMLDivElement>();
   const [hover, setHover] = useState<number | null>(null);
-  const H = 140, top = 8, bottom = 20, left = 26, right = 8;
+  const H = 136, top = 8, bottom = 20, left = 26, right = 8;
   const max = Math.max(1, ...days.map((d) => Math.max(d.opened, d.closed)));
   const step = Math.max(1, Math.ceil(max / 3));
   const ceiling = Math.max(step, Math.ceil(max / step) * step);

@@ -91,7 +91,7 @@ const tiles: CardDef[] = [
   tile("num_alerts", "Open alerts", "Alerts nobody has resolved.", BellRing, "devices.view", "/alerts", (n) => n.open_alerts!, "red", "green"),
   tile("num_threats", "Active threats", "Threats antivirus found and has not dealt with.", ShieldAlert, "devices.view", "/antivirus", (n) => n.active_threats!, "red", "green", (n) => n.lockdown! > 0 && `${n.lockdown} in lockdown`),
   tile("num_updates", "Pending updates", "Windows and third-party updates not installed yet.", RefreshCcw, "devices.view", "/patching", (n) => n.updates!, "gray", "gray",
-    (n, c) => (c.kind === "all" ? `${n.os_patches_pending ?? 0} Windows · ${n.software_patches_pending ?? 0} third-party` : n.failed! > 0 && `${n.failed} failed`)),
+    (n, c) => (c.kind === "all" ? `${n.os_patches_pending ?? 0} Windows · ${n.software_patches_pending ?? 0} other` : n.failed! > 0 && `${n.failed} failed`)),
   {
     ...tile("num_open_tickets", "Open tickets", "Every ticket that is not resolved.", Ticket, "tickets.view", "/tickets", (n) => n.open_tickets!, "gray"),
     render: ({ kind, base: { counts: n }, scope }) => (
@@ -345,7 +345,7 @@ export const CARDS: CardDef[] = [
     render: ({ base, scope }) => (
       <Card title="Open tickets" pad={false} actions={<Link to={scope.to("/tickets")} className={linkClass}>View all</Link>}>
         {!base.tickets?.length ? (
-          <p className="py-8 text-center text-[13px] text-ink-500">No open tickets for this client.</p>
+          <p className="py-6 text-center text-[13px] text-ink-500">No open tickets for this client.</p>
         ) : (
           <ul className="divide-y divide-ink-100">
             {base.tickets.map((t) => (

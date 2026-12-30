@@ -5,17 +5,14 @@ import { ArrowDown, ArrowUp, ChevronsDownUp, GripVertical, MoreHorizontal, Penci
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { Button, Card, cx, EmptyState, IconButton, Menu, Modal, useFeedback } from "@/components/ui";
 import { api, errorMessage } from "@/lib/api";
-import { add, clean, COLS, inReadingOrder, keepHidden, moveTo, nudge, place, resize, same, shift, STEP, type CardPlace } from "@/lib/dashboardLayout";
+import { add, clean, COLS, GAP, inReadingOrder, keepHidden, moveTo, nudge, place, resize, same, shift, STEP, stepsFor, stepsHigh, type CardPlace } from "@/lib/dashboardLayout";
 import { useMode, useScope, useUser, type AuthStatus } from "@/lib/scope";
 import { allowed, builtIn, CARDS, cardDef, minWidth, optionOf, type Base, type CardContext, type CardDef, type Kind } from "./cards";
 
-const GAP = 16;
 /** Below this width the cards are one column, in their order. */
 const GRID_FROM = 940;
 /** A number with one line under it. Tiles are all as high as the tallest, which a line that wraps makes higher. */
 const TILE = 112;
-/** While arranging, a card with nothing to show still needs room for its name and buttons. */
-const ARRANGE_MIN = 56;
 
 type Settings = Partial<Record<Kind, { cards: CardPlace[] } | null>>;
 type Heights = Record<string, number>;
@@ -71,18 +68,29 @@ function useCardData(cards: CardPlace[], clientId: number | undefined) {
   });
 }
 
-/** Reports the height of its contents, at once and whenever it changes. */
+/** Reports the height a card's contents need, at once and whenever it changes. The card itself fills its steps. */
 function Measured({ id, onHeight, children }: { id: string; onHeight: (id: string, height: number) => void; children: ReactNode }) {
   const ref = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     const el = ref.current!;
-    const read = () => onHeight(id, el.offsetHeight);
-    read();
+    const read = () => {
+      const card = el.firstElementChild, last = card?.lastElementChild;
+      onHeight(id, card && last ? Math.ceil(last.getBoundingClientRect().bottom - card.getBoundingClientRect().top + parseFloat(getComputedStyle(card).borderBottomWidth)) : 0);
+    };
     const ro = new ResizeObserver(read);
-    ro.observe(el);
-    return () => ro.disconnect();
+    // The parts of the card are watched, not the card: they are what grows, and they come and go.
+    const watch = () => {
+      ro.disconnect();
+      ro.observe(el);
+      for (const part of el.firstElementChild?.children ?? []) ro.observe(part);
+      read();
+    };
+    watch();
+    const mo = new MutationObserver(watch);
+    mo.observe(el, { childList: true, subtree: true });
+    return () => { ro.disconnect(); mo.disconnect(); };
   }, [id, onHeight]);
-  return <div ref={ref}>{children}</div>;
+  return <div ref={ref} className="h-full [&>section]:h-full">{children}</div>;
 }
 
 /** A number tile. It fills its place, so the height it needs is read from where its last line ends. */
@@ -144,12 +152,13 @@ export function Board({ kind, base, header }: { kind: Kind; base: Base; header: 
 
   const [heights, setHeights] = useState<Heights>({});
   const onHeight = useCallback((id: string, height: number) => setHeights((h) => (h[id] === height ? h : { ...h, [id]: height })), []);
-  const tileHeight = Math.max(TILE, ...cards.filter((c) => cardDef(c.id)?.tile).map((c) => heights[c.id] ?? 0));
+  const tileHeight = stepsHigh(stepsFor(Math.max(TILE, ...cards.filter((c) => cardDef(c.id)?.tile).map((c) => heights[c.id] ?? 0))));
   const heightIn = (list: CardPlace[]) => (id: string) => {
     if (cardDef(id)?.tile) return tileHeight;
     const h = list.find((c) => c.id === id)?.h;
-    const height = h ? h * STEP : heights[id] ?? 200;
-    return arranging ? Math.max(height, ARRANGE_MIN) : height;
+    const steps = h ?? stepsFor(heights[id] ?? 200);
+    // A card with nothing to show takes no space, but while arranging it still needs room for its name and buttons.
+    return heights[id] === 0 && !arranging ? 0 : stepsHigh(steps);
   };
   const { boxes, height: total } = place(cards, heightIn(cards), GAP);
   const boxOf = new Map(boxes.map((b) => [b.id, b]));
@@ -194,7 +203,7 @@ export function Board({ kind, base, header }: { kind: Kind; base: Base; header: 
       setDraft(resize(start, id, {
         left: edge === "left" ? Math.round((x - off.x) / col) : undefined,
         right: edge === "right" || edge === "corner" ? Math.round((x + grab.right) / col) : undefined,
-        h: edge === "bottom" || edge === "corner" ? (y + grab.bottom - box.top) / STEP : undefined,
+        h: edge === "bottom" || edge === "corner" ? (y + grab.bottom - box.top + GAP) / STEP : undefined,
       }, minWidth));
     };
     const onMove = (ev: PointerEvent) => {
@@ -253,7 +262,7 @@ export function Board({ kind, base, header }: { kind: Kind; base: Base; header: 
     if (!e.shiftKey) return change(nudge(draft, c.id, dir, heightIn(draft), GAP), c.id);
     if (dir === "left" || dir === "right") return change(resize(draft, c.id, { right: c.x + c.w + (dir === "left" ? -1 : 1) }, minWidth), c.id);
     if (cardDef(c.id)?.tile) return;
-    change(resize(draft, c.id, { h: Math.round(boxOf.get(c.id)!.height / STEP) + (dir === "up" ? -1 : 1) }, minWidth), c.id);
+    change(resize(draft, c.id, { h: stepsFor(boxOf.get(c.id)!.height) + (dir === "up" ? -1 : 1) }, minWidth), c.id);
   };
   const patch = (id: string, fn: (c: CardPlace) => CardPlace) => setDraft((d) => d && d.map((c) => (c.id === id ? fn(c) : c)));
   const remove = (id: string) => { setDraft((d) => d && d.filter((c) => c.id !== id)); setSaid(`${cardDef(id)?.title} removed`); };
@@ -364,8 +373,8 @@ export function Board({ kind, base, header }: { kind: Kind; base: Base; header: 
               const fixed = def.tile || c.h !== undefined;
               return (
                 <div key={c.id} data-card={c.id} className={cx("@container absolute", arranging && !inHand && "transition-[left,top] duration-150 motion-reduce:transition-none", inHand && "z-20 opacity-95")}
-                  style={{ left: inHand ? held.left : c.x * col, top: inHand ? held.top : b.top, width: c.w * col - GAP, height: fixed || arranging ? b.height : undefined }}>
-                  <div inert={arranging} className={cx(def.tile ? "h-full" : c.h !== undefined && FILL)}>
+                  style={{ left: inHand ? held.left : c.x * col, top: inHand ? held.top : b.top, width: c.w * col - GAP, height: b.height }}>
+                  <div inert={arranging} className={c.h !== undefined && !def.tile ? FILL : "h-full"}>
                     {def.tile ? <Tile id={c.id} onHeight={onHeight}>{draw(c, def)}</Tile> : fixed ? draw(c, def) : <Measured id={c.id} onHeight={onHeight}>{draw(c, def)}</Measured>}
                   </div>
                   {arranging && (

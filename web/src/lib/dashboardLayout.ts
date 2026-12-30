@@ -5,11 +5,17 @@
 // The server checks the default layouts an administrator saves (core/dashboard_cards.go): change COLS there too.
 
 export const COLS = 15;
-/** Heights are chosen in steps of this many pixels. */
-export const STEP = 20;
-export const MAX_STEPS = 60;
+/** The gap between cards, in pixels. */
+export const GAP = 16;
+/** Every card is a whole number of steps high, the gap below it included. So edges meet wherever cards are placed. */
+export const STEP = 64;
+export const MIN_STEPS = 2;
+export const MAX_STEPS = 20;
+/** The height of a card of so many steps, and the steps a card needs for so many pixels. */
+export const stepsHigh = (steps: number) => steps * STEP - GAP;
+export const stepsFor = (px: number) => Math.ceil((px + GAP) / STEP);
 
-/** `h` is a chosen height in steps; without it the card is as high as its content. `opts` are the card's own settings. */
+/** `h` is a chosen height in steps; without it the card has the steps its content needs. `opts` are the card's own settings. */
 export type CardPlace = { id: string; x: number; w: number; h?: number; opts?: Record<string, number> };
 export type Box = { id: string; top: number; height: number };
 /** The smallest width of a card, in columns, or undefined for a card this version does not have. */
@@ -84,7 +90,7 @@ export function shift(cards: CardPlace[], id: string, by: -1 | 1): CardPlace[] {
   return next;
 }
 
-/** Changes a card's left or right edge, and its height (null = as high as its content). */
+/** Changes a card's left or right edge, and its height (null = as its content needs). */
 export function resize(cards: CardPlace[], id: string, to: { left?: number; right?: number; h?: number | null }, minWidth: MinWidth): CardPlace[] {
   return cards.map((c) => {
     if (c.id !== id) return c;
@@ -98,7 +104,7 @@ export function resize(cards: CardPlace[], id: string, to: { left?: number; righ
     if (to.right !== undefined) w = clamp(to.right - x, min, COLS - x);
     const next: CardPlace = { ...c, x, w };
     if (to.h === null) delete next.h;
-    else if (to.h !== undefined) next.h = clamp(Math.round(to.h), 4, MAX_STEPS);
+    else if (to.h !== undefined) next.h = clamp(Math.round(to.h), MIN_STEPS, MAX_STEPS);
     return next;
   });
 }
@@ -132,7 +138,7 @@ export function clean(raw: unknown, minWidth: MinWidth): CardPlace[] | null {
     const w = clamp(int(c.w) ?? min, min, COLS);
     const card: CardPlace = { id: c.id as string, x: clamp(int(c.x) ?? 0, 0, COLS - w), w };
     const h = int(c.h);
-    if (h !== undefined) card.h = clamp(h, 4, MAX_STEPS);
+    if (h !== undefined) card.h = clamp(h, MIN_STEPS, MAX_STEPS);
     if (c.opts && typeof c.opts === "object") {
       const opts = Object.entries(c.opts).filter(([, v]) => int(v) !== undefined).slice(0, 5);
       if (opts.length) card.opts = Object.fromEntries(opts.map(([k, v]) => [k, int(v)!]));

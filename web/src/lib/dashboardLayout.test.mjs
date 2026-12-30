@@ -1,7 +1,7 @@
 // Tests for dashboardLayout.ts. Run from web/: node --test src/lib/*.test.mjs
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { add, clean, COLS, keepHidden, moveTo, nudge, place, resize, same, shift } from "./dashboardLayout.ts";
+import { add, clean, COLS, keepHidden, moveTo, nudge, place, resize, same, shift, STEP, stepsFor, stepsHigh, GAP as REAL_GAP } from "./dashboardLayout.ts";
 
 const GAP = 10;
 const at = (cards, heights) => Object.fromEntries(place(cards, (id) => heights[id] ?? 100, GAP).boxes.map((b) => [b.id, b.top]));
@@ -15,6 +15,20 @@ test("columns flow on their own, and a card that grows pushes down only what is 
   assert.deepEqual(at(two, { a: 300 }), { a: 0, b: 310, c: 0, d: 110 });
   assert.equal(place(two, h({ a: 300 }), GAP).height, 410);
   assert.equal(place([], h(), GAP).height, 0);
+});
+
+test("every height is a whole number of steps, so cards of the same steps in any split end on one line", () => {
+  for (const px of [1, 48, 49, 112, 113, 450]) {
+    const high = stepsHigh(stepsFor(px));
+    assert.ok(high >= px && high - px < STEP, `${px}`);
+    assert.equal((high + REAL_GAP) % STEP, 0);
+  }
+  // A number tile is two steps.
+  assert.equal(stepsHigh(2), 112);
+  // Five steps beside two and three.
+  const cards = [{ id: "a", x: 0, w: 10 }, { id: "b", x: 10, w: 5 }, { id: "c", x: 10, w: 5 }];
+  const { boxes } = place(cards, (id) => stepsHigh({ a: 5, b: 2, c: 3 }[id]), REAL_GAP);
+  assert.equal(boxes[0].top + boxes[0].height, boxes[2].top + boxes[2].height);
 });
 
 test("a card with nothing to show leaves no gap", () => {
@@ -84,7 +98,7 @@ test("a stored layout is brought in line with this version", () => {
   assert.deepEqual(clean({ cards: [] }, min), []);
   assert.deepEqual(
     clean({ cards: [null, 3, { id: "gone", x: 0, w: 5 }, { id: "a", x: 99, w: 1, h: 1e9, opts: { rows: 5, bad: "x" } }, { id: "a", x: 0, w: 5 }, { id: "b", x: "0", w: NaN, opts: 3 }] }, min),
-    [{ id: "a", x: COLS - 4, w: 4, h: 60, opts: { rows: 5 } }, { id: "b", x: 0, w: 2 }],
+    [{ id: "a", x: COLS - 4, w: 4, h: 20, opts: { rows: 5 } }, { id: "b", x: 0, w: 2 }],
   );
 });
 
