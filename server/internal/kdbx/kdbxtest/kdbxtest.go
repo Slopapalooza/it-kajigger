@@ -74,6 +74,7 @@ func Open(file []byte, password string) (map[string]string, error) {
 		kdf[name] = d[4 : 4+n]
 		d = d[4+n:]
 	}
+	// As the format asks; Argon2id is the slow step (see kdbx.Write).
 	a := sha256.Sum256([]byte(password))
 	b := sha256.Sum256(a[:])
 	key := argon2.IDKey(b[:], kdf["S"], uint32(le.Uint64(kdf["I"])), uint32(le.Uint64(kdf["M"])/1024), uint8(le.Uint32(kdf["P"])), 32)

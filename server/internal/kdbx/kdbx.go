@@ -137,6 +137,7 @@ func Write(w io.Writer, db Database, password string) error {
 	masterSeed, iv, salt, innerKey := seeds[:32], seeds[32:48], seeds[48:80], seeds[80:]
 
 	header := outerHeader(masterSeed, iv, salt)
+	// The format hashes the password with SHA-256 twice, only to get 32 bytes. Argon2id then makes guessing slow.
 	inner := sha256.Sum256([]byte(password))
 	composite := sha256.Sum256(inner[:])
 	transformed := argon2.IDKey(composite[:], salt, argonTime, argonMemory, argonThreads, 32)
