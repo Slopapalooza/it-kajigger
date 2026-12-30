@@ -27,6 +27,33 @@ later is one setting and changes no data ([docs/single-company-mode.md](docs/sin
 > **Status:** early. Everything below is built and runs daily on a test fleet, and things still change between
 > releases. Endpoints are Windows only for now.
 
+## Our security commitment
+
+IT-Kajigger's agent runs as SYSTEM on every computer you manage, and its server stores your clients' passwords. Before
+you install it, you should know how we work.
+
+AI writes most of our code, so nothing gets into `main` unchecked. Every change goes through a pull request, the
+maintainer's own included. GitHub refuses it until the server, web, and agent tests pass, along with a scan for known
+vulnerabilities in the libraries we use. A bug fix comes with a test that fails without it. If a change adds a way to
+edit data and nobody has decided who may use it, a test fails. CodeQL looks for security mistakes in every change, and
+every night we feed the server's parsers broken input to see if they crash.
+[docs/development.md](docs/development.md) lists all the checks.
+
+A person signs every release. GitHub builds it from this source, and the maintainer signs it on their own computer with
+a key GitHub never holds. Your server refuses an update without that signature, and you can
+[check a release yourself](docs/verify-a-release.md).
+
+One maintainer runs the project, decides what gets built, and is the only person with write access.
+[GOVERNANCE.md](GOVERNANCE.md) lists what that access covers and what happens if the maintainer is gone.
+
+Found a security problem? [Report it privately](SECURITY.md). We answer within a week. Once we confirm the problem, we
+aim to release a fix within 7 days if it is critical and 30 days if it is high severity. Then we publish an advisory
+that says what was wrong and credits you, unless you'd rather not be named.
+
+Two gaps remain: no second person reviews the code, and nobody independent has assessed its security. Our
+[threat model](docs/threat-model.md) goes through what each kind of attacker could do, including where nothing stops
+them. Read it before you trust us with your clients.
+
 ## Contents
 
 - [RMM](#rmm)
