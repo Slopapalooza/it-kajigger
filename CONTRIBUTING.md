@@ -38,6 +38,11 @@ fix, do this before you write code, so we can agree on the approach first.
 5. GitHub runs the tests on it. For someone outside the project, a maintainer starts that run by hand.
 6. A maintainer reviews it, asks for changes if needed, and merges it. It ships with the next release.
 
+**Send only what you may give away.** Under [GitHub's terms](https://docs.github.com/en/site-policy/github-terms/github-terms-of-service#6-contributions-under-repository-license),
+every commit you add to this repository is licensed under the AGPL-3.0, like the rest of it, and you confirm that you
+have the right to do that. If your employer owns what you write, ask them first. Name the source and license of
+anything you did not write yourself.
+
 ### What a change needs
 
 - **Tests.** New features and changed behavior come with automated tests in the same pull request, and a bug fix comes
@@ -48,6 +53,8 @@ fix, do this before you write code, so we can agree on the approach first.
   [docs/agent-protocol.md](docs/agent-protocol.md).
 - **Documentation** that still matches what the program does.
 - **Database changes** as new migration files in `server/internal/db/migrations`.
+- **A reason for each new library.** [docs/building.md](docs/building.md#how-they-are-chosen) says what one has
+  to meet.
 - **American English** in code, comments, interface text, and documentation.
 - **No secrets**, and no real client data, in code, tests, or screenshots.
 
@@ -55,7 +62,8 @@ fix, do this before you write code, so we can agree on the approach first.
 
 ### Run the checks
 
-[README.md](README.md#develop) says how to run the server, the web interface, and the agent for development.
+[docs/building.md](docs/building.md) lists the tools you need and how to build each part, and
+[README.md](README.md#develop) says how to run them for development.
 
 | Part | Folder | Commands |
 |---|---|---|
@@ -82,5 +90,6 @@ upstream versions, plus the patches in [remote/client/patches](remote/client/pat
 [remote/server/patches](remote/server/patches). Two private repositories, `itkj-remote` and `itkj-remote-server`, hold
 working copies of the patched code. No release is built from them.
 
+[docs/architecture.md](docs/architecture.md) shows how the parts fit together.
 [docs/development.md](docs/development.md) says how the project is developed: what AI writes, what a person decides,
-and what checks both.
+and what checks both. [GOVERNANCE.md](GOVERNANCE.md) says who runs it.
