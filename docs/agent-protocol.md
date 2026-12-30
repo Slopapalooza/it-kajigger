@@ -61,6 +61,9 @@ Response `200`:
   enrollment token) 1000; an enrollment beyond either is answered `429` with code `rate_limited`, which agents retry
   later. Only new devices count; enrollments that wait for a technician have limits of their own (section 1.1), and an
   enrollment that proves the device's key has none.
+- **Size and time.** The request is at most 64 KiB (an agent sends a few KiB) and has 10 seconds to arrive. A larger one
+  is answered `413` with code `too_large`, a slower one `408` with code `request_timeout`, and the connection is closed.
+  Agents try again later, as after any answer that is not a refusal.
 
 - Errors use `{ "error": "...", "code": "..." }` with status 401/403: `invalid_deploy_id`, `device_removed`,
   `invalid_token`, `token_expired`, `token_exhausted`. The agent does not retry any of them with the same value, with
@@ -1549,6 +1552,9 @@ touches the firewall. Scripts still run, as the user who started the agent, exce
 (section 15), which are refused the same way.
 
 ## 6. HTTP endpoints
+
+The size and time limits of section 1 are those of every request without a valid credential, whatever it calls. A help
+request (`/tickets`) from an approved device has no time limit, so a screenshot gets through over a slow line.
 
 | endpoint | auth | purpose |
 |---|---|---|

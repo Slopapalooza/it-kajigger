@@ -247,11 +247,11 @@ func (m *module) withRemoteReportCredential(next func(w http.ResponseWriter, r *
 
 // remoteReportWithoutCredential answers the old report address, which carries no credential.
 func (m *module) remoteReportWithoutCredential(w http.ResponseWriter, r *http.Request) {
-	_, _ = io.Copy(io.Discard, http.MaxBytesReader(w, r.Body, remoteReportLimit))
 	if !m.reportAuth.refusals.allow(clientAddress(r), remoteRefusalsPerMinute, time.Now()) {
 		remoteReportRefused(w, http.StatusTooManyRequests, "Too many requests.")
 		return
 	}
+	_, _ = io.Copy(io.Discard, http.MaxBytesReader(w, r.Body, remoteReportLimit))
 	remoteReportRefused(w, http.StatusUnauthorized, "Reports need the device's own report address; the agent sets it when it next applies its policy.")
 }
 

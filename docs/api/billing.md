@@ -275,7 +275,8 @@ The client opens `public_url` = `/pay/{key}`. Used by the page:
 - `POST /stripe/webhook`: Stripe's endpoint (signature verified). Register `payment_intent.succeeded`, `payment_intent.processing`,
   `payment_intent.payment_failed`, `payment_intent.canceled`, `charge.refunded`, and `charge.dispute.created`. Each event
   is recorded as processed only once it was handled: when handling fails or the server stops midway, Stripe's retry is
-  processed again.
+  processed again. An event larger than 1 MiB is answered `413`, one that takes longer than 10 seconds to
+  arrive `408`.
 
 ## Agreements
 

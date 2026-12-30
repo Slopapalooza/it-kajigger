@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -324,17 +325,26 @@ func money(cents int64, currency string) string {
 	return fmt.Sprintf("%s%s%d.%02d", sign, cur, cents/100, cents%100)
 }
 
-// POST /api/v1/stripe/webhook: Stripe's event deliveries. The signature is verified before anything is read.
+// Limits on one of Stripe's event deliveries.
+const (
+	stripeEventMax  = 1 << 20
+	stripeEventTime = 10 * time.Second
+)
+
+// POST /api/v1/stripe/webhook: Stripe's event deliveries. The signature is verified before anything in it is used.
 func (m *module) stripeWebhook(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	payload, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
-	if err != nil {
-		http.Error(w, "read error", http.StatusBadRequest)
-		return
-	}
 	secret, err := m.a.GetSecret(ctx, "stripe.webhook_secret")
 	if err != nil || secret == "" {
 		http.Error(w, "webhook signing secret is not configured", http.StatusServiceUnavailable)
+		return
+	}
+	// The signature is over the whole event, so all of it is read before the caller is known. An event can be larger
+	// than what callers without a sign-in may send elsewhere (httpx.GuardBodies).
+	httpx.BodyLimit(r, stripeEventMax, stripeEventTime)
+	payload, err := io.ReadAll(io.LimitReader(r.Body, stripeEventMax+1))
+	if err != nil {
+		httpx.Fail(w, r, httpx.BodyError(err, "read error"))
 		return
 	}
 	event, err := stripe.ConstructEvent(payload, r.Header.Get("Stripe-Signature"), secret, stripe.WithIgnoreAPIVersionMismatch())

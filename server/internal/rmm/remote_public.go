@@ -99,6 +99,10 @@ func readRemoteReport(w http.ResponseWriter, r *http.Request) ([]byte, error) {
 		if errors.As(err, &tooBig) {
 			return nil, &httpx.Error{Status: http.StatusRequestEntityTooLarge, Message: "The report is too large (64 KiB limit)."}
 		}
+		if httpx.BodyTimedOut(err) {
+			// Not a 4xx, which the module takes as final: this one it sends again.
+			return nil, &httpx.Error{Status: http.StatusServiceUnavailable, Message: "The report took too long to arrive."}
+		}
 		return nil, httpx.BadRequest("The report could not be read.")
 	}
 	return body, nil

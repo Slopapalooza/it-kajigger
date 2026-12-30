@@ -768,6 +768,7 @@ func (m *module) agentTicket(w http.ResponseWriter, r *http.Request) error {
 	if dev.Approval != "approved" {
 		return agentErr(http.StatusForbidden, "pending", "device is awaiting approval")
 	}
+	httpx.TrustBody(r) // the screenshot may take a while over a slow line
 	r.Body = http.MaxBytesReader(w, r.Body, 12<<20)
 	if err := r.ParseMultipartForm(2 << 20); err != nil {
 		return httpx.BadRequest("invalid form or request too large (10 MiB limit)")

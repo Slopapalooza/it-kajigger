@@ -377,6 +377,7 @@ func require(next http.Handler, checkRole bool) http.Handler {
 				return
 			}
 		}
+		httpx.TrustBody(r)
 		next.ServeHTTP(w, r)
 	})
 }

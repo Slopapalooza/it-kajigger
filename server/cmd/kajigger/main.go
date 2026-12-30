@@ -193,16 +193,14 @@ func run() error {
 		slog.Warn("background workers are off (KAJIGGER_WORKERS=off)")
 	}
 
-	// No WriteTimeout: agent WebSockets and long polls stay open. IdleTimeout closes kept-alive connections that
-	// sit unused.
-	srv := &http.Server{Addr: cfg.Listen, Handler: r, ReadHeaderTimeout: 15 * time.Second, IdleTimeout: 2 * time.Minute}
+	srv := newServer(cfg.Listen, r)
 	// The https listener (Administration > HTTPS) serves the same routes with the active certificate. It runs even
 	// before there is a certificate (on a self-signed stand-in), so the port 443 check and the reachability probe
 	// work for the first order. Handshake noise from scanners stays out of the log.
 	var tlsSrv *http.Server
 	if cfg.TLSListen != "" {
-		tlsSrv = &http.Server{Addr: cfg.TLSListen, Handler: r, TLSConfig: certs.TLSConfig(), ReadHeaderTimeout: 15 * time.Second,
-			IdleTimeout: 2 * time.Minute, ErrorLog: quietTLSLog()}
+		tlsSrv = newServer(cfg.TLSListen, r)
+		tlsSrv.TLSConfig, tlsSrv.ErrorLog = certs.TLSConfig(), quietTLSLog()
 	}
 	servers := []*http.Server{srv}
 	if tlsSrv != nil {
@@ -226,6 +224,14 @@ func run() error {
 	// database pool closes and the process exits.
 	<-drained
 	return nil
+}
+
+// newServer is a listener's server: the plain http one and the https one take requests the same way. Bodies have a
+// deadline and a small size limit until the caller has shown a credential (httpx.GuardBodies). There is no ReadTimeout or
+// WriteTimeout: agent WebSockets, long polls, and uploads over slow lines take their time. IdleTimeout closes kept-alive
+// connections that sit unused.
+func newServer(addr string, routes http.Handler) *http.Server {
+	return &http.Server{Addr: addr, Handler: httpx.GuardBodies(routes), ReadHeaderTimeout: 15 * time.Second, IdleTimeout: 2 * time.Minute}
 }
 
 func securityHeaders(next http.Handler) http.Handler {

@@ -17,6 +17,7 @@ import (
 
 	"kajigger/internal/auth"
 	"kajigger/internal/db"
+	"kajigger/internal/httpx"
 	"kajigger/internal/mail"
 )
 
@@ -115,7 +116,7 @@ func TestBackupMonitors(t *testing.T) {
 		req := httptest.NewRequest(method, path, strings.NewReader(s))
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
-		r.ServeHTTP(rec, req)
+		httpx.GuardBodies(r).ServeHTTP(rec, req) // as the server does
 		var res map[string]any
 		_ = json.Unmarshal(rec.Body.Bytes(), &res)
 		return rec.Code, res
@@ -220,7 +221,7 @@ func TestBackupMonitors(t *testing.T) {
 	if st != 202 || res["duplicate"] != true {
 		t.Errorf("duplicate: %d %v", st, res)
 	}
-	st, res = call("POST", "/public/backup-hooks/"+token, "status=success&job=Daily+Backup&size_bytes=1048576")
+	st, res = call("POST", "/public/backup-hooks/"+token, "status=success&job=Daily+Backup&size_bytes=1048576&log="+strings.Repeat("x", 300<<10)) // read up to 256 KiB
 	if st != 202 || res["status"] != "success" {
 		t.Errorf("form webhook: %d %v", st, res)
 	}

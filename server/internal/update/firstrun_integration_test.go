@@ -27,6 +27,7 @@ import (
 	"kajigger/internal/config"
 	"kajigger/internal/core"
 	"kajigger/internal/db"
+	"kajigger/internal/httpx"
 	"kajigger/internal/release"
 	"kajigger/internal/update"
 	"kajigger/internal/vault"
@@ -144,7 +145,7 @@ func (s *testServer) call(method, path, code, body string) (int, map[string]any)
 		req.Header.Set(app.SetupHeader, code)
 	}
 	w := httptest.NewRecorder()
-	s.api.ServeHTTP(w, req)
+	httpx.GuardBodies(s.api).ServeHTTP(w, req) // as the server does
 	out := map[string]any{}
 	_ = json.Unmarshal(w.Body.Bytes(), &out)
 	return w.Code, out
@@ -213,8 +214,8 @@ func TestFirstRunPageOfANewServer(t *testing.T) {
 	if out := s.want("GET", "/setup/restore", code, "", 200, ""); out["blocked"] != "" {
 		t.Errorf("restores are blocked: %v", out["blocked"])
 	}
-	up := s.want("POST", "/setup/restore/uploads", code, `{"name":"a.itkj-backup","size":1000}`, 201, "")
-	s.want("PUT", fmt.Sprintf("/setup/restore/uploads/%v?offset=0", up["id"]), code, "x", 200, "")
+	up := s.want("POST", "/setup/restore/uploads", code, `{"name":"a.itkj-backup","size":1000000}`, 201, "")
+	s.want("PUT", fmt.Sprintf("/setup/restore/uploads/%v?offset=0", up["id"]), code, strings.Repeat("x", 500000), 200, "")
 	s.want("DELETE", fmt.Sprintf("/setup/restore/uploads/%v", up["id"]), code, "", 204, "")
 	s.want("POST", "/auth/setup", strings.ToLower(strings.ReplaceAll(code, "-", "")), admin, 200, "")
 

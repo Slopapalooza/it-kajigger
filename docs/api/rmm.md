@@ -1262,7 +1262,8 @@ rest; 120 calls a minute). The body may be JSON (read leniently: raw control cha
 query parameters count too. Read: `status`, `job`, `host` (the computer, when several report to one URL), `message`,
 `started_at` and `finished_at` (RFC 3339, Unix seconds, or `/Date(ms)/`; `timestamp` counts as the finish),
 `size_bytes`, `duration_seconds`. Replies `202 {ok, status, job, duplicate}`, or `200 {ok, ignored, reason}` when the
-rules skip it or the job is another one's. A result with a finish time is stored once per job and part.
+rules skip it or the job is another one's. A result with a finish time is stored once per job and part. The body has 30
+seconds to arrive (then `408`), and the first 256 KiB of it are read.
 
 **SNMP traps.** Two ways in. Through a relay (`snmp_relay_device_id`): the agent on a device in the client's network
 listens on `snmp_relay_port` and forwards each trap over its own connection (agent 0.1.19 and later;
