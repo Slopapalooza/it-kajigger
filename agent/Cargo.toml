@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.52"
+version = "0.1.53"
 edition = "2021"
 license = "AGPL-3.0-only"
 repository = "https://github.com/Slopapalooza/it-kajigger"
