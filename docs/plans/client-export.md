@@ -38,7 +38,7 @@ Harborview Dental export 2026-12-29/
   Files/
     <folder>/<file>
     Articles/<article>/<file>
-    Tickets/<number> <subject>/<file>
+    Tickets/<number>/<file>
 ```
 
 **Passwords.kdbx** has a group for each kind of secret: credentials (with their one-time code seeds and notes),
@@ -53,13 +53,17 @@ A client that leaves loses its recovery keys if they are not handed over, so the
 - Technicians' notes, unless the technician says yes. They were written for colleagues, and a disclosure cannot be
   taken back; a missing note can be added with a second export. Notes inside a credential always go along, because
   they often hold recovery codes. The comments field of NetBox records counts as notes; their custom fields do not.
-- NetBox records without a tenant field, such as interfaces. NetBox exports those itself.
+- From NetBox: the shared catalog, journal entries, and the change log. Everything with a tenant field is in, and what
+  belongs to such a record: interfaces, ports, bays, modules, inventory items, MAC addresses, services, virtual disks,
+  terminations, power panels, and the tenant's contact assignments. Those are read by the records they belong to, and
+  each one is checked against them again, so a filter that NetBox ignores cannot bring in another client's.
 
 ## 4. The two containers
 
 **ZIP** with AES-256 (WinZip AE-2), not 7z. 7-Zip, WinZip, WinRAR, Keka, and PeaZip open both, but only the ZIP format
-authenticates each file. Windows Explorer opens neither. The cost: names of files and articles can be read without the
-key. Names of credentials cannot, because they are inside the vault.
+authenticates each file. Windows Explorer opens neither. The cost: the names of the client, folders, files, and
+articles can be read without the key, with sizes and dates. Names of credentials cannot, because they are inside the
+vault. Subjects of tickets cannot either: the folder has the number, and `Files.md` the subject.
 
 **KeePass** in the KDBX 4 format, with AES-256 and Argon2id, which current KeePass programs and apps open. One-time
 code seeds are stored twice, in the field KeePassXC and the mobile apps read (`otp`) and in the one KeePass reads
@@ -87,6 +91,11 @@ written into the ZIP, the log, or the audit log.
 - The sweep also deletes files no export points at, such as those of a crash.
 - Server backups skip `exports`. Otherwise a copy would outlive the expiry by as long as backups are kept. The keys are
   in the database, so a backup has them sealed, next to every other sealed password of the client.
+- An export whose file is missing keeps its keys until it expires, and the page says so. The folder can be away for a
+  moment (a volume that is not mounted), and the keys still open a copy that was downloaded. Deleting them would make
+  that copy useless.
+- A server makes one export at a time, so a large client holds up the next one. The vault, the articles, and the NetBox
+  records are held in memory while it is made; stored files are not.
 - One export per client at a time. An export that would leave less than 2 GiB free on the server does not start.
 
 ## 6. Who may do it
@@ -94,7 +103,8 @@ written into the ZIP, the log, or the audit log.
 - A new permission, **Export clients** (`clients.export`). Only administrators have it until they give it to a role.
   It reveals everything stored for a client, including what the role does not otherwise show, and its description says so.
 - Making an export asks for the technician's password, like making an API key does. A stolen session is not enough.
-- API keys cannot make, download, or open exports.
+- API keys can list exports, and nothing else.
+- The download is refused when another site's page starts it, so a link cannot make a technician download an export.
 - A technician limited to some clients can export only those.
 - Single company mode does not have it: there is no client to hand over.
 - The audit log records making, downloading, showing the keys, deleting, and expiry.

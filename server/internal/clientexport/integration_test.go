@@ -9,15 +9,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -45,6 +46,7 @@ type harness struct {
 	admin  *auth.User
 	client int64
 	other  int64
+	from   string // the Sec-Fetch-Site header of the requests
 }
 
 func newHarness(t *testing.T) *harness {
@@ -148,6 +150,9 @@ func (h *harness) call(method, path string, body any) (int, map[string]any, []by
 	req, err := http.NewRequest(method, h.srv.URL+"/api/v1/client-exports"+path, bytes.NewReader(b))
 	h.ok(err)
 	req.Header.Set("Range", "bytes=0-9") // ignored: a download is always the whole file
+	if h.from != "" {
+		req.Header.Set("Sec-Fetch-Site", h.from)
+	}
 	resp, err := http.DefaultClient.Do(req)
 	h.ok(err)
 	defer resp.Body.Close()
@@ -207,13 +212,20 @@ func (h *harness) open(path string) (files, secrets map[string]string) {
 // fill gives the client a record of every kind, next to records that must not come along.
 func (h *harness) fill() {
 	c, o, u := h.client, h.other, h.admin.ID
-	h.insert(`insert into contacts(client_id, name, email, is_primary, notes) values($1, 'Ann Boss', 'ann@example.test', true, 'difficult') returning id`, c)
+	h.insert(`insert into contacts(client_id, name, title, department, email, phone, extension, mobile, is_primary, is_billing, is_technical, notes)
+		values($1, 'Ann Boss', 'Owner', 'Front office', 'ann@example.test', '555-0101', '12', '555-0102', true, true, true, 'difficult') returning id`, c)
+	h.exec(`update clients set abbreviation = 'HRB', type = 'Dental', website = 'https://harborview.test', email = 'office@harborview.test', address = '1 Pier Road',
+		city = 'Portland', state = 'ME', postal_code = '04101', country = 'US' where id = $1`, c)
 	h.insert(`insert into contacts(client_id, name, archived_at) values($1, 'Archived Person', now()) returning id`, c)
 	h.insert(`insert into contacts(client_id, name) values($1, 'Neighbor Person') returning id`, o)
-	vendor := h.insert(`insert into vendors(client_id, name, account_number) values($1, 'Internet Inc', 'A-77') returning id`, c)
-	h.insert(`insert into domains(client_id, name, registrar_id, expires_at) values($1, 'harborview.test', $2, '2027-05-06') returning id`, c, vendor)
-	h.insert(`insert into certificates(client_id, name, expires_at) values($1, 'Web server', '2027-01-02') returning id`, c)
-	h.insert(`insert into software(client_id, name, seats, key_enc) values($1, 'Office suite', 5, $2) returning id`, c, h.seal("LICENSE-1"))
+	vendor := h.insert(`insert into vendors(client_id, name, description, contact_name, phone, email, website, account_number, hours, sla, code)
+		values($1, 'Internet Inc', 'Fiber line', 'Vic Vendor', '555-0103', 'help@internet.test', 'https://internet.test', 'A-77', '8 to 5', '4 hours', 'PIN-5') returning id`, c)
+	h.insert(`insert into domains(client_id, name, description, registrar_id, dns_host_id, web_host_id, mail_host_id, expires_at, ip, name_servers, mail_servers, txt_records)
+		values($1, 'harborview.test', 'Main domain', $2, $2, $2, $2, '2027-05-06', '192.0.2.10', 'ns1.internet.test', 'mx1.internet.test', 'v=spf1 -all') returning id`, c, vendor)
+	h.insert(`insert into certificates(client_id, name, domain, port, description, issued_by, subject, expires_at, public_key)
+		values($1, 'Web server', 'www.harborview.test', 8443, 'Portal', 'Test CA', 'CN=www', '2027-01-02', 'PEM-1') returning id`, c)
+	h.insert(`insert into software(client_id, name, version, description, type, license_type, seats, purchase_date, expires_at, vendor_id, key_enc)
+		values($1, 'Office suite', '2026', 'For the front desk', 'Productivity', 'Device', 5, '2026-02-03', '2027-02-04', $2, $3) returning id`, c, vendor, h.seal("LICENSE-1"))
 
 	device := func(client int64, name, approval string) int64 {
 		return h.insert(`insert into devices(client_id, machine_id, agent_key_hash, hostname, serial, approval, notes) values($1, $2, $2, $3, 'SN1', $4, 'ugly') returning id`,
@@ -233,6 +245,7 @@ func (h *harness) fill() {
 
 	cred := `insert into credentials(client_id, name, username_enc, password_enc, otp_secret_enc, notes_enc, archived_at)
 		values($1, $2, $3, $4, $5, $6, case when $7 then now() end) returning id`
+	h.insert(cred, c, "Odd", h.seal("ro\x01ot"), h.seal("odd-pass"), nil, nil, false)
 	h.insert(cred, c, "Firewall", h.seal("admin"), h.seal("fw-pass"), h.seal("JBSWY3DPEHPK3PXP"), h.seal("recovery: 42"), false)
 	h.insert(cred, c, "Broken", h.seal("root"), []byte("sealed with another master key...."), nil, nil, false)
 	h.insert(cred, c, "Old firewall", nil, h.seal("old-pass"), nil, nil, true)
@@ -279,7 +292,7 @@ func TestExport(t *testing.T) {
 	h := newHarness(t)
 	h.fill()
 	ctx := context.Background()
-	if p := h.want(200, "GET", fmt.Sprintf("/preview?client_id=%d", h.client), nil); p["credentials"] != 2.0 || p["files"] != 3.0 || p["recovery_keys"] != 2.0 || p["devices"] != 1.0 {
+	if p := h.want(200, "GET", fmt.Sprintf("/preview?client_id=%d", h.client), nil); p["credentials"] != 3.0 || p["files"] != 3.0 || p["recovery_keys"] != 2.0 || p["devices"] != 1.0 {
 		t.Errorf("preview: %v", p)
 	}
 
@@ -329,12 +342,13 @@ func TestExport(t *testing.T) {
 	slices.Sort(names)
 	want := []string{"Documentation/Certificates.md", "Documentation/Contacts.md", "Documentation/Devices.md", "Documentation/Domains.md", "Documentation/Files.md",
 		"Documentation/Knowledge base/Network/Remote/VPN setup.md", "Documentation/Licenses.md", "Documentation/Overview.md", "Documentation/Vendors.md",
-		"Files/Articles/VPN setup/vpn.png", "Files/Plans/floor.pdf", fmt.Sprintf("Files/Tickets/%d Printer_ jam/jam.jpg", ticket), "Passwords.kdbx", "Read me first.txt"}
+		"Files/Articles/VPN setup/vpn.png", "Files/Plans/floor.pdf", fmt.Sprintf("Files/Tickets/%d/jam.jpg", ticket), "Passwords.kdbx", "Read me first.txt"}
 	if !slices.Equal(names, want) {
 		t.Errorf("files:\n%s\nwant:\n%s", strings.Join(names, "\n"), strings.Join(want, "\n"))
 	}
 	for path, want := range map[string]string{
 		"Credentials/Firewall/UserName": "admin", "Credentials/Firewall/Password": "fw-pass", "Credentials/Firewall/TimeOtp-Secret-Base32": "JBSWY3DPEHPK3PXP",
+		"Credentials/Odd/UserName": "root", "Credentials/Odd/Password": "odd-pass",
 		"Credentials/Firewall/Notes": "recovery: 42", "Credentials/Broken/UserName": "root", "Credentials/Broken/Password": "",
 		"BitLocker recovery keys/FRONTDESK C:/Password": "111-222", "BitLocker recovery keys/OLDPC C:/Password": "333-444",
 		"Local administrator passwords/FRONTDESK/Password": "local-1", "License keys/Office suite/Password": "LICENSE-1",
@@ -350,13 +364,20 @@ func TestExport(t *testing.T) {
 			t.Errorf("the export holds %q", s)
 		}
 	}
-	for _, s := range []string{"gate-9876", "B-12", "Ann Boss", "A-77", "2027-05-06", "Internet Inc", "content of floor.pdf"} {
+	for _, s := range []string{"gate-9876", "B-12", "Ann Boss", "Owner", "Front office", "ann@example.test", "555-0101", "| 12 |", "555-0102", "Primary, Billing, Technical",
+		"HRB", "Dental", "https://harborview.test", "office@harborview.test", "Portland, ME 04101", "Fiber line", "Vic Vendor", "555-0103", "help@internet.test",
+		"https://internet.test", "A-77", "8 to 5", "4 hours", "PIN-5", "Main domain", "2027-05-06", "192.0.2.10", "ns1.internet.test", "mx1.internet.test", "v=spf1 -all",
+		"www.harborview.test", "8443", "Portal", "Test CA", "CN=www", "2027-01-02", "PEM-1", "For the front desk", "Productivity", "2026-02-03", "2027-02-04",
+		"Internet Inc", "content of floor.pdf", fmt.Sprintf("Ticket %d: Printer: jam", ticket)} {
 		if !strings.Contains(all, s) {
 			t.Errorf("the export does not hold %q", s)
 		}
 	}
 	if strings.Contains(files["Documentation/Overview.md"], "gate-9876") {
 		t.Error("a secret field is in the documentation")
+	}
+	if w := fmt.Sprint(row["warnings"]); !strings.Contains(w, "Credentials: Odd held characters") {
+		t.Errorf("characters that were left out were not reported: %s", w)
 	}
 	if w := fmt.Sprint(row["warnings"]); !strings.Contains(w, "The password of Broken") {
 		t.Errorf("a password that does not open was not reported: %s", w)
@@ -402,7 +423,15 @@ func TestExport(t *testing.T) {
 	h.as = &key
 	h.want(403, "POST", path+"/reveal", nil)
 	h.want(403, "GET", path+"/download", nil)
+	h.want(403, "DELETE", path, nil)
 	h.as = h.admin
+
+	// A link on another site.
+	for from, want := range map[string]int{"cross-site": 403, "same-site": 403, "same-origin": 200, "none": 200} {
+		h.from = from
+		h.want(want, "GET", path+"/download", nil)
+	}
+	h.from = ""
 }
 
 func (h *harness) stored() []string {
@@ -478,7 +507,7 @@ func TestExpiry(t *testing.T) {
 		t.Error("a deleted export took a key")
 	}
 
-	// What a crash leaves, and a file that is gone.
+	// What a crash leaves.
 	h.ok(os.MkdirAll(Dir(h.a), 0o700))
 	old, fresh, foreign := randomName()+".part", randomName()+".part", "keep me"
 	for _, n := range []string{old, fresh, foreign} {
@@ -493,11 +522,64 @@ func TestExpiry(t *testing.T) {
 	if f := h.stored(); len(f) != 3 || slices.Contains(f, old) {
 		t.Errorf("after the sweep: %v", f)
 	}
-	var name string
-	h.ok(h.a.DB.QueryRow(ctx, `select file_name from client_exports where status = 'ready' and client_id = $1`, h.client).Scan(&name))
-	h.ok(os.Remove(filepath.Join(Dir(h.a), name)))
+
+	// The folder is away for a while: the keys stay, because a copy may have been downloaded.
+	away := Dir(h.a) + "-away"
+	h.ok(os.Rename(Dir(h.a), away))
+	for _, empty := range []bool{false, true} {
+		if empty {
+			h.ok(os.Mkdir(Dir(h.a), 0o700))
+		}
+		h.ok(h.m.sweep(ctx))
+		if row := h.want(200, "GET", path, nil); row["status"] != "ready" || row["file_missing"] != true {
+			t.Errorf("without its file the export is %v, missing: %v", row["status"], row["file_missing"])
+		}
+		if e := h.want(404, "GET", path+"/download", nil); e["code"] != "file_missing" {
+			t.Errorf("download without the file: %v", e)
+		}
+	}
+	h.ok(os.Remove(Dir(h.a)))
+	h.ok(os.Rename(away, Dir(h.a)))
 	h.ok(h.m.sweep(ctx))
-	h.noKeys(path, "failed")
+	if row := h.want(200, "GET", path, nil); row["status"] != "ready" || row["file_missing"] != false || row["file_name"] != nil {
+		t.Errorf("with its file back: %v", row)
+	}
+	h.open(path)
+	h.want(200, "DELETE", path, nil)
+}
+
+// Several workers at once make an export once, and one that is deleted while it is made leaves nothing.
+func TestAtTheSameTime(t *testing.T) {
+	h := newHarness(t)
+	h.fill()
+	ctx := context.Background()
+	ask := map[string]any{"client_id": h.client, "days": 7, "password": testPassword}
+	path := fmt.Sprintf("/%.0f", h.want(201, "POST", "", ask)["id"])
+	var wg sync.WaitGroup
+	errs := make([]error, 4)
+	for i := range errs {
+		wg.Go(func() { errs[i] = h.m.buildNext(ctx) })
+	}
+	wg.Wait()
+	h.ok(errors.Join(errs...))
+	var attempts int
+	h.ok(h.a.DB.QueryRow(ctx, `select attempts from client_exports where id = $1::text::bigint`, path[1:]).Scan(&attempts))
+	if row := h.want(200, "GET", path, nil); row["status"] != "ready" || attempts != 1 || len(h.stored()) != 1 {
+		t.Errorf("the export is %v after %d tries, with files %v", row["status"], attempts, h.stored())
+	}
+	h.want(200, "DELETE", path, nil)
+
+	path = fmt.Sprintf("/%.0f", h.want(201, "POST", "", ask)["id"])
+	var once sync.Once
+	defer h.fakeNetBox(func(w http.ResponseWriter, _ *http.Request) {
+		once.Do(func() { h.want(200, "DELETE", path, nil) }) // while the build waits for NetBox
+		_, _ = io.WriteString(w, `{"count":0,"results":[]}`)
+	})()
+	h.ok(h.m.buildNext(ctx))
+	h.noKeys(path, "deleted")
+	if f := h.stored(); len(f) != 0 {
+		t.Errorf("left on the server: %v", f)
+	}
 }
 
 func TestQueue(t *testing.T) {
@@ -593,12 +675,21 @@ func TestInfrastructure(t *testing.T) {
 			items = append(items, map[string]any{"id": 1, "name": "Main office", "tenant": tenant, "status": map[string]any{"value": "active", "label": "Active"}})
 		case "api/wireless/wireless-lans":
 			items = append(items, map[string]any{"id": 2, "ssid": "Office", "tenant": tenant, "auth_psk": "wifi-key-1"})
+		case "api/status":
+			_, _ = io.WriteString(w, `{"netbox-version":"4.5.10"}`)
+			return
+		case "api/dcim/devices":
+			items = append(items, map[string]any{"id": 5, "name": "sw1", "tenant": tenant})
+		case "api/dcim/interfaces":
+			if r.URL.Query().Get("device_id") == "5" {
+				items = append(items, map[string]any{"id": 6, "name": "eth0", "device": map[string]any{"id": 5, "name": "sw1"}})
+			}
 		case "api/dcim/racks":
 			http.Error(w, `{"detail":"no permission"}`, http.StatusForbidden)
 			return
 		}
-		if q, _ := url.ParseQuery(r.URL.RawQuery); q.Get("tenant_id") != "9" {
-			t.Errorf("asked NetBox without the tenant: %s", r.URL)
+		if q := r.URL.Query(); q.Get("tenant_id") != "9" && q.Get("object_id") != "9" && q.Get("device_id") != "5" && q.Get("site_id") != "1" {
+			t.Errorf("asked NetBox without the tenant or a record of it: %s", r.URL)
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"count": len(items), "results": items})
 	})()
@@ -606,6 +697,9 @@ func TestInfrastructure(t *testing.T) {
 	files, secrets := h.open(path)
 	if !strings.Contains(files["Documentation/Infrastructure/Sites.md"], "| Main office | Active |") {
 		t.Errorf("sites: %q", files["Documentation/Infrastructure/Sites.md"])
+	}
+	if !strings.Contains(files["Documentation/Infrastructure/Interfaces.md"], "| sw1 | eth0 |") {
+		t.Errorf("interfaces: %q", files["Documentation/Infrastructure/Interfaces.md"])
 	}
 	if secrets["Wi-Fi keys/Office/Password"] != "wifi-key-1" || strings.Contains(files["Documentation/Infrastructure/Wireless LANs.md"], "wifi-key-1") {
 		t.Error("the Wi-Fi key is not in the vault, or it is in the documentation")

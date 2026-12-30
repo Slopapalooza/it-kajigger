@@ -2,6 +2,7 @@ package clientexport
 
 import (
 	"context"
+	"regexp"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -145,8 +146,15 @@ func (s *sheet) facts(r row, first int) string {
 	return b.String()
 }
 
-// mdText escapes a value for Markdown text and table cells, and no more than needed: the files are also read as they
-// are, in a plain text editor.
+// entity is what Markdown shows as another character, such as "&lt;".
+var entity = regexp.MustCompile(`^&(#[0-9]+|#[xX][0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]*);`)
+
+func wordByte(s string, i int) bool {
+	return i >= 0 && i < len(s) && (s[i] >= 0x80 || s[i] >= '0' && s[i] <= '9' || s[i]|0x20 >= 'a' && s[i]|0x20 <= 'z')
+}
+
+// mdText escapes a value for Markdown text and table cells, so that it shows as it is and brings in no link, picture,
+// or HTML. It escapes no more than needed: the files are also read as they are, in a plain text editor.
 func mdText(s string) string {
 	var b strings.Builder
 	for i := 0; i < len(s); i++ {
@@ -157,9 +165,19 @@ func mdText(s string) string {
 			if i+1 < len(s) && (s[i+1] == '\n' || strings.IndexByte("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~", s[i+1]) >= 0) {
 				b.WriteByte(c)
 			}
-		case '|', '*', '`':
+		case '|', '*', '`', '~', '[', ']':
 			b.WriteByte('\\')
 			b.WriteByte(c)
+		case '_':
+			if !wordByte(s, i-1) || !wordByte(s, i+1) { // inside a word it means nothing, as in DESKTOP_1
+				b.WriteByte('\\')
+			}
+			b.WriteByte(c)
+		case '&':
+			b.WriteByte(c)
+			if entity.MatchString(s[i:]) {
+				b.WriteString("amp;")
+			}
 		case '<':
 			b.WriteString("&lt;")
 		case '\n':

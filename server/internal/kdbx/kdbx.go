@@ -66,6 +66,33 @@ type Field struct {
 	Secret bool
 }
 
+// Clean removes what the format's XML cannot hold (most control characters) from the values that are written as text,
+// and reports whether there was any. Write would put a replacement character in their place. Passwords, seeds, and
+// other secrets are written encoded, so they keep every character.
+func (e *Entry) Clean() bool {
+	changed := false
+	clean := func(s *string) {
+		c := strings.Map(func(r rune) rune {
+			if r == '\t' || r == '\n' || r == '\r' || r >= 0x20 && r != 0xFFFE && r != 0xFFFF {
+				return r
+			}
+			return -1
+		}, *s)
+		changed = changed || c != *s
+		*s = c
+	}
+	for _, s := range []*string{&e.Title, &e.Username, &e.URL, &e.Notes} {
+		clean(s)
+	}
+	for i := range e.Fields {
+		clean(&e.Fields[i].Name)
+		if !e.Fields[i].Secret {
+			clean(&e.Fields[i].Value)
+		}
+	}
+	return changed
+}
+
 // The cost of deriving the key from the password. The exported password is random, so it does not need this; it is for
 // whoever later replaces it with one of their own. A quarter second or so, and memory a phone has.
 const (

@@ -24,6 +24,8 @@ type Export = {
   ended_at: string | null; ended_by_name: string | null;
   error: string | null; warnings: string[] | null; contents: Record<string, number> | null;
   size: number | null; downloads: number; last_download_at: string | null;
+  /** The file is not on the server, for example after it was restored from a backup. The keys still are. */
+  file_missing: boolean;
 };
 /** `infrastructure` says only whether the client has NetBox records; the export itself counts them. */
 type Preview = Record<string, number | boolean> & { files: number; file_bytes: number; infrastructure: boolean };
@@ -91,7 +93,7 @@ function Contents({ clientId }: { clientId: number }) {
       <Part name="KeePass vault">{passwords.join(", ") || "No passwords stored"}</Part>
       <Part name="Markdown documents">{documentation.join(", ") || "No documentation stored"}</Part>
       <Part name="Folder with files">{data.files ? `${plural(data.files, "file")}, ${fmtBytes(data.file_bytes)}` : "No files stored"}</Part>
-      <Part name="Not included">Tickets, billing, and archived records</Part>
+      <Part name="Not included">Tickets, projects, billing, monitoring data, and archived records</Part>
     </dl>
   );
 }
@@ -162,12 +164,36 @@ function NewExport({ clientId, busyWith, onCreated }: { clientId: number; busyWi
 /** The download and the two keys that open it. */
 function Handover({ e, onDownload }: { e: Export; onDownload: () => void }) {
   const { secret, left, busy, error, reveal, hide } = useReveal<{ zip_key: string; vault_key: string }>(`${PATH}/${e.id}/reveal`);
+  const { toast } = useFeedback();
+  const [starting, setStarting] = useState(false);
+  // The browser downloads the file by itself, so that a large one is not held in memory. It would show an error as a
+  // page in place of the app, so ask first whether the file can still be had.
+  const download = async () => {
+    setStarting(true);
+    try {
+      const now = await api.get<Export>(`${PATH}/${e.id}`);
+      if (now.status !== "ready") throw new Error("This export has expired or was deleted.");
+      if (now.file_missing) throw new Error("The file of this export is not on the server.");
+      const a = document.createElement("a");
+      a.href = `/api/v1${PATH}/${e.id}/download`;
+      a.download = "";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    } catch (err) {
+      toast(errorMessage(err), "error");
+    } finally {
+      setStarting(false);
+      onDownload();
+    }
+  };
   return (
     <div className="space-y-3">
+      {e.file_missing && (
+        <p className="text-[13px] text-red-700">The file is not on the server, so it cannot be downloaded now. The keys still open a copy that was downloaded before. If there is none, make a new export.</p>
+      )}
       <div className="flex flex-wrap items-center gap-3">
-        <a href={`/api/v1${PATH}/${e.id}/download`} onClick={onDownload}>
-          <Button variant="primary" icon={Download} tabIndex={-1}>Download ZIP{e.size ? ` (${fmtBytes(e.size)})` : ""}</Button>
-        </a>
+        <Button variant="primary" icon={Download} loading={starting} disabled={e.file_missing} onClick={() => void download()}>Download ZIP{e.size ? ` (${fmtBytes(e.size)})` : ""}</Button>
         {!secret && <Button icon={KeyRound} loading={busy} onClick={() => void reveal()}>Show both keys</Button>}
       </div>
       <ErrorNote error={error} />
@@ -306,7 +332,7 @@ export default function ClientExport() {
         <div className="max-w-4xl space-y-4">
           {open.map((e) => <OpenExport key={e.id} e={e} showClient={!clientId} canEdit={canEdit} onChanged={refresh} />)}
           {canEdit && (
-            <Card title="New export" help="One ZIP file, encrypted with AES-256. Names of files and articles can be read without its key; what is in them cannot. Making an export changes nothing about the client.">
+            <Card title="New export" help="One ZIP file, encrypted with AES-256. The names of the client, files, folders, and articles can be read without its key; what is in them cannot. Making an export changes nothing about the client.">
               <div className="space-y-4">
                 {!clientId && (
                   <Field label="Client" required>

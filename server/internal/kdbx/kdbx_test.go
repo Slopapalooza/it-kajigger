@@ -5,7 +5,9 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -66,6 +68,26 @@ func TestWrite(t *testing.T) {
 	}
 	if err := Write(io.Discard, db, ""); err == nil {
 		t.Error("an empty password was accepted")
+	}
+}
+
+func TestClean(t *testing.T) {
+	e := Entry{Title: "a\x01b", Username: "tab\tstays", Password: "p\x02w", Notes: "one\r\ntwo\x1b[0m",
+		Fields: []Field{{Name: "x", Value: "\uffff1"}, {Name: "y", Value: "\x03", Secret: true}}}
+	if !e.Clean() || e.Clean() {
+		t.Error("changed only the first time")
+	}
+	want := Entry{Title: "ab", Username: "tab\tstays", Password: "p\x02w", Notes: "one\r\ntwo[0m",
+		Fields: []Field{{Name: "x", Value: "1"}, {Name: "y", Value: "\x03", Secret: true}}}
+	if !reflect.DeepEqual(e, want) {
+		t.Errorf("got %+v", e)
+	}
+	var buf bytes.Buffer
+	if err := Write(&buf, Database{Name: "D", Groups: []Group{{Name: "G", Entries: []Entry{e}}}}, "k"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := kdbxtest.Open(buf.Bytes(), "k"); err != nil || got["G/ab/Password"] != "p\x02w" || strings.Contains(fmt.Sprint(got), "\ufffd") {
+		t.Errorf("read back %q, %v", got, err)
 	}
 }
 

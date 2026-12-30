@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -40,6 +41,7 @@ type article struct {
 type file struct {
 	id          int64
 	dir         []string
+	of          string // the ticket or article it belongs to; "" for a file in a folder of the client's
 	name, sha   string
 	description string
 	size        int64
@@ -110,6 +112,11 @@ func (g *gatherer) open(sealed []byte, what string) string {
 
 func (g *gatherer) addGroup(name, count string, entries []kdbx.Entry) {
 	g.out.counts[count] = len(entries)
+	for i := range entries {
+		if entries[i].Clean() {
+			g.out.warnings = append(g.out.warnings, fmt.Sprintf("%s: %s held characters that a KeePass vault cannot. They were left out.", name, entries[i].Title))
+		}
+	}
 	if len(entries) > 0 {
 		g.out.groups = append(g.out.groups, kdbx.Group{Name: name, Entries: entries})
 	}
@@ -294,9 +301,10 @@ func (g *gatherer) storedFiles() error {
 		}
 		switch {
 		case ticket != 0:
-			f.dir = []string{"Tickets", fmt.Sprintf("%d %s", ticket, subject)}
+			// Not the subject: names can be read without the key.
+			f.dir, f.of = []string{"Tickets", strconv.FormatInt(ticket, 10)}, fmt.Sprintf("Ticket %d: %s", ticket, subject)
 		case title != "":
-			f.dir = []string{"Articles", title}
+			f.dir, f.of = []string{"Articles", title}, "Article: "+title
 		default:
 			f.dir = folders[folder]
 		}

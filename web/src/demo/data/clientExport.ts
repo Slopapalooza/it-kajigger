@@ -4,7 +4,7 @@
 import { clientName, clients, devices, me, userName } from "./base";
 import { certificates, contacts, credentials, documents, domains, files, software, tickets, vendors } from "./psa";
 import { recoveryKeys } from "./rmm";
-import { DemoError, daysAgo, find, get, hoursAgo, iso, list, newId, on } from "../server";
+import { DemoError, daysAgo, find, get, hoursAgo, iso, list, newId, on, unavailable } from "../server";
 
 type Row = Record<string, any>;
 
@@ -34,7 +34,7 @@ const fileBytes = (clientId: number) => clientFiles(clientId).reduce((n, f) => n
 /** What the finished export says it holds: the counts, and the NetBox records in it. */
 const contents = (clientId: number) => ({ ...counts(clientId), infrastructure: 40 + clientId * 7 });
 
-const base = { include_notes: false, ready_at: null, expires_at: null, ended_at: null, ended_by_name: null, error: null, warnings: [], contents: {}, size: null, downloads: 0, last_download_at: null };
+const base = { include_notes: false, ready_at: null, expires_at: null, ended_at: null, ended_by_name: null, error: null, warnings: [], contents: {}, size: null, downloads: 0, last_download_at: null, file_missing: false };
 
 const exports: Row[] = [
   {
@@ -69,7 +69,8 @@ export function register() {
     const client = find(clients, c.query.get("client_id") ?? "", "client");
     return { ...counts(client.id), file_bytes: fileBytes(client.id), infrastructure: client.netbox_tenant_id != null };
   });
-  get("/client-exports/:id", (c) => advance(find(exports, c.params.id!, "export")));
+  // The page asks for one export only before it downloads the file, which the demo does not have.
+  get("/client-exports/:id", () => { throw unavailable("Downloading an export"); });
   on("POST", "/client-exports", (c) => {
     const client = find(clients, c.body?.client_id ?? "", "client");
     const days = Number(c.body?.days ?? 7);

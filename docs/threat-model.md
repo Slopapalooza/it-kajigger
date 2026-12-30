@@ -70,8 +70,9 @@ What limits a stolen account:
   without the password, or a recent sign-in for accounts that use only single sign-on
   (`TestAPIKeyNeedsIdentity`, `TestTOTPSetupNeedsIdentity`, `TestExport`).
 - **Client exports** hold everything stored for one client. Only administrators can make them until a role gets the
-  permission, and API keys cannot (`TestExport`). The file and its keys are deleted after 30 days at most
-  (`TestExpiry`). Until then, a stolen session of someone with the permission can download the file and show the keys.
+  permission, and API keys cannot make, open, or delete them (`TestExport`). The file and its keys are deleted after
+  30 days at most (`TestExpiry`). Until then, a stolen session of someone with the permission can download the file
+  and show the keys.
 - **API keys** carry their owner's role and skip the second factor. They cannot open Ghost Shell or approve admin
   access (`TestGhostShellGrants`, `TestIntegrationJIT`), but they can run scripts.
 

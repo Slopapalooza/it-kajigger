@@ -50,7 +50,22 @@ func Mount(priv chi.Router, a *app.App) {
 // An export whose time is up counts as expired at once, also before the sweep has deleted it.
 const exportCols = `e.id, e.client_id, e.client_name, case when e.status = 'ready' and e.expires_at <= now() then 'expired' else e.status end as status,
 	e.days, e.include_notes, e.created_by_name, e.created_at, e.ready_at, e.expires_at, e.ended_at, e.ended_by_name, e.error, e.warnings, e.contents,
-	e.size, e.downloads, e.last_download_at`
+	e.size, e.downloads, e.last_download_at, e.file_name`
+
+// shown replaces the file's name on the server, which is nobody's business, with whether the file is there. It can be
+// missing when the server was restored from a backup, which has no exports, or while its volume is away. The keys stay
+// until the export expires: they still open a copy that was downloaded.
+func (m *module) shown(row map[string]any) map[string]any {
+	name, _ := row["file_name"].(string)
+	delete(row, "file_name")
+	missing := false
+	if name != "" && row["status"] == "ready" {
+		_, err := os.Stat(filepath.Join(Dir(m.a), name))
+		missing = errors.Is(err, os.ErrNotExist)
+	}
+	row["file_missing"] = missing
+	return row
+}
 
 // GET /client-exports?client_id=
 func (m *module) list(w http.ResponseWriter, r *http.Request) error {
@@ -69,6 +84,9 @@ func (m *module) list(w http.ResponseWriter, r *http.Request) error {
 		fmt.Sprintf(` order by e.created_at desc, e.id desc limit $%d offset $%d`, len(args)-1, len(args)), args...)
 	if err != nil {
 		return err
+	}
+	for _, row := range items {
+		m.shown(row)
 	}
 	httpx.OK(w, map[string]any{"items": items, "total": total})
 	return nil
@@ -90,7 +108,7 @@ func (m *module) answer(w http.ResponseWriter, r *http.Request, status int, id i
 	if err != nil {
 		return err
 	}
-	httpx.JSON(w, status, row)
+	httpx.JSON(w, status, m.shown(row))
 	return nil
 }
 
@@ -129,11 +147,12 @@ func (m *module) preview(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
-// person refuses API keys: an export opens everything stored for a client, so a signed-in technician has to ask.
+// person refuses API keys: an export opens everything stored for a client, and deleting one makes copies of it
+// useless, so a signed-in technician has to ask.
 func person(r *http.Request) (*auth.User, error) {
 	u := auth.From(r.Context())
 	if u == nil || u.ViaAPIKey {
-		return nil, httpx.Forbidden("API keys cannot make, open, or download client exports; sign in to the app")
+		return nil, httpx.Forbidden("API keys cannot make, open, download, or delete client exports; sign in to the app")
 	}
 	return u, nil
 }
@@ -199,6 +218,8 @@ func plural(n int, unit string) string {
 
 var errOver = &httpx.Error{Status: http.StatusGone, Code: "export_gone", Message: "this export has expired or was deleted"}
 
+var errMissing = &httpx.Error{Status: http.StatusNotFound, Code: "file_missing", Message: "the file of this export is not on the server"}
+
 // ready is an export that can still be opened.
 type ready struct {
 	id, clientID     int64
@@ -258,6 +279,10 @@ func (m *module) download(w http.ResponseWriter, r *http.Request) error {
 	if _, err := person(r); err != nil {
 		return err
 	}
+	// A link on another site would download the export, and record it, in the name of whoever follows it.
+	if from := r.Header.Get("Sec-Fetch-Site"); from != "" && from != "same-origin" && from != "none" {
+		return httpx.Forbidden("a client export can be downloaded only from its own page")
+	}
 	e, err := m.ready(r)
 	if err != nil {
 		return err
@@ -265,7 +290,7 @@ func (m *module) download(w http.ResponseWriter, r *http.Request) error {
 	f, err := os.Open(filepath.Join(Dir(m.a), e.file))
 	if err != nil {
 		slog.Error("client export: file missing", "export_id", e.id, "err", err)
-		return httpx.NotFound("export file")
+		return errMissing
 	}
 	defer f.Close()
 	if _, err := m.a.DB.Exec(r.Context(), `update client_exports set downloads = downloads + 1, last_download_at = now() where id = $1`, e.id); err != nil {
@@ -287,6 +312,9 @@ func (m *module) download(w http.ResponseWriter, r *http.Request) error {
 
 // DELETE /client-exports/{id}: deletes the file and the keys now, or stops an export that is being made.
 func (m *module) remove(w http.ResponseWriter, r *http.Request) error {
+	if _, err := person(r); err != nil {
+		return err
+	}
 	id, err := httpx.ID(r, "id")
 	if err != nil {
 		return err

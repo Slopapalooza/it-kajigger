@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"time"
 
@@ -289,16 +290,16 @@ func (m *module) expire(ctx context.Context) error {
 
 var fileName = regexp.MustCompile(`^[0-9a-f]{32}(\.part)?$`)
 
-// reconcile compares the folder with the table. A file without an export is what a crash or a failed delete left
-// behind. An export without its file (after a server was restored from a backup, which has no exports) ends.
+// reconcile deletes files that belong to no export: what a crash or a failed delete left behind. The other way round
+// it does nothing. An export whose file is not there keeps its keys until it expires, because the folder can be away
+// for a moment and a copy may have been downloaded; the page says that the file is missing.
 func (m *module) reconcile(ctx context.Context) error {
 	entries, err := os.ReadDir(Dir(m.a))
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
 		return err
-	}
-	present := []string{}
-	for _, e := range entries {
-		present = append(present, e.Name())
 	}
 	rows, err := m.a.DB.Query(ctx, `select file_name from client_exports where status = 'ready'`)
 	if err != nil {
@@ -308,12 +309,8 @@ func (m *module) reconcile(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	keep := map[string]bool{}
-	for _, w := range wanted {
-		keep[w] = true
-	}
 	for _, e := range entries {
-		if keep[e.Name()] || !fileName.MatchString(e.Name()) {
+		if slices.Contains(wanted, e.Name()) || !fileName.MatchString(e.Name()) {
 			continue
 		}
 		// A file that is being written has just changed.
@@ -321,11 +318,7 @@ func (m *module) reconcile(ctx context.Context) error {
 			m.removeFile(e.Name())
 		}
 	}
-	// Only exports older than the look at the folder: a new one may have been finished since.
-	_, err = m.a.DB.Exec(ctx, `update client_exports set status = 'failed', ended_at = now(), file_name = null, zip_key_enc = null, vault_key_enc = null,
-			error = 'The file is no longer on the server. Make a new export.'
-		where status = 'ready' and ready_at < now() - interval '10 minutes' and not file_name = any($1)`, present)
-	return err
+	return nil
 }
 
 func randomName() string {
