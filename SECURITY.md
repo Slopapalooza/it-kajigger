@@ -5,9 +5,9 @@ take reports seriously and fix them before anything else.
 
 ## Reporting a vulnerability
 
-Report it privately through GitHub: **[Report a vulnerability](https://github.com/Slopapalooza/it-kajigger/security/advisories/new)**
-(the Security tab, then "Report a vulnerability"). Please don't open a public issue, pull request, or discussion
-for a security problem.
+Report it privately through GitHub: **[Report a
+vulnerability](https://github.com/Slopapalooza/it-kajigger/security/advisories/new)** (the Security tab, then "Report
+a vulnerability"). Please don't open a public issue, pull request, or discussion for a security problem.
 
 A useful report says:
 
@@ -17,7 +17,9 @@ A useful report says:
 - the steps to reproduce it, or a proof of concept.
 
 What to expect: an acknowledgment within a week, then updates in the advisory as the fix moves. Once a fixed release
-is out, we publish the advisory and credit you, unless you'd rather not be named.
+is out, we publish the advisory and credit you, unless you'd rather not be named. Published advisories are listed [on
+GitHub](https://github.com/Slopapalooza/it-kajigger/security/advisories), each with the versions it affects and what
+to do.
 
 We aim to release a fix within these times, counted from when we confirm the problem:
 
@@ -47,8 +49,9 @@ channels and timestamp services also refuse loopback addresses.
 ## What an attacker could do
 
 [docs/threat-model.md](docs/threat-model.md) goes through each kind of attacker, from a stolen technician account to a
-compromised server, with the limits that hold and the ones that don't. [docs/development.md](docs/development.md) says
-how the code is written and checked.
+compromised server, with the limits that hold and the ones that don't. [docs/architecture.md](docs/architecture.md)
+lists every part and every way in, [docs/development.md](docs/development.md) says how the code is written and
+checked, and [GOVERNANCE.md](GOVERNANCE.md) who has access to what.
 
 ## How releases are protected
 

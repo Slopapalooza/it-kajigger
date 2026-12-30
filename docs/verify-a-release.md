@@ -5,7 +5,7 @@ A release makes three claims, and each can be checked without trusting this proj
 | Claim | Evidence | Who made it |
 |---|---|---|
 | The project released exactly these images | `release.json.sig`, a signature over `release.json` | The maintainer, offline, with a key GitHub never holds |
-| GitHub built them from this tag | Attestations for both images and every Windows build | GitHub, signed through the public Sigstore instance and written to its public log |
+| GitHub built them from this tag | Attestations for both images and every Windows build, and from 0.1.28 on also for `install.sh` and the bills of materials | GitHub, signed through the public Sigstore instance and written to its public log |
 | They are made of these parts | Bills of materials: `sbom-*.cdx.json`, and a contents list stored with each image | The release workflow, covered by the attestations |
 
 The signature is the one a server relies on: it installs nothing without it (`docs/self-update.md`, section 3). The
@@ -78,6 +78,25 @@ A pass means a run of `release.yml` in this repository, started by that tag, pro
 checksum. Add `--format json` to read the commit and the run.
 
 The updater image is `ghcr.io/slopapalooza/it-kajigger-updater`, with `updater_digest` from `release.json`.
+
+From 0.1.28 on, the same command checks `install.sh`, which runs as root, and the `sbom-*.cdx.json` files. In 0.1.27
+and earlier, compare `install.sh` with the copy in the repository at the release's tag.
+
+### SLSA Build Level 2
+
+[SLSA](https://slsa.dev) grades how well a build can be traced to its source. From 0.1.27 on, both images and every
+Windows build meet **Build Level 2** of SLSA 1.0:
+
+| Level 2 asks for | Here |
+|---|---|
+| A build on a hosted platform, not on someone's computer | GitHub Actions, on machines GitHub provides for one job |
+| A statement of how each file was built | The attestation names the workflow, the tag, the commit, and the file's checksum |
+| That statement signed by the platform | GitHub signs it. The project holds no key for it |
+| A way for users to check it | The commands above |
+
+This is our own assessment, and nobody has audited it. It rests on GitHub's statement that its attestations
+[provide Level 2](https://docs.github.com/en/actions/concepts/security/artifact-attestations). We don't claim Level 3,
+which also asks for builds that nothing else in the workflow can influence. Releases before 0.1.27 have no level.
 
 ## 3. What it is made of
 

@@ -291,6 +291,9 @@ NetBox (as devices or virtual machines) and kept up to date. NetBox is never mod
   roll an update back, from the interface; agents come back by themselves.
 - Every update is signed and checked before it installs: the server and its updater each check the release's
   signature, and agents take only builds signed by a publisher their server listed.
+- Release builds meet SLSA Build Level 2 from 0.1.27 on, by our own assessment: GitHub builds them from the public
+  source and signs a statement that says so, which anyone can check
+  ([docs/verify-a-release.md](docs/verify-a-release.md)).
 
 ![How IT-Kajigger checks every update: the signed release, the checks the server and its updater make, and the checks each agent makes before it installs a build](docs/images/update-trust.svg)
 
@@ -306,6 +309,7 @@ NetBox (as devices or virtual machines) and kept up to date. NetBox is never mod
 
 The server is a single binary that serves the UI, the API under `/api/v1`, and the agent WebSocket. The agent and
 server contract is [docs/agent-protocol.md](docs/agent-protocol.md).
+[docs/architecture.md](docs/architecture.md) names every part, everyone who acts on it, and every way in.
 
 ## Install
 
@@ -453,8 +457,9 @@ software, or power state; use it on a machine you care about. More in [agent/REA
 | Document | What it covers |
 |---|---|
 | [docs/user-guide.md](docs/user-guide.md) | Everyday work: adding devices, updates, tickets, invoices, and the actions that can do damage |
+| [docs/architecture.md](docs/architecture.md) | How the parts fit together, who acts on them, and every interface |
 | [docs/agent-protocol.md](docs/agent-protocol.md) | Enrollment, the WebSocket protocol, job kinds, policy format, self-update, signing, Ghost Shell, SNMP relay |
-| [docs/api](docs/api) | REST API reference for PSA, billing, RMM, NetBox, reports, and server backups |
+| [docs/api](docs/api) | REST API reference for PSA, billing, RMM, admin access, NetBox, reports, and the server itself |
 | [docs/remote-access.md](docs/remote-access.md) | ITKJ Remote design, setup, code signing, and test results |
 | [docs/jit-admin.md](docs/jit-admin.md) | Just-in-time admin access: design, agent and server contract, and limits |
 | [docs/jit-capability-matrix.md](docs/jit-capability-matrix.md) | Which Windows configurations support which admin access route |
@@ -465,6 +470,7 @@ software, or power state; use it on a machine you care about. More in [agent/REA
 | [docs/single-company-mode.md](docs/single-company-mode.md) | What single company mode hides and keeps, and switching between modes |
 | [docs/self-update.md](docs/self-update.md) | Releases, one-click server updates, server backups, and updating by hand |
 | [docs/threat-model.md](docs/threat-model.md) | What each kind of attacker could do, what stops them, and which test proves it |
+| [docs/building.md](docs/building.md) | Building every part, and how its libraries are chosen, fetched, and tracked |
 | [docs/development.md](docs/development.md) | How the code is written and checked: what AI does, what a person decides |
 | [docs/verify-a-release.md](docs/verify-a-release.md) | Checking a release yourself: its signature, where it was built, and what it is made of |
 | [docs/accounting-setup.md](docs/accounting-setup.md) | Connecting QuickBooks Online, Xero, or QuickBooks Desktop |
@@ -474,7 +480,8 @@ software, or power state; use it on a machine you care about. More in [agent/REA
 ## Contributing
 
 Bug reports, ideas, and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) says how to report a bug, how to
-send a change, and what a change needs. For a security problem, see [SECURITY.md](SECURITY.md) instead.
+send a change, and what a change needs. [GOVERNANCE.md](GOVERNANCE.md) says who runs the project. For a security
+problem, see [SECURITY.md](SECURITY.md) instead.
 
 ## License and attribution
 

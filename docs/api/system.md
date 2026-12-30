@@ -1,19 +1,22 @@
 # System API reference
 
-Server backups and restores (Administration > Server backups). Administrators only. The updater service takes the backups on the
-Docker host; the server hands it requests and shows its reports, so each request answers `202` with the job's `id`,
-and the job's progress and outcome appear in `GET /system/backups` (`status.jobs`). How backups work:
-[docs/self-update.md](../self-update.md#6-backups).
+The server itself: backups, updates, maintenance mode, HTTPS, health, how long data is kept, and the look of its
+email. Everything here is for administrators only, except where it says otherwise.
 
 ## Backups
 
+Server backups and restores (Administration > Server backups). The updater service takes the backups on the Docker
+host; the server hands it requests and shows its reports, so each request answers `202` with the job's `id`, and the
+job's progress and outcome appear in `GET /system/backups` (`status.jobs`). How backups work:
+[docs/self-update.md](../self-update.md#6-backups).
+
 `GET /system/backups` returns:
 
-- `settings`: `{enabled, time, keep_daily, keep_weekly, keep_monthly}`; `keep_update` (update backups to keep, the same
-  setting as on Server updates); `time_zone` (the server's, which the schedule uses).
-- `backups[]`, newest first: `name, path (on the Docker host), created_at, kind (scheduled | manual | update), from (the
-  version that ran), to (the version an update backup was taken for), size, note, pinned, verified_at, warnings (data
-  folder files that changed while it was copied), test_restore ({at, ok, seconds, tables, error}), image`.
+- `settings`: `{enabled, time, keep_daily, keep_weekly, keep_monthly}`; `keep_update` (update backups to keep, the
+  same setting as on Server updates); `time_zone` (the server's, which the schedule uses).
+- `backups[]`, newest first: `name, path (on the Docker host), created_at, kind (scheduled | manual | update), from
+  (the version that ran), to (the version an update backup was taken for), size, note, pinned, verified_at, warnings
+  (data folder files that changed while it was copied), test_restore ({at, ok, seconds, tables, error}), image`.
 - `status`: the updater's report, or `null` before it has made one: `next_at, waiting (why a due backup has not
   started), last_scheduled ({due, at, ok, error, name, tries}), last_success, last_test, last_test_of, since, jobs[]`.
   A job is `{id, action (backup | scheduled | test_restore | pin | unpin | delete | copy | download), state (waiting |
@@ -21,9 +24,10 @@ and the job's progress and outcome appear in `GET /system/backups` (`status.jobs
   prepared download), size (of a copy or a download)}`; the last 10 are kept. `status.offsite` is the off-host report,
   absent when copies are off: `{target, checked_at, error (the target could not be listed), last_copy ({name, at, ok,
   error, size, seconds, scheduled}), last_success, archives[] ({backup, size, modified})}`.
-- `updater`: `{ok, problem, version, updated_at, host_dir, busy (the backup job running, if any), backups_free (bytes)}`.
-- `problem`: `{kind (failed | missed | test_failed | offsite_failed), title, message}` or `null`; `next_at`; `request_waiting` (the
-  updater has not taken the last request yet); `updating` (an update is in progress).
+- `updater`: `{ok, problem, version, updated_at, host_dir, busy (the backup job running, if any), backups_free
+  (bytes)}`.
+- `problem`: `{kind (failed | missed | test_failed | offsite_failed), title, message}` or `null`; `next_at`;
+  `request_waiting` (the updater has not taken the last request yet); `updating` (an update is in progress).
 - Restores: `restore_blocked` (why a restore cannot start now, `""` when it can), `confirm_name` (the server's host
   name, typed to confirm), `current_version`, and `restore_run` (the restore or roll back in progress, as in
   `GET /system/update/runs/{id}`).
@@ -96,3 +100,92 @@ first_at, last_at, resolved_at, resolution}`.
 |---|---|---|---|
 | POST | `/system/restore-agents/{id}/assign` | `{client_id}` | Give an unknown deployment ID to a client: its agents enroll into the client's root |
 | POST | `/system/restore-agents/{id}/dismiss` | | Take an entry off the list |
+
+## Updates
+
+Server updates (Administration > Server updates). How they work: [docs/self-update.md](../self-update.md).
+
+`GET /system/update` returns:
+
+- `version`, `commit`, `release_build` (false for a build of your own), and `key_configured` (the build has a release
+  key, so it can check signatures).
+- `config`: `{enabled (the daily check), channel (stable | beta | alpha), repo (GitHub owner/name), keep_backups}`,
+  and `has_token` (a GitHub token is stored; the token itself is never returned).
+- `checked_at`, `check_error`, and `latest`, the newest release whose signature is good: `{version, name, notes_url,
+  notes, published_at, prerelease, min_from, agent_builds, schema}`.
+- `available` (that release is newer), `can_update`, and `blocked_reason` (why it cannot be installed now, or `""`).
+- `updater`: `{ok, problem, version, updated_at, host_dir, image, backups}`; `run`, the update in progress or the last
+  one; and `maintenance`, as below.
+
+| Method | Path | Body | |
+|---|---|---|---|
+| PUT | `/system/update/config` | `{enabled, channel, repo, keep_backups (1-50), token}`, any subset; an empty `token` removes it | Answers `config` |
+| POST | `/system/update/check` | | Look for releases now. Answers like `GET /system/update` |
+| POST | `/system/update/start` | `{version}` | Start updating to that release: `201` with the run. `409` when it is not the newest one found, or while `blocked_reason` says so |
+| GET | `/system/update/runs?limit=&offset=` | | `{items, total}`, newest first (50 unless `limit` says otherwise, at most 200) |
+| GET | `/system/update/runs/{id}` | | One run |
+| POST | `/system/update/runs/{id}/cancel` | | Stop a run that has not begun to install: `{canceled: true}`. `409` afterwards |
+
+A run is `{id, kind (update | restore | rollback), backup_name, from_version, to_version, state, notes_url,
+requested_by_name, started_at, install_at, finished_at, error, backup_dir, source, backup_version}`. A single run also
+has `status` (the updater's report with its steps and log) and `agent_import` (what happened to the Windows builds).
+
+## Maintenance mode
+
+While it is on, the API refuses changes, background work pauses, and agents are held off. Everyone sees the reason.
+
+| Method | Path | Body | |
+|---|---|---|---|
+| POST | `/system/maintenance` | `{reason (up to 300 characters), minutes (5-480)}` | Start it, or change one you started. Answers `{reason, started_at, started_by, started_by_id, ends_at}`. `409` while an update holds it |
+| DELETE | `/system/maintenance?force=1` | | End it: `{ended}`, false when it was not on. While an update installs, it answers `409` code `update_running` without `force=1` |
+
+## HTTPS
+
+`/system/https` and the routes below it are described in [docs/https.md](../https.md). `GET /system/https/problem`
+answers `{problem}` for the banner: `{severity (warning | error), message}` or `null`.
+
+## Server health
+
+`GET /system/health` (Administration > Server health): how the server, its host, and its database are doing.
+
+- `status`: the worst of the checks, `ok`, `warning`, or `critical`. `checks[]`: `{key, status, title, detail}`.
+- `server`: `{version, commit, go_version, os, arch, hostname, started_at, uptime_seconds, container, workers,
+  memory_rss, go_memory, goroutines}`.
+- `host`: `{cpus, cpu_percent, load, uptime_seconds, memory_total, memory_available, memory_percent, swap_total,
+  swap_used, error}`. `container`: `{cgroup, cpu_limit, cpu_percent, memory_used, memory_limit, memory_percent}`, or
+  `null` outside a container.
+- `disks[]`: `{roles (data | update | database), paths, total, available, used, used_percent, status, error}`.
+- `data_folder`: `{path, bytes, files, items[] ({name, bytes, files}), measured_at, error}`, or `null` until it has
+  been measured.
+- `database`: `{version, name, host, local, size, connections, max_connections, ping_ms, pool ({in_use, idle, max,
+  waits}), largest_tables[] ({name, bytes, rows}), error}`.
+- `update_backup_need`: the free space the next update's backup needs, or `null`.
+- `history[]`: the last hour, `{t, cpu, memory, container_cpu, container_memory}` in percent.
+
+Sizes are in bytes. A figure that cannot be measured is `null`.
+
+## Data retention
+
+How long records are kept (Administration > Settings).
+
+`GET /settings-retention`: `{categories[]}`, each `{key, label, hint, unit (days | hours), default, min, max, forever,
+value, rows, bytes}`. `forever` says that `0`, which keeps everything, is allowed. `rows` and `bytes` are an estimate
+of what is stored now.
+
+`PUT /settings-retention` takes the values to change, by key: `metrics_days`, `activity_days`, `jobs_days`,
+`condition_jobs_days`, `alerts_days`, `backup_runs_days`, `backup_unmatched_days`, `preview_hours`, `mail_log_days`,
+`audit_days`. It answers like `GET`. The audit log is kept for a year at least.
+
+## Company logo and email templates
+
+| Method | Path | Body | |
+|---|---|---|---|
+| GET | `/public/branding/logo?v=` | | The logo as an image, without signing in, for email and the public pages. `404` without one |
+| GET | `/branding` | | For every technician: `{logo ({mime, width, height, size, updated_at, updated_by}), logo_url}`, both `null` without a logo |
+| POST | `/branding/logo` | `multipart/form-data` with the image as `file`, at most 1 MB | Replace the logo. Answers like `GET /branding` |
+| DELETE | `/branding/logo` | | Remove it |
+| GET | `/email-templates` | | `{items[] ({key, name, group, description, customized, updated_at, updated_by}), total}` |
+| GET | `/email-templates/{key}` | | The template: `subject`, `body`, `default_subject`, `default_body`, `placeholders`, `company_placeholders`, `required` (placeholders it cannot do without), `reply_marker`, `ticket_tag`, `max_subject`, `max_body`, and the fields of the list |
+| PUT | `/email-templates/{key}` | `{subject, body}` | Save it. The default wording removes the edited version. `400` when a required placeholder is missing |
+| DELETE | `/email-templates/{key}` | | Back to the default wording |
+| POST | `/email-templates/{key}/preview` | `{subject, body}` | The message with sample values, without saving: `{subject, text, html}`; `html` is `null` without a logo |

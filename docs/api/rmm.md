@@ -1671,6 +1671,7 @@ revokes them, from the client's settings.
 | GET | `/rmm/agent-releases` | `id, version, os, arch, component (agent|tray|remote|viewer|support|jit_broker|jit_ui|jit_credprov|jit_elevprov), sha256, size, active, created_at, signature` (see Code signing) |
 | POST | `/rmm/agent-releases` | admin, multipart: `file`, `version` (e.g. 0.1.0), `component`, `os`, `arch`. For the agent component, `rollout` = `pilot` or `all` also starts a rollout (with `pilot_group_id`, `pilot_percent`, `max_failures`, `auto_promote_hours` as for `POST /rmm/agent-rollouts`; `1` is accepted for `all`). -> `{id, sha256, size, signature, signing_note?, rollout?}`. A Windows build is signed when it is published (see Code signing). Publish the tray build of a version before its agent build, so agents can take both together. The JIT admin module's programs (`jit_broker`, `jit_ui`, `jit_credprov`; Windows only; `jit_credprov` must be a DLL and the others programs, built for `arch`, with a `ProductVersion` equal to `version`) are offered to devices whose policy turns on `jit.enabled` once all three of one version are published (docs/agent-protocol.md section 14.1). Agent 0.1.26 adds a fourth program, `jit_elevprov` (the elevation provider, a DLL checked like `jit_credprov`): from the module version that first ships it, a build is complete only with all four, and it is offered only to agents at 0.1.26 or later (docs/agent-protocol.md section 14.5). |
 | DELETE | `/rmm/agent-releases/{id}` | admin. Its rollout goes with it. |
+| GET | `/rmm/build-bundle` | `{uploads_allowed, builds[] ({component, version, os, arch})}`: the builds that came with this server, and whether it takes others |
 
 ## Agent updates
 
@@ -1811,6 +1812,44 @@ Webhook, Teams, and Slack posts never connect to loopback, link-local (169.254.0
 answer metadata requests), unspecified, or multicast addresses, checked on the address the host name resolves to;
 the post fails with an error that says so. Private addresses are allowed, for chat servers on the MSP's own network.
 Redirects are not followed.
+
+## Ghost Shell: workspaces and terminals
+
+A workspace is one technician's Ghost Shell on one device, for as long as the device's policy says
+([docs/ghost-shell.md](../ghost-shell.md)). Opening one needs the "Use Ghost Shell" permission and a signed-in browser
+session: API keys get `403`. Only the technician who opened a workspace can use it.
+
+| Method | Path | Body / notes |
+|---|---|---|
+| GET | `/rmm/devices/{id}/ghost` | Whether it can open here ("View devices" is enough). -> `{available, code, reason, totp_enabled, policy_name, policy_id, policy ({enabled, read[], write[], terminal, require_code, notice, hours}), switches, open (the caller's open workspace, or null), tickets[] (open ones of the client, to choose from), device}` |
+| POST | `/rmm/devices/{id}/ghost` | `{code?, ticket_id?, purpose?}`. `code` is an authenticator code, needed when the policy asks for one; `purpose` is at most 500 characters. Replaces the technician's older workspace on the device. -> the workspace, once the device says it is ready. 409 `PolicyDenied` when the policy or the device refuses, 409 or 504 `SessionUnavailable` when the device is offline or does not answer within 20 seconds |
+| GET | `/rmm/ghost?state=&client_id=&limit=` | Open workspaces, or with `state=recent` the latest ones, newest first. -> `{items, total}` |
+| GET | `/rmm/ghost/{wid}` | One workspace |
+| POST | `/rmm/ghost/{wid}/renew` | Start its time over, by the policy as it is now. -> the workspace. 409 `ControlExpired` when it is closed |
+| POST | `/rmm/ghost/{wid}/close` | End it; administrators can end anyone's. -> the workspace |
+| POST | `/rmm/ghost/{wid}/revoke` | `{reason?}`. End anyone's (administrators) |
+| POST | `/rmm/ghost/{wid}/call` | `{operation, params?, expect?}`, at most 64 KiB each: one operation of a panel, with the parameters and results of protocol section 11.2. -> `{status, error, result, op_id}`. A read waits 30 seconds, then 504 `ghost_timeout`. A change is recorded before it is sent, and answers `running` after 75 seconds; its outcome then appears in `operations`. 403 `PolicyDenied` for a panel the workspace does not include |
+| GET | `/rmm/ghost/{wid}/operations` | The changes made in it, newest first, at most 200. -> `{items[] ({op_id, operation, summary, status, error, result, can_undo, expect, created_at, finished_at, technician}), total}` |
+| POST | `/rmm/ghost/{wid}/operations/{op}/check` | Ask the device what became of a change. Nothing runs again. -> `{status, error, result, op_id}` |
+| GET / PUT | `/rmm/ghost/settings` | `{host_tools, terminal}`: the switches that turn Ghost Shell, or only its terminal, off for every device. Turning one off ends what is open. Only administrators change them |
+
+A workspace is `{id, device_id, device_name, client_id, client_name, os, last_user, role, user_id, technician,
+ticket_id, ticket_number, ticket_subject, purpose, read[], write[], terminal, notice, state, error, generation,
+expires_at, seconds_left, created_at, ready_at, closed_at, close_reason, closed_by_name, online, is_mine}`, with
+`user_context`, `files_supported`, `files_tree_supported`, `files_scan_supported`, and `files_create_supported` for
+what the device's agent can do.
+
+**Terminals.** A shell always runs as SYSTEM, at most two at a time in a workspace. The output is fetched by asking
+for it again and again. The browser has to renew the lease every few seconds, or the device stops taking input.
+
+| Method | Path | Body / notes |
+|---|---|---|
+| POST | `/rmm/ghost/{wid}/terminals` | `{shell (powershell or cmd), context (system or user), cols, rows}`. `user` adds the signed-in user's registry as `HKCU:` and names their profile folder. -> `{term_id, shell, context}`. 403 `PolicyDenied` when the workspace has no terminal, 409 `UnsupportedAgent` for `user` before agent 0.1.17 |
+| GET | `/rmm/ghost/{wid}/terminals/{tid}/output?after=` | Output from the cursor `after`, waiting up to 20 seconds for some. -> `{chunks[] ({cursor, data (base64)}), cursor (ask from here next), state, exit_code, error, lost (some output was already dropped), context, context_user}` |
+| POST | `/rmm/ghost/{wid}/terminals/{tid}/input` | `{data}`, base64 of at most 64 KiB. Also renews the lease |
+| POST | `/rmm/ghost/{wid}/terminals/{tid}/lease` | Renew the lease. -> `{lease_ms}` |
+| POST | `/rmm/ghost/{wid}/terminals/{tid}/resize` | `{cols (20-500), rows (5-200)}` |
+| POST | `/rmm/ghost/{wid}/terminals/{tid}/close` | End the terminal |
 
 ## Ghost Shell: Files
 
