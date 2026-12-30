@@ -157,7 +157,7 @@ pub fn register_toast_app(icon: &Path) -> io::Result<()> {
         "IconUri",
         &winreg::RegValue {
             vtype: winreg::enums::REG_EXPAND_SZ,
-            bytes,
+            bytes: bytes.into(),
         },
     )
 }
