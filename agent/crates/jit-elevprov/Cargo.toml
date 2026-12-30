@@ -25,7 +25,7 @@ base64 = "0.23"
 zeroize = "1.9"
 
 [target.'cfg(windows)'.dependencies]
-windows-core = "0.61"
+windows-core = "0.101"
 windows = { version = "0.61", features = [
   "Win32_Foundation",
   "Win32_Graphics_Gdi",
