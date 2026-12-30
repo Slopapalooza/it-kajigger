@@ -127,10 +127,10 @@ rotates the device's local administrator password: "Local administrator password
 | DELETE | `/rmm/devices/{id}/volume-exclusions?volume=E:` | Needs `devices.manage`. Monitors the volume again from the device's next heartbeat -> `{ok, volume}`; 404 when it is monitored already |
 | POST | `/rmm/devices/{id}/actions` | `{action, params}` -> `{job_id, online}`. Actions: `reboot {delay_seconds,message}`, `shutdown`, `inventory`, `policy_refresh` (the online device gets its policy again and applies all of it now, runs its configurations again, and BitLocker is tried without the wait after a failure, from a fresh report of the drive; 409 when it is offline or not approved; `job_id` is 0), `patch_scan`, `patch_install {ids?: device_patch ids}` (installs approved patches; `job_id` is 0), `av_scan {scan_type: quick|full|custom, path?}`, `av_update`, `av_threat_action {threat_key, action: remove|quarantine|allow}`, `av_enable {features?: [realtime_protection|behavior_monitoring|ioav_protection|cloud_protection|pua_protection|network_protection], all?: true}` (see below), `software_install {package, version?}`, `software_uninstall {package}`, `software_upgrade {packages[] | all: true}` (Chocolatey ids), `process_kill {pid}`, `list_processes` (job `result.processes: [{pid,name,user,cpu_percent,mem_bytes}]`) |
 | POST | `/rmm/devices/{id}/run` | `{script_id, variables?: {NAME: value}, run_as?: system|user, timeout_seconds?}` or ad hoc `{language: powershell|cmd|bash|python, content, name?, run_as?, variables?, files?: {NAME: "<library file ID>"}, timeout_seconds?}` -> `{job_id, online}`. `files` are library file variables (see "File library"), checked like a saved script's. |
-| GET | `/rmm/devices/{id}/encryption` | Disk encryption as last reported: `{reported, reported_at, supported, escrow, reason, volumes: [{mount_point, label, volume_type, protection, status, percent, method, locked, auto_unlock, capacity_gb, protectors[], recovery_key_ids[]}], keys: [recovery key rows], readiness, server_checks, can_enable, enable_job}`. Never contains a recovery password. The last four are about turning BitLocker on (see below) |
-| POST | `/rmm/devices/{id}/bitlocker` | Needs `devices.encrypt`. Turn BitLocker on for the Windows drive: `{mount_point?: "C:" (default: the Windows drive), encryption_method?: XtsAes128 (default) \| XtsAes256 \| Aes128 \| Aes256, used_space_only?: true, hardware_test?: false}` -> `201 {job_id, online}`. See "Turning BitLocker on" below |
-| GET | `/rmm/bitlocker/summary` | Windows drives per readiness state, for approved devices whose agent reports readiness: `{ready, blocked, protected, in_progress, pending_restart, servers, reasons}`. `servers` has the same counts for servers' drives whatever `role` says, so a list without servers can say how many it leaves out. `reasons` are the agent checks that fail on `blocked` drives, most drives first: `[{id, label, devices}]`. Filters: `client_id`, and `role`, `device_type`, `online` as for the list below (`reason` does not apply) |
-| GET | `/rmm/bitlocker/devices` | Windows drives in one readiness state, online devices first. `view`: `ready` (default; every prerequisite met, BitLocker off), `blocked` (a prerequisite failed), `in_progress` (being encrypted, or waiting for a restart). Filters: `q` (device name, serial, client), `client_id`, `role` (`workstation` or `server`), `device_type` (`laptop`, `desktop`, `server`, or `vm`, as the device's icon shows it), `online` (`true` or `false`), `reason` (the id of an agent check that fails, such as `tpm` or `secure_boot`; a comma list matches any), `limit` (default 25, max 100), `offset`. The page leaves servers out unless `role` is chosen. Row: `id, name, client_id, client_name, online, os_name, agent_version, reported_at, readiness, volume` (the Windows drive from the inventory), `encrypted_by_windows` (the drive's method when Windows encrypted it but nothing protects it yet, else null), `server_checks` (failed ones only; empty for `in_progress`), `can_enable, enable_job: {id, status, error, finished_at} \| null`. See "Turning BitLocker on" below |
+| GET | `/rmm/devices/{id}/encryption` | Disk encryption as last reported: `{reported, reported_at, supported, escrow, reason, volumes: [{mount_point, label, volume_type, protection, status, percent, method, locked, auto_unlock, capacity_gb, protectors[], recovery_key_ids[]}], keys: [recovery key rows], readiness, server_checks, can_enable, enable_job}`. Never contains a recovery password. The last four are about turning BitLocker on or resuming it (see below) |
+| POST | `/rmm/devices/{id}/bitlocker` | Needs `devices.encrypt`. Turn BitLocker on for the Windows drive, or resume it when its protection is suspended: `{mount_point?: "C:" (default: the Windows drive), encryption_method?: XtsAes128 (default) \| XtsAes256 \| Aes128 \| Aes256, used_space_only?: true, hardware_test?: false}` -> `201 {job_id, online, action: enable \| resume}`. For an offline device the job waits in the queue (`online: false`). See "Turning BitLocker on" below |
+| GET | `/rmm/bitlocker/summary` | Windows drives per readiness state, for approved devices whose agent reports readiness: `{ready, suspended, blocked, protected, in_progress, pending_restart, servers, reasons}` (`suspended`: BitLocker is set up, but its protection is off). `servers` has the same counts for servers' drives whatever `role` says, so a list without servers can say how many it leaves out. `reasons` are the agent checks that fail on `blocked` drives, most drives first: `[{id, label, devices}]`. Filters: `client_id`, and `role`, `device_type`, `online` as for the list below (`reason` does not apply) |
+| GET | `/rmm/bitlocker/devices` | Windows drives in one readiness state, online devices first. `view`: `ready` (default; every prerequisite met and BitLocker off, or BitLocker set up with its protection suspended), `blocked` (a prerequisite failed), `in_progress` (being encrypted, or waiting for a restart). Filters: `q` (device name, serial, client), `client_id`, `role` (`workstation` or `server`), `device_type` (`laptop`, `desktop`, `server`, or `vm`, as the device's icon shows it), `online` (`true` or `false`), `reason` (the id of an agent check that fails, such as `tpm` or `secure_boot`; a comma list matches any), `limit` (default 25, max 100), `offset`. The page leaves servers out unless `role` is chosen. Row: `id, name, client_id, client_name, online, os_name, agent_version, reported_at, readiness, volume` (the Windows drive from the inventory), `encrypted_by_windows` (the drive's method when Windows encrypted it but nothing protects it yet, else null), `server_checks` (the ones that did not pass; empty for `in_progress`), `can_enable, enable_job: {id, kind, status, error, finished_at} \| null`. See "Turning BitLocker on" below |
 | GET | `/rmm/recovery-keys` | Stored BitLocker recovery keys. Filters: `q` (start of the key ID in any case, device name, serial, client), `client_id`, `device_id`, `active` (`1` \| `0`), `orphaned=1` (device record deleted), `limit`, `offset`. Row: `id, device_id, client_id, client_name, device_name, serial, mount_point, volume_label, volume_type, protector_id, active, first_seen_at, last_seen_at, device_exists, device_online`. No passwords |
 | POST | `/rmm/recovery-keys/{id}/reveal` | -> `{id, protector_id, mount_point, device_name, recovery_password}`. Not for read-only users. Each call is written to the audit log (`view_secret`, `recovery_key`) and to the device's activity |
 | DELETE | `/rmm/recovery-keys/{id}` | Admin. Forget a key that no longer protects a volume (or whose device is gone); 409 while it is in use |
@@ -224,20 +224,43 @@ partition, the Windows Recovery Environment, BitLocker group policy, a bootable 
 pending restart. `fail` stops BitLocker;
 `warn` does not. `policy_method` and `policy_used_space_only` are present when group policy on the device decides them.
 
-`server_checks` uses the same shape for what this server adds: the device is approved and online, its agent can turn
-BitLocker on and is not in safe mode, its policy stores recovery keys here (`agent.escrow_recovery_keys`), and no
-`bitlocker_enable` job is already running. `can_enable` is true when `readiness.ready` is true and no server check
-failed. `enable_job` is the newest `bitlocker_enable` job (`id, status, error, result, payload, created_at, started_at,
-finished_at, created_by_name`) or null.
+A drive BitLocker is set up on whose protection is suspended (fully encrypted, protection off, a TPM protector) is
+`blocked` to its agent, since it cannot be turned on again. This API answers with `state: "suspended"` for it instead:
+the drive can be resumed. Its `checks` are then the drive's own (`os_volume`, a warning) and, when they fail or warn,
+the agent's `tpm` and `pending_restart` checks as warnings.
+
+`server_checks` uses the same shape for what this server adds: the device is approved, its agent can turn BitLocker on
+(or resume it) and is not in safe mode, its policy stores recovery keys here (`agent.escrow_recovery_keys`), and no
+`bitlocker_enable` or `bitlocker_resume` job is already queued or running. For a suspended drive the key storage check
+asks instead whether a recovery key for the drive is stored here. An offline device does not fail the `agent` check:
+its status is `info`, and its text says that the request waits in the queue. `can_enable` is true when `readiness.ready`
+is true or the drive is suspended, and no server check failed. `enable_job` is the newest `bitlocker_enable` or
+`bitlocker_resume` job (`id, kind, status, error, result, payload, created_at, started_at, finished_at, expires_at,
+created_by_name`) or null.
 
 The BitLocker page lists the same rows across devices (`GET /rmm/bitlocker/devices`): `view=ready` is every Windows
-drive whose agent reports `state: "ready"`, with this server's failed checks per row, so a drive can be started from
-the list with the same request as from the device.
+drive that is `ready` or `suspended`, with this server's checks that did not pass per row, so a drive can be started
+from the list with the same request as from the device.
 
 `POST /rmm/devices/{id}/bitlocker` repeats every check and answers `409` with the first failure, or `400` for a drive
 that is not the Windows drive, an unknown method, or a method or encryption type that differs from group policy. It
-queues a `bitlocker_enable` job (expires after 15 minutes, times out after 10), writes `bitlocker_enable` to the audit
-log, and logs `device.bitlocker_enable` on the device's activity. A device has at most one such job at a time.
+queues a `bitlocker_enable` job (times out after 10 minutes), writes `bitlocker_enable` to the audit log, and logs
+`device.bitlocker_enable` on the device's activity. A device has at most one such job at a time, `bitlocker_resume`
+included.
+
+For a suspended drive the same request queues `bitlocker_resume` instead (times out after 5 minutes; audit action
+`bitlocker_resume`, activity `device.bitlocker_resume`), and the answer says `action: "resume"`. It needs a recovery
+key for the drive stored here, since resuming adds none. `encryption_method`, `used_space_only`, and `hardware_test`
+do not apply: nothing is encrypted.
+
+**Offline devices.** The request is accepted for an offline device whose last report passed every check (or showed the
+drive suspended): the job waits in the queue for up to 30 days and is sent when the device connects (`online: false`
+in the answer; the job expires after that, and canceling it takes it out of the queue). Nothing is trusted from the old
+report: the agent runs every check again when the job arrives, and still sends the recovery key here before it encrypts
+anything. What cannot be asked of a device that is not connected is asked when the job is sent: an agent in safe mode
+or without the capability, or a policy that stopped storing recovery keys meanwhile, fails the job with that reason
+and nothing is sent. A job queued by a configuration never waits like this (it expires after 15 minutes, and the
+configuration asks again when the device is back).
 
 When the last inventory shows that Windows already encrypted the drive but nothing protects it yet ("waiting for
 activation": `status: "fully_encrypted"`, `protection: "off"`, no protectors), turning BitLocker on only protects it:
@@ -824,7 +847,7 @@ the mode, decides who gets the new revision:
 **BitLocker** (`bitlocker` parts, `{ method: "XtsAes128" | "XtsAes256", used_space_only }`). No item is sent to the agent.
 Within a minute of a device's report the server queues the `bitlocker_enable` job of Turning BitLocker on (above) when
 the drive is ready, the policy stores recovery keys, and the device is online; the job's `source` is `policy` and its `source_ref` `configuration:<id>`. Part states:
-`applied` (protected), `in_progress`, `waiting_restart`, `waiting_network` (offline), `failed` (with the prerequisite or
+`applied` (protected), `in_progress`, `waiting_restart`, `waiting_network` (offline, also while a technician's job waits in the queue for the device), `failed` (with the prerequisite or
 the job's error), and `not_applicable` (a Windows edition without BitLocker, or a virtual machine without a TPM). After a
 failed job the next one waits 1 hour, then 4, then 24; Retry ends the wait. A suspended drive is resumed with
 `bitlocker_resume` once the device has restarted since, a day has passed, and its recovery key is stored.

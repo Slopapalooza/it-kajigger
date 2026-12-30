@@ -15,14 +15,15 @@ import (
 	"kajigger/internal/httpx"
 )
 
-// BitLocker across the fleet: which Windows drives BitLocker can be turned on for, which it cannot yet (and why), and
-// which are being encrypted. It reads the readiness each agent reports with its encryption inventory (bitlocker.go)
-// and adds this server's checks, so a device listed as ready can be started from the list with the same request as
-// from its Encryption tab.
+// BitLocker across the fleet: which Windows drives BitLocker can be turned on for or resumed, which it cannot yet (and
+// why), and which are being encrypted. It reads the readiness each agent reports with its encryption inventory
+// (bitlocker.go) and adds this server's checks, so a device listed as ready can be started from the list with the same
+// request as from its Encryption tab.
 
-// The list's views and the readiness states each one shows.
+// The list's views and the readiness states each one shows (bitlockerStateSQL). A drive whose protection is suspended
+// is with the ready ones: it can be resumed from the list.
 var bitlockerViews = map[string][]string{
-	"ready":       {"ready"},
+	"ready":       {"ready", "suspended"},
 	"blocked":     {"blocked"},
 	"in_progress": {"in_progress", "pending_restart"},
 }
@@ -106,13 +107,13 @@ func (m *module) bitlockerSummary(w http.ResponseWriter, r *http.Request) error 
 		if slices.Contains(skip, "role") {
 			where = append(where, "d.role = 'server'")
 		}
-		rows, err := m.a.DB.Query(ctx, `select d.encryption->'readiness'->>'state', count(*) from devices d
+		rows, err := m.a.DB.Query(ctx, `select `+bitlockerStateSQL+`, count(*) from devices d
 			where `+strings.Join(where, " and ")+` group by 1`, args...)
 		if err != nil {
 			return nil, err
 		}
 		defer rows.Close()
-		out := map[string]int64{"ready": 0, "blocked": 0, "protected": 0, "in_progress": 0, "pending_restart": 0}
+		out := map[string]int64{"ready": 0, "suspended": 0, "blocked": 0, "protected": 0, "in_progress": 0, "pending_restart": 0}
 		for rows.Next() {
 			var state string
 			var n int64
@@ -140,7 +141,7 @@ func (m *module) bitlockerSummary(w http.ResponseWriter, r *http.Request) error 
 	rows, err := m.a.DB.Query(ctx, `select c->>'id', coalesce(max(nullif(c->>'label', '')), c->>'id'), count(distinct d.id) from devices d
 			cross join lateral jsonb_array_elements(case when jsonb_typeof(d.encryption->'readiness'->'checks') = 'array'
 				then d.encryption->'readiness'->'checks' else '[]' end) c
-		where `+strings.Join(where, " and ")+` and d.encryption->'readiness'->>'state' = 'blocked' and c->>'status' = 'fail' and c->>'id' <> ''
+		where `+strings.Join(where, " and ")+` and `+bitlockerStateSQL+` = 'blocked' and c->>'status' = 'fail' and c->>'id' <> ''
 		group by 1 order by 3 desc, 2`, args...)
 	if err != nil {
 		return err
@@ -157,9 +158,10 @@ func (m *module) bitlockerSummary(w http.ResponseWriter, r *http.Request) error 
 	return nil
 }
 
-// bitlockerJobBrief is the newest bitlocker_enable job of a listed device.
+// bitlockerJobBrief is the newest bitlocker_enable or bitlocker_resume job of a listed device.
 type bitlockerJobBrief struct {
 	ID         int64      `json:"id"`
+	Kind       string     `json:"kind"`
 	Status     string     `json:"status"`
 	Error      *string    `json:"error"`
 	FinishedAt *time.Time `json:"finished_at"`
@@ -167,8 +169,8 @@ type bitlockerJobBrief struct {
 
 // GET /rmm/bitlocker/devices?view=ready|blocked|in_progress&q=&client_id=&role=&device_type=&online=&reason=&limit=&offset=:
 // Windows drives in one readiness state, online devices first (filters as bitlockerFilters reads them). Each row
-// carries the agent's readiness, this server's failed checks, whether BitLocker can be turned on now, and the newest
-// attempt.
+// carries the readiness, this server's checks that did not pass, whether BitLocker can be turned on or resumed (now, or
+// when an offline device is back), and the newest attempt.
 func (m *module) listBitLockerDevices(w http.ResponseWriter, r *http.Request) error {
 	view := r.URL.Query().Get("view")
 	if view == "" {
@@ -184,7 +186,7 @@ func (m *module) listBitLockerDevices(w http.ResponseWriter, r *http.Request) er
 		return err
 	}
 	args = append(args, states)
-	where = append(where, "d.encryption->'readiness'->>'state' = any($"+strconv.Itoa(len(args))+")")
+	where = append(where, bitlockerStateSQL+" = any($"+strconv.Itoa(len(args))+")")
 	if v := strings.TrimSpace(r.URL.Query().Get("q")); v != "" {
 		args = append(args, v)
 		n := "$" + strconv.Itoa(len(args))
@@ -198,10 +200,10 @@ func (m *module) listBitLockerDevices(w http.ResponseWriter, r *http.Request) er
 		return err
 	}
 	rows, err := m.a.DB.Query(ctx, `select d.id, coalesce(d.display_name, d.hostname), d.client_id, c.name, d.online, d.os_name, d.agent_version,
-			d.encryption, d.encryption_at, j.id, j.status, j.error, j.finished_at
+			d.encryption, d.encryption_at, j.id, j.kind, j.status, j.error, j.finished_at
 		from devices d left join clients c on c.id = d.client_id
-		left join lateral (select id, status, error, finished_at from jobs where device_id = d.id and kind = '`+bitlockerJobKind+`'
-			order by id desc limit 1) j on true`+cond+`
+		left join lateral (select id, kind, status, error, finished_at from jobs
+			where device_id = d.id and kind in ('`+bitlockerJobKind+`', '`+bitlockerResumeJob+`') order by id desc limit 1) j on true`+cond+`
 		order by d.online desc, lower(coalesce(d.display_name, d.hostname)), d.id
 		limit `+strconv.Itoa(httpx.QInt(r, "limit", 25, 1, 100))+` offset `+strconv.Itoa(httpx.QInt(r, "offset", 0, 0, 1<<30)), args...)
 	if err != nil {
@@ -223,22 +225,25 @@ func (m *module) listBitLockerDevices(w http.ResponseWriter, r *http.Request) er
 		ServerChecks       []readinessCheck     `json:"server_checks"`
 		CanEnable          bool                 `json:"can_enable"`
 		EnableJob          *bitlockerJobBrief   `json:"enable_job"`
+		resume             bool                 // the drive's protection is suspended
+		passed             bool                 // the agent's part: every check passed, or the drive is suspended
 	}
 	items := []*row{}
 	for rows.Next() {
 		var it row
 		var raw []byte
 		var jobID *int64
-		var jobStatus *string
+		var jobKind, jobStatus *string
 		var job bitlockerJobBrief
 		if err := rows.Scan(&it.ID, &it.Name, &it.ClientID, &it.ClientName, &it.Online, &it.OSName, &it.AgentVersion, &raw, &it.ReportedAt,
-			&jobID, &jobStatus, &job.Error, &job.FinishedAt); err != nil {
+			&jobID, &jobKind, &jobStatus, &job.Error, &job.FinishedAt); err != nil {
 			return err
 		}
 		var doc encryptionDoc
 		_ = json.Unmarshal(raw, &doc)
-		it.Readiness = doc.Readiness
+		it.Readiness, it.resume = doc.shownReadiness(), doc.suspended()
 		if it.Readiness != nil {
+			it.passed = doc.Readiness.Ready || it.resume
 			for _, v := range doc.Volumes {
 				if strings.EqualFold(v.MountPoint, it.Readiness.MountPoint) {
 					it.Volume = &v
@@ -249,8 +254,8 @@ func (m *module) listBitLockerDevices(w http.ResponseWriter, r *http.Request) er
 				it.EncryptedByWindows = &v.Method
 			}
 		}
-		if jobID != nil && jobStatus != nil {
-			job.ID, job.Status = *jobID, *jobStatus
+		if jobID != nil && jobKind != nil && jobStatus != nil {
+			job.ID, job.Kind, job.Status = *jobID, *jobKind, *jobStatus
 			it.EnableJob = &job
 		}
 		items = append(items, &it)
@@ -259,23 +264,24 @@ func (m *module) listBitLockerDevices(w http.ResponseWriter, r *http.Request) er
 		return err
 	}
 	rows.Close()
-	// This server's checks (online, agent able, recovery key storage, no job running) matter only where BitLocker
-	// could be turned on; only the failed ones are returned, as the agent's checks already say what passed.
+	// This server's checks (agent able, recovery key storage, no job running) matter only where BitLocker could be
+	// turned on. The ones that passed are left out, as the agent's checks already say what passed; an offline device is
+	// no failure, and its line says that the request is queued.
 	for _, it := range items {
 		it.ServerChecks = []readinessCheck{}
 		if view == "in_progress" {
 			continue
 		}
-		checks, err := m.bitlockerServerChecks(ctx, it.ID)
+		checks, err := m.bitlockerServerChecks(ctx, it.ID, it.resume, true)
 		if err != nil {
 			return err
 		}
 		for _, c := range checks {
-			if c.Status == "fail" {
+			if c.Status != "pass" {
 				it.ServerChecks = append(it.ServerChecks, c)
 			}
 		}
-		it.CanEnable = it.Readiness != nil && it.Readiness.Ready && len(it.ServerChecks) == 0
+		it.CanEnable = it.passed && firstFailure(checks) == nil
 	}
 	httpx.OK(w, map[string]any{"items": items, "total": total})
 	return nil

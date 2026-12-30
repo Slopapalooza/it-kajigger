@@ -1,5 +1,5 @@
-// Encryption tab: BitLocker status per volume, turning BitLocker on for the Windows drive, and the recovery keys held
-// for this device.
+// Encryption tab: BitLocker status per volume, turning BitLocker on for the Windows drive (or resuming its suspended
+// protection), and the recovery keys held for this device.
 import { useQuery } from "@tanstack/react-query";
 import { HardDrive, KeyRound, Lock, LockOpen, ShieldOff } from "lucide-react";
 import { Link } from "react-router";
@@ -52,9 +52,11 @@ export default function EncryptionTab() {
     queryKey: ["rmm-device-encryption", device.id],
     queryFn: ({ signal }) => api.get<Encryption>(`/rmm/devices/${device.id}/encryption`, {}, signal),
     // Faster while BitLocker is being turned on or a drive is being encrypted (the agent reports every two minutes then).
+    // A job that waits in the queue for an offline device is no reason to hurry.
     refetchInterval: (q) => {
       const d = q.state.data;
-      const busy = (d?.enable_job && isJobActive(d.enable_job.status)) || d?.volumes.some((v) => v.status.endsWith("_in_progress"));
+      const job = d?.enable_job;
+      const busy = (job && isJobActive(job.status) && !(job.status === "queued" && !device.online)) || d?.volumes.some((v) => v.status.endsWith("_in_progress"));
       return busy ? 10_000 : 60_000;
     },
   });

@@ -36,7 +36,7 @@ function encryption(d: DemoDevice): Result {
   const s = bitlockerState(d);
   if (s === "protected") return { state: "pass", detail: "BitLocker is on for C:" };
   if (s === "encrypting") return { state: "fail", detail: "C: is being encrypted (64%)" };
-  if (s === "waiting") return { state: "fail", detail: "C: is encrypted, but BitLocker does not protect it", fix: "Resume BitLocker, or turn it on, for this drive." };
+  if (s === "waiting" || s === "suspended") return { state: "fail", detail: "C: is encrypted, but BitLocker does not protect it", fix: "Resume BitLocker, or turn it on, for this drive." };
   return { state: "fail", detail: "C: is not encrypted", fix: "Turn BitLocker on from the device's Encryption tab, or by a configuration." };
 }
 

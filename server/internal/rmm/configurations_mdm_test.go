@@ -94,6 +94,7 @@ func TestDecideBitlocker(t *testing.T) {
 		{"ready, keys not stored here", with(func(f *bitlockerFacts) { f.Escrow = false }), false, "failed", "", "Store BitLocker recovery keys"},
 		{"ready, safe mode", with(func(f *bitlockerFacts) { f.SafeMode = true }), false, "unsupported", "", "safe mode"},
 		{"a job runs", with(func(f *bitlockerFacts) { f.Running = true }), false, "in_progress", "", ""},
+		{"a technician's job waits for the device", with(func(f *bitlockerFacts) { f.Running, f.Online = true, false }), false, "waiting_network", "", "when the device is online"},
 		{"done, not reported yet", with(func(f *bitlockerFacts) { f.AwaitingReport = true }), false, "in_progress", "", "waiting for the device"},
 		{"failed a moment ago", with(func(f *bitlockerFacts) { f.Failures, f.LastFailed, f.LastError = 1, *ago(time.Minute), "TPM error" }), false, "failed", "", "TPM error"},
 		{"failed an hour ago", with(func(f *bitlockerFacts) { f.Failures, f.LastFailed = 1, *ago(61 * time.Minute) }), false, "in_progress", "enable", ""},
@@ -118,6 +119,9 @@ func TestDecideBitlocker(t *testing.T) {
 			f.Doc, f.SuspendedSince, f.LastBoot, f.KeyStored = suspended, ago(30*time.Hour), ago(2*time.Hour), false
 		}), false, "failed", "", "no recovery key"},
 		{"suspended, report only", with(func(f *bitlockerFacts) { f.Doc = suspended }), true, "differs", "", "suspended"},
+		{"suspended, a technician's job waits for the device", with(func(f *bitlockerFacts) { f.Doc, f.Running, f.Online = suspended, true, false }), false,
+			"waiting_network", "", "turned back on when the device is online"},
+		{"suspended, a technician's job runs", with(func(f *bitlockerFacts) { f.Doc, f.Running = suspended, true }), false, "in_progress", "", "being turned back on"},
 	} {
 		v := decideBitlocker(c.f, c.report)
 		if v.State != c.state || v.Action != c.action || !strings.Contains(v.Detail, c.detail) {

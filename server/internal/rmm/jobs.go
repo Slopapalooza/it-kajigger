@@ -296,6 +296,15 @@ func (m *module) jobOpener(ctx context.Context, c *agentConn, batch []outJob) fu
 				return nil, "", err
 			}
 			return withFields(payload, v, c.caps[scriptFieldsCap])
+		case o.kind == bitlockerJobKind || o.kind == bitlockerResumeJob:
+			// A job that waited for an offline device meets its agent here for the first time (bitlocker.go).
+			why, err := m.bitlockerUnsendable(ctx, c, o.kind)
+			if err != nil {
+				return nil, "", err
+			}
+			if why != "" {
+				return nil, "", unsendable(why)
+			}
 		}
 		return o.payload, "", nil
 	}

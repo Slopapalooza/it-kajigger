@@ -111,7 +111,7 @@ export const NAV: NavSection[] = [
       { label: "Backups", path: "/backups", icon: DatabaseBackup, keywords: "backup monitors settings email snmp sql server agent jobs webhook traps unmatched results veeam missed" },
       { label: "BitLocker", path: "/bitlocker", icon: Lock, perm: "devices.view", keywords: "bitlocker keys recovery keys key id recovery screen drive encryption disk encryption tpm" },
       { label: "BitLocker ready", path: "/bitlocker?tab=ready", icon: Lock, perm: "devices.view", searchOnly: true,
-        keywords: "turn on enable bitlocker encrypt drives prerequisites not encrypted unprotected" },
+        keywords: "turn on enable bitlocker encrypt drives prerequisites not encrypted unprotected suspended resume protection offline queue" },
       { label: "Compliance", path: "/compliance", icon: ClipboardCheck, keywords: "compliant security requirements audit insurance encryption firewall antivirus updates end of support exceptions excused" },
       { label: "Software inventory", path: "/software-inventory", icon: PackageSearch, keywords: "installed applications apps programs duplicates replace with chocolatey failures uninstall more than once failed installs" },
       { label: "Remote sessions", path: "/remote-sessions", icon: ScreenShare, badge: "support_waiting", keywords: "remote control itkj remote chat file transfer support code waiting for support" },

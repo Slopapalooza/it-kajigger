@@ -57,6 +57,12 @@ export const WHATS_NEW: WhatsNewRelease[] = [
         body: "When part of a configuration cannot work on a device, such as BitLocker without a TPM, choose Acknowledge next to the failure. It stops counting as failed and closes its alert, and shows again only if it fails for another reason.",
       },
       {
+        title: "Turn BitLocker on for a device that is offline",
+        body: "Turn on BitLocker now also works for a device that is offline, once its last report passed every check: the request waits up to 30 days and starts when the device is back. The agent checks everything again first, and the recovery key is still stored before anything is encrypted. A drive whose BitLocker protection is suspended shows under BitLocker ready with Resume protection.",
+        to: "/bitlocker?tab=ready",
+        link: "Open BitLocker ready",
+      },
+      {
         title: "See whether anyone is using a device",
         body: "A device's Overview says how long nobody had used it at its last check-in, next to the desktop preview and under Device information. Needs agent 0.1.49.",
       },

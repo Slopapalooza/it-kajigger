@@ -382,6 +382,7 @@ function partState(d: DemoDevice, rec: Rec, part: Part, allSkipped: boolean, ind
       case "tpm_off": return { ...done, state: "failed", detail: "TPM: The TPM is turned off in the firmware. Turn the TPM (Intel PTT or AMD fTPM) on in the firmware setup, then refresh the inventory." };
       case "secure_boot_off": return { ...done, state: "failed", detail: "Secure Boot: Secure Boot is off, so the TPM cannot protect the key on its own. Turn Secure Boot on in the firmware setup, then refresh the inventory." };
       case "no_tpm": return { ...done, state: "not_applicable", detail: "No TPM was found." };
+      case "suspended": return { ...done, state: "waiting_restart", detail: "BitLocker is suspended on C:. It is turned back on once the device has restarted and a day has passed" };
       default: return d.online ? { ...done, state: "in_progress", detail: "BitLocker is being turned on for C:" } : { ...done, state: "waiting_network", detail: "BitLocker is turned on when the device is online" };
     }
   }

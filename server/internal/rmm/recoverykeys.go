@@ -198,8 +198,8 @@ const recoveryKeySelect = `select k.id, k.device_id, k.client_id, k.device_name,
 	from recovery_keys k left join clients c on c.id = k.client_id left join devices d on d.id = k.device_id`
 
 // GET /rmm/devices/{id}/encryption: volumes as last reported, the device's recovery keys (never the passwords), and
-// whether BitLocker can be turned on for the Windows drive: the agent's checks (readiness), this server's checks,
-// and the newest bitlocker_enable job.
+// whether BitLocker can be turned on for the Windows drive, or resumed when its protection is suspended: the agent's
+// checks (readiness), this server's checks, and the newest job that turned it on or resumed it.
 func (m *module) deviceEncryption(w http.ResponseWriter, r *http.Request) error {
 	id, err := httpx.ID(r, "id")
 	if err != nil {
@@ -223,7 +223,8 @@ func (m *module) deviceEncryption(w http.ResponseWriter, r *http.Request) error 
 	if err != nil {
 		return err
 	}
-	serverChecks, err := m.bitlockerServerChecks(ctx, id)
+	resume := doc.suspended()
+	serverChecks, err := m.bitlockerServerChecks(ctx, id, resume, true)
 	if err != nil {
 		return err
 	}
@@ -231,9 +232,9 @@ func (m *module) deviceEncryption(w http.ResponseWriter, r *http.Request) error 
 	if err != nil {
 		return err
 	}
-	canEnable := doc.Readiness != nil && doc.Readiness.Ready && firstFailure(serverChecks) == nil
+	canEnable := doc.Readiness != nil && (doc.Readiness.Ready || resume) && firstFailure(serverChecks) == nil
 	httpx.OK(w, map[string]any{"reported": at != nil, "reported_at": at, "supported": doc.Supported, "escrow": doc.Escrow, "reason": doc.Reason,
-		"volumes": doc.Volumes, "keys": keys, "readiness": doc.Readiness, "server_checks": serverChecks, "can_enable": canEnable, "enable_job": job})
+		"volumes": doc.Volumes, "keys": keys, "readiness": doc.shownReadiness(), "server_checks": serverChecks, "can_enable": canEnable, "enable_job": job})
 	return nil
 }
 

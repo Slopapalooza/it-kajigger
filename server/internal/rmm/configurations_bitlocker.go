@@ -73,7 +73,7 @@ type bitlockerFacts struct {
 	Virtual        bool
 	Escrow         bool       // the device's policy stores recovery keys here
 	KeyStored      bool       // a recovery key of the Windows drive is stored here
-	Running        bool       // a job turning BitLocker on or resuming it is queued or runs
+	Running        bool       // a job turning BitLocker on or resuming it is queued or runs (a technician's may wait for an offline device)
 	AwaitingReport bool       // such a job succeeded after the last report
 	Failures       int        // automatic jobs that failed since the last one that worked
 	LastFailed     time.Time  // when the newest of them ended
@@ -131,7 +131,7 @@ func decideBitlocker(f bitlockerFacts, report bool) bitlockerVerdict {
 	}
 	waiting := f.LastFailed.Add(bitlockerBackoff(f.Failures))
 	held := !f.Force && f.Failures > 0 && f.Now.Before(waiting)
-	if r.State != "protected" && suspendedVolume(f.Doc.Volumes, r.MountPoint) {
+	if f.Doc.suspended() {
 		v := bitlockerVerdict{SuspendedSince: f.SuspendedSince}
 		if v.SuspendedSince == nil {
 			v.SuspendedSince = &f.Now
@@ -140,6 +140,8 @@ func decideBitlocker(f bitlockerFacts, report bool) bitlockerVerdict {
 		switch {
 		case report:
 			v.State, v.Detail = "differs", base
+		case f.Running && !f.Online:
+			v.State, v.Detail = "waiting_network", base+". It is turned back on when the device is online"
 		case f.Running || f.AwaitingReport:
 			v.State, v.Detail = "in_progress", base+" and is being turned back on"
 		case !f.KeyStored:
@@ -179,6 +181,8 @@ func decideBitlocker(f bitlockerFacts, report bool) bitlockerVerdict {
 		return bitlockerVerdict{State: "differs", Detail: "BitLocker is off for " + r.MountPoint}
 	}
 	switch {
+	case f.Running && !f.Online:
+		return bitlockerVerdict{State: "waiting_network", Detail: "BitLocker is turned on when the device is online"}
 	case f.Running:
 		return bitlockerVerdict{State: "in_progress", Detail: "BitLocker is being turned on for " + r.MountPoint}
 	case f.AwaitingReport:
@@ -348,7 +352,10 @@ func (m *module) actOnBitlocker(ctx context.Context, dev *deviceBrief, p bitlock
 		kind = "device.bitlocker_enable"
 		method, _ := p.rp.Settings["method"].(string)
 		used, _ := p.rp.Settings["used_space_only"].(bool)
-		jobID, summary, err = m.startBitLocker(ctx, dev, bitlockerRequest{EncryptionMethod: method, UsedSpaceOnly: &used, Auto: true, SourceRef: ref})
+		var started *bitlockerStarted
+		if started, err = m.startBitLocker(ctx, dev, bitlockerRequest{EncryptionMethod: method, UsedSpaceOnly: &used, Auto: true, SourceRef: ref}); err == nil {
+			jobID, summary = started.JobID, started.Summary
+		}
 	}
 	if err != nil {
 		return err

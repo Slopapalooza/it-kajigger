@@ -1,6 +1,7 @@
 // BitLocker page, BitLocker ready tab: Windows drives that meet every prerequisite but BitLocker does not protect yet,
-// each with Turn on BitLocker. The other views show the drives that cannot be turned on yet (and why) and the ones
-// being encrypted.
+// each with Turn on BitLocker, and drives whose protection is suspended, each with Resume protection. A request for an
+// offline device waits in the queue. The other views show the drives that cannot be turned on yet (and why) and the
+// ones being encrypted.
 import { useQuery } from "@tanstack/react-query";
 import { Lock, ShieldCheck } from "lucide-react";
 import { useState } from "react";
@@ -10,11 +11,12 @@ import { Badge, Button, EmptyState, HelpTip, Select } from "@/components/ui";
 import { api } from "@/lib/api";
 import { plural, timeAgo } from "@/lib/format";
 import { useCan, useScope } from "@/lib/scope";
-import { methodLabel, TurnOnBitLockerDialog, type Check, type Readiness } from "./device/BitLockerEnable";
+import { isFailedAttempt, methodLabel, queueNote, RESUME_JOB, TurnOnBitLockerDialog, type Check, type Readiness } from "./device/BitLockerEnable";
 import { useParam } from "./lists";
 import { Chips, clientColumn, ClientLink, dash, DeviceLink } from "./parts";
 
-type BitLockerCounts = { ready: number; blocked: number; protected: number; in_progress: number; pending_restart: number };
+/** Drives per readiness state. suspended: BitLocker is set up, but its protection is off. */
+type BitLockerCounts = { ready: number; suspended: number; blocked: number; protected: number; in_progress: number; pending_restart: number };
 /** An agent check that fails on drives that are not ready, and how many drives it stops. */
 type BitLockerReason = { id: string; label: string; devices: number };
 export type BitLockerSummary = BitLockerCounts & {
@@ -27,14 +29,19 @@ export type BitLockerSummary = BitLockerCounts & {
 /** The role the list shows when the address names none: Windows Server stays out unless asked for. "all" shows both. */
 export const DEFAULT_ROLE = "workstation";
 
+/** The drives of the Ready view: BitLocker can be turned on for them, or its protection resumed. */
+export const startable = (c: BitLockerCounts) => c.ready + c.suspended;
+
 /** Ready drives for a role filter, from a summary without one (the BitLocker ready tab's count). */
 export function readyFor(s: BitLockerSummary, role: string): number {
-  const servers = s.servers?.ready ?? 0;
-  return role === "all" ? s.ready : role === "server" ? servers : s.ready - servers;
+  const servers = s.servers ? startable(s.servers) : 0;
+  return role === "all" ? startable(s) : role === "server" ? servers : startable(s) - servers;
 }
 
 /** The readiness states each view lists (bitlockerViews in server/internal/rmm/bitlocker_fleet.go). */
-const viewStates: Record<string, (keyof BitLockerCounts)[]> = { ready: ["ready"], blocked: ["blocked"], in_progress: ["in_progress", "pending_restart"] };
+const viewStates: Record<string, (keyof BitLockerCounts)[]> = {
+  ready: ["ready", "suspended"], blocked: ["blocked"], in_progress: ["in_progress", "pending_restart"],
+};
 
 type Row = {
   id: number; name: string; client_id: number; client_name: string | null; online: boolean; os_name: string | null; agent_version: string | null;
@@ -42,13 +49,15 @@ type Row = {
   volume: { status: string; percent: number; method: string; protection: string; protectors: string[] } | null;
   /** The drive's method when Windows encrypted it already but nothing protects it yet. */
   encrypted_by_windows: string | null;
-  /** This server's failed checks (offline, agent, recovery key storage, a job running). */
+  /** This server's checks that did not pass: what stops it (agent, recovery key storage, a job), and that an offline device's request waits. */
   server_checks: Check[];
+  /** BitLocker can be turned on or resumed: now, or when an offline device is back. */
   can_enable: boolean;
-  enable_job: { id: number; status: string; error: string | null; finished_at: string | null } | null;
+  enable_job: { id: number; kind: string; status: string; error: string | null; finished_at: string | null } | null;
 };
 
-const failedJob = (j: Row["enable_job"]) => (j && ["failed", "timeout", "canceled"].includes(j.status) ? j : null);
+const failedJob = (j: Row["enable_job"]) => (j && isFailedAttempt(j.status) ? j : null);
+const suspended = (r: Row) => r.readiness.state === "suspended";
 
 /** Why BitLocker cannot be turned on right now: the first failed check, the agent's before this server's. */
 function blocker(r: Row): Check | null {
@@ -60,7 +69,9 @@ function ReadyStatus({ r, onJob }: { r: Row; onJob: (id: number) => void }) {
   if (job && isJobActive(job.status)) {
     return (
       <div className="flex flex-wrap items-center gap-2">
-        <Badge tone="blue" dot>Being turned on</Badge>
+        {job.status === "queued" && !r.online
+          ? <Badge tone="gray" dot>Queued until it is online</Badge>
+          : <Badge tone="blue" dot>{job.kind === RESUME_JOB ? "Being resumed" : "Being turned on"}</Badge>}
         <button className="text-[12.5px] font-medium text-brand-700 hover:underline" onClick={() => onJob(job.id)}>View job</button>
       </div>
     );
@@ -71,15 +82,19 @@ function ReadyStatus({ r, onJob }: { r: Row; onJob: (id: number) => void }) {
     <div className="max-w-md min-w-56 space-y-0.5">
       {b ? (
         <>
-          <Badge tone="gray">{b.id === "agent" && !r.online ? "Offline" : b.label}</Badge>
+          <Badge tone="gray">{b.label}</Badge>
           <div className="text-[12.5px] text-ink-600">{b.detail}{b.fix ? ` ${b.fix}` : ""}</div>
         </>
       ) : (
         <>
-          <Badge tone="green" dot>Can be turned on</Badge>
+          {suspended(r) ? <Badge tone="yellow" dot>Protection suspended</Badge> : <Badge tone="green" dot>Can be turned on</Badge>}
+          {suspended(r) && (
+            <div className="text-[12.5px] text-ink-600">BitLocker is set up on {r.readiness.mount_point}, but its key is unprotected until protection is resumed.</div>
+          )}
           {r.encrypted_by_windows !== null && (
             <div className="text-[12.5px] text-ink-600">Windows encrypted {r.readiness.mount_point} already but has not protected it; turning BitLocker on protects it.</div>
           )}
+          {queueNote(r.server_checks) && <div className="text-[12.5px] text-ink-500">Offline: a request waits in the queue until the device is online.</div>}
         </>
       )}
       {failed && (
@@ -93,7 +108,8 @@ function ReadyStatus({ r, onJob }: { r: Row; onJob: (id: number) => void }) {
 }
 
 function Warnings({ r }: { r: Row }) {
-  const warns = r.readiness.checks.filter((c) => c.status === "warn");
+  // The suspended drive's own check is its status, not a warning beside it.
+  const warns = r.readiness.checks.filter((c) => c.status === "warn" && !(suspended(r) && c.id === "os_volume"));
   if (warns.length === 0) return <span className="text-ink-400">None</span>;
   return (
     <span className="inline-flex items-center gap-1">
@@ -185,7 +201,7 @@ export default function BitLockerReady() {
         cell: (r: Row) => (r.enable_job && isJobActive(r.enable_job.status) ? null : (
           <Button size="sm" variant={r.can_enable ? "primary" : "secondary"} icon={Lock} disabled={!r.can_enable} onClick={() => setTurnOn(r)}
             title={!r.can_enable ? "Fix what stops it first." : undefined}>
-            Turn on BitLocker
+            {suspended(r) ? "Resume protection" : "Turn on BitLocker"}
           </Button>
         )),
       } satisfies Column<Row>] : []),
@@ -218,7 +234,7 @@ export default function BitLockerReady() {
               value={view}
               onChange={setView}
               options={[
-                { id: "ready", label: "Ready", count: summary?.ready },
+                { id: "ready", label: "Ready", count: summary && startable(summary) },
                 { id: "blocked", label: "Not ready", count: summary?.blocked },
                 { id: "in_progress", label: "Being encrypted", count: busy },
               ]}
@@ -263,7 +279,7 @@ export default function BitLockerReady() {
         empty={
           <EmptyState icon={ShieldCheck} title={narrowed ? "No device matches" : view === "ready" ? "No Windows drive is waiting for BitLocker" : view === "blocked" ? "Nothing stops BitLocker anywhere" : "No drive is being encrypted"}>
             {narrowed ? null : view === "ready"
-              ? "Drives that meet every prerequisite but BitLocker does not protect yet show here. Agents check with each inventory."
+              ? "Drives that meet every prerequisite but BitLocker does not protect yet show here, and drives whose protection is suspended. Agents check with each inventory."
               : view === "blocked" ? "Drives that BitLocker does not protect and that fail a prerequisite show here, with what to fix." : null}
             {hiddenServers > 0 && <> {plural(hiddenServers, "server")} {hiddenServers === 1 ? "is" : "are"} hidden: choose All roles to see {hiddenServers === 1 ? "it" : "them"}.</>}
           </EmptyState>
@@ -274,6 +290,7 @@ export default function BitLockerReady() {
           device={{ id: turnOn.id, name: turnOn.name }}
           readiness={turnOn.readiness}
           encryptedByWindows={turnOn.encrypted_by_windows}
+          offline={queueNote(turnOn.server_checks)}
           onClose={() => setTurnOn(null)}
           onStarted={setJobId}
         />

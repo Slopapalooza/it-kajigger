@@ -24,8 +24,16 @@ import (
 // technician with devices.encrypt starts the job. The agent adds a recovery password and sends it here
 // (bitlocker_escrow); it starts encryption only after this server answers that it sealed, stored, and read the key
 // back (bitlocker_escrow_ack). Without that answer the agent removes the new key again.
+//
+// A technician's job waits for a device that is offline: the agent runs every check again when the job arrives, and
+// the key still goes to this server before anything is encrypted. A drive BitLocker is set up on whose protection is
+// suspended gets bitlocker_resume instead (section 3.3), which encrypts nothing.
 
-const bitlockerJobKind = "bitlocker_enable"
+const (
+	bitlockerJobKind = "bitlocker_enable"
+	// bitlockerQueueFor is how long a technician's job waits for a device that is offline.
+	bitlockerQueueFor = 30 * 24 * time.Hour
+)
 
 var (
 	driveRe          = regexp.MustCompile(`^[A-Za-z]:$`)
@@ -45,8 +53,10 @@ type readinessCheck struct {
 
 // encryptionReadiness is the readiness part of the encryption inventory.
 type encryptionReadiness struct {
-	MountPoint          string           `json:"mount_point"`
-	State               string           `json:"state"` // ready | blocked | protected | in_progress | pending_restart
+	MountPoint string `json:"mount_point"`
+	// ready | blocked | protected | in_progress | pending_restart from the agent; the console also gets suspended
+	// (shownReadiness).
+	State               string           `json:"state"`
 	Ready               bool             `json:"ready"`
 	PolicyMethod        string           `json:"policy_method,omitempty"`
 	PolicyUsedSpaceOnly *bool            `json:"policy_used_space_only,omitempty"`
@@ -97,11 +107,76 @@ func (m *module) escrowAllowed(ctx context.Context, deviceID int64) (bool, error
 	return true, nil
 }
 
-// bitlockerServerChecks are the conditions this server adds to the agent's checks. All must pass before the job
-// is created.
-func (m *module) bitlockerServerChecks(ctx context.Context, deviceID int64) ([]readinessCheck, error) {
+// suspended reports whether BitLocker is set up on the Windows drive while its protection is suspended. Agents report
+// that as a failed check, since such a drive cannot be turned on again; this server resumes it instead.
+func (doc *encryptionDoc) suspended() bool {
+	r := doc.Readiness
+	return r != nil && r.State != "protected" && suspendedVolume(doc.Volumes, r.MountPoint)
+}
+
+// bitlockerSuspendedSQL is suspended in SQL, for the device d.
+const bitlockerSuspendedSQL = `(d.encryption->'readiness'->>'state' <> 'protected' and exists (
+	select 1 from jsonb_array_elements(case when jsonb_typeof(d.encryption->'volumes') = 'array' then d.encryption->'volumes' else '[]' end) v
+	where upper(v->>'mount_point') = upper(d.encryption->'readiness'->>'mount_point') and v->>'status' = 'fully_encrypted'
+		and coalesce(v->>'protection', '') <> 'on'
+		and exists (select 1 from jsonb_array_elements_text(case when jsonb_typeof(v->'protectors') = 'array' then v->'protectors' else '[]' end) p
+			where p like 'tpm%')))`
+
+// bitlockerStateSQL is the readiness state of the device d as the console gets it (shownReadiness).
+const bitlockerStateSQL = `(case when ` + bitlockerSuspendedSQL + ` then 'suspended' else d.encryption->'readiness'->>'state' end)`
+
+// shownReadiness is the readiness the console gets: the agent's, except for a drive whose protection is suspended. Its
+// state is then "suspended", and of the agent's checks only those stay that bear on resuming, as warnings: the TPM, and
+// a restart Windows waits for (an update suspends BitLocker until that restart).
+func (doc *encryptionDoc) shownReadiness() *encryptionReadiness {
+	r := doc.Readiness
+	if !doc.suspended() {
+		return r
+	}
+	out := &encryptionReadiness{MountPoint: r.MountPoint, State: "suspended", Checks: []readinessCheck{{ID: "os_volume", Label: "Windows drive", Status: "warn",
+		Detail: "BitLocker is set up on " + r.MountPoint + ", but its protection is suspended: the drive's key can be read from the disk.",
+		Fix:    "Resume protection. Nothing is encrypted again."}}}
+	for _, c := range r.Checks {
+		if (c.ID == "tpm" || c.ID == "pending_restart") && (c.Status == "fail" || c.Status == "warn") {
+			c.Status = "warn"
+			if c.ID == "pending_restart" {
+				c.Fix = "Restart the device before resuming: an update that waits for the restart may be what suspended BitLocker."
+			}
+			out.Checks = append(out.Checks, c)
+		}
+	}
+	return out
+}
+
+// bitlockerAgentRefusal is why the connected agent cannot run a BitLocker job of this kind, and what to do about it;
+// empty when it can.
+func bitlockerAgentRefusal(c *agentConn, kind string) (detail, fix string) {
+	does, can, update := "turns BitLocker on", "turn BitLocker on", "Update the agent to a version that can."
+	if kind == bitlockerResumeJob {
+		does, can, update = "resumes BitLocker", "resume BitLocker", "Update the agent to 0.1.44 or later."
+	}
+	switch {
+	case c.safeMode:
+		return "The agent runs in safe mode, which never " + does + ".", "Run the agent without --safe."
+	case !c.caps[kind]:
+		return fmt.Sprintf("Agent %s cannot %s.", nonEmpty(c.version, "on this device"), can), update
+	}
+	return "", ""
+}
+
+const bitlockerEscrowOff = "The device's policy does not store recovery keys here."
+const bitlockerEscrowFix = `Turn on "Store BitLocker recovery keys" under Agent and tray in the device's policy.`
+
+// bitlockerServerChecks are the conditions this server adds to the agent's checks. None may fail before the job is
+// created. resume asks about turning suspended protection back on (bitlocker_resume) instead of turning BitLocker on.
+// With mayQueue an offline device is no failure: the job waits for it, and what cannot be asked of an agent that is
+// not connected is checked when the job is sent (bitlockerUnsendable).
+func (m *module) bitlockerServerChecks(ctx context.Context, deviceID int64, resume, mayQueue bool) ([]readinessCheck, error) {
 	var approval string
-	if err := m.a.DB.QueryRow(ctx, `select approval from devices where id = $1`, deviceID).Scan(&approval); err != nil {
+	var keyStored bool
+	if err := m.a.DB.QueryRow(ctx, `select d.approval, exists(select 1 from recovery_keys k where k.device_id = d.id and k.active
+			and upper(k.mount_point) = upper(coalesce(d.encryption -> 'readiness' ->> 'mount_point', '')))
+		from devices d where d.id = $1`, deviceID).Scan(&approval, &keyStored); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, httpx.NotFound("device")
 		}
@@ -114,45 +189,89 @@ func (m *module) bitlockerServerChecks(ctx context.Context, deviceID int64) ([]r
 		return readinessCheck{ID: id, Label: label, Status: "fail", Detail: detail, Fix: fix}
 	}
 	var checks []readinessCheck
+	kind, able := bitlockerJobKind, "Online, and able to turn BitLocker on."
+	if resume {
+		kind, able = bitlockerResumeJob, "Online, and able to resume BitLocker."
+	}
 
 	c := m.hub.get(deviceID)
 	switch {
 	case approval != "approved":
 		checks = append(checks, fail("agent", "Agent", "The device is not approved.", "Approve the device first."))
+	case c == nil && mayQueue:
+		checks = append(checks, readinessCheck{ID: "agent", Label: "Agent", Status: "info", Detail: fmt.Sprintf(
+			"The device is offline. The request waits in the queue for up to %d days and starts when the device is next online.",
+			int(bitlockerQueueFor.Hours()/24))})
 	case c == nil:
 		checks = append(checks, fail("agent", "Agent", "The device is offline.",
 			"Turn BitLocker on while the device is online, so its recovery key can be stored here right away."))
-	case c.safeMode:
-		checks = append(checks, fail("agent", "Agent", "The agent runs in safe mode, which never turns BitLocker on.", "Run the agent without --safe."))
-	case !c.caps[bitlockerJobKind]:
-		checks = append(checks, fail("agent", "Agent", fmt.Sprintf("Agent %s cannot turn BitLocker on.", nonEmpty(c.version, "on this device")),
-			"Update the agent to a version that can."))
 	default:
-		checks = append(checks, pass("agent", "Agent", "Online, and able to turn BitLocker on."))
+		if detail, fix := bitlockerAgentRefusal(c, kind); detail != "" {
+			checks = append(checks, fail("agent", "Agent", detail, fix))
+		} else {
+			checks = append(checks, pass("agent", "Agent", able))
+		}
 	}
 
 	escrow, err := m.escrowAllowed(ctx, deviceID)
 	if err != nil {
 		return nil, err
 	}
-	if escrow {
+	switch {
+	case resume && keyStored:
+		// Resuming adds no key: the drive's own recovery key has to be here already.
+		checks = append(checks, pass("escrow", "Recovery key storage", "A recovery key for the drive is stored here."))
+	case resume && escrow:
+		checks = append(checks, fail("escrow", "Recovery key storage", "No recovery key for the drive is stored here.",
+			"It is stored with the device's next inventory; use Refresh inventory to collect it now."))
+	case resume:
+		checks = append(checks, fail("escrow", "Recovery key storage", "No recovery key for the drive is stored here.",
+			bitlockerEscrowFix+" The key is then stored with the device's next inventory."))
+	case escrow:
 		checks = append(checks, pass("escrow", "Recovery key storage", "The device's policy stores recovery keys here."))
-	} else {
-		checks = append(checks, fail("escrow", "Recovery key storage", "The device's policy does not store recovery keys here.",
-			`Turn on "Store BitLocker recovery keys" under Agent and tray in the device's policy.`))
+	default:
+		checks = append(checks, fail("escrow", "Recovery key storage", bitlockerEscrowOff, bitlockerEscrowFix))
 	}
 
+	// One job at a time, of either kind: the one that waits or runs says which.
 	var running int64
-	err = m.a.DB.QueryRow(ctx, `select id from jobs where device_id = $1 and kind = $2 and status in ('queued','sent','running') order by id desc limit 1`,
-		deviceID, bitlockerJobKind).Scan(&running)
+	var runningKind, status string
+	err = m.a.DB.QueryRow(ctx, `select id, kind, status from jobs where device_id = $1 and kind in ($2, $3) and status in ('queued','sent','running')
+		order by id desc limit 1`, deviceID, bitlockerJobKind, bitlockerResumeJob).Scan(&running, &runningKind, &status)
+	doing, done := "Turning BitLocker on", "BitLocker is already being turned on"
+	if runningKind == bitlockerResumeJob {
+		doing, done = "Resuming BitLocker protection", "BitLocker protection is already being resumed"
+	}
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 	case err != nil:
 		return nil, err
+	case status == "queued" && c == nil:
+		checks = append(checks, fail("job", "Job", fmt.Sprintf("%s is already queued for when the device is online (job %d).", doing, running),
+			"Cancel that job to take it out of the queue."))
 	default:
-		checks = append(checks, fail("job", "Job", fmt.Sprintf("BitLocker is already being turned on (job %d).", running), "Wait until that job finishes."))
+		checks = append(checks, fail("job", "Job", fmt.Sprintf("%s (job %d).", done, running), "Wait until that job finishes."))
 	}
 	return checks, nil
+}
+
+// bitlockerUnsendable is why a BitLocker job is not sent to the agent that is connected now, or "". A job that waited
+// for an offline device was never checked against its agent, and the device's policy may have stopped storing recovery
+// keys meanwhile.
+func (m *module) bitlockerUnsendable(ctx context.Context, c *agentConn, kind string) (string, error) {
+	if detail, fix := bitlockerAgentRefusal(c, kind); detail != "" {
+		return detail + " " + fix, nil
+	}
+	if kind == bitlockerJobKind {
+		escrow, err := m.escrowAllowed(ctx, c.deviceID)
+		if err != nil {
+			return "", err
+		}
+		if !escrow {
+			return bitlockerEscrowOff + " " + bitlockerEscrowFix, nil
+		}
+	}
+	return "", nil
 }
 
 func firstFailure(checks []readinessCheck) *readinessCheck {
@@ -166,7 +285,7 @@ func firstFailure(checks []readinessCheck) *readinessCheck {
 
 // encryptedByWindows finds the drive when Windows encrypted it already but nothing protects it yet (Windows 11
 // often does this on its own and waits for a protector). A drive with protectors whose protection is off is
-// suspended instead, and the readiness checks stop that case before this is asked.
+// suspended instead, and is resumed before this is asked.
 func encryptedByWindows(volumes []encryptionVolume, mount string) (encryptionVolume, bool) {
 	for _, v := range volumes {
 		if strings.EqualFold(v.MountPoint, mount) && v.Status == "fully_encrypted" && v.Protection != "on" && len(v.Protectors) == 0 {
@@ -190,11 +309,11 @@ func (m *module) storedEncryption(ctx context.Context, deviceID int64) (*encrypt
 	return &doc, nil
 }
 
-// latestBitlockerJob is the newest bitlocker_enable job of a device, or nil.
+// latestBitlockerJob is the newest bitlocker_enable or bitlocker_resume job of a device, or nil.
 func (m *module) latestBitlockerJob(ctx context.Context, deviceID int64) (map[string]any, error) {
-	row, err := m.a.QueryMap(ctx, `select id, status, error, result, payload, created_at, started_at, finished_at,
+	row, err := m.a.QueryMap(ctx, `select id, kind, status, error, result, payload, created_at, started_at, finished_at, expires_at,
 		(select u.name from users u where u.id = j.created_by) as created_by_name
-		from jobs j where device_id = $1 and kind = $2 order by id desc limit 1`, deviceID, bitlockerJobKind)
+		from jobs j where device_id = $1 and kind in ($2, $3) order by id desc limit 1`, deviceID, bitlockerJobKind, bitlockerResumeJob)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -208,46 +327,92 @@ type bitlockerRequest struct {
 	UsedSpaceOnly    *bool
 	HardwareTest     bool
 	// Auto: a configuration asks (agent protocol 16.40), not a technician. What group policy on the device decides then
-	// wins over the choices, instead of being refused.
+	// wins over the choices, instead of being refused. A configuration waits for the device itself, so its job is not
+	// queued for an offline device, and it resumes a suspended drive by its own rules (configurations_bitlocker.go).
 	Auto      bool
 	SourceRef string // the configuration, for an automatic start
 	UserID    int64
 }
 
-// startBitLocker checks that BitLocker can be turned on for the device's Windows drive and queues the job. summary says
-// what was started, for the audit log and the device's activity.
-func (m *module) startBitLocker(ctx context.Context, dev *deviceBrief, in bitlockerRequest) (jobID int64, summary string, err error) {
+// bitlockerStarted is the job startBitLocker queued.
+type bitlockerStarted struct {
+	JobID   int64
+	Kind    string // bitlocker_enable, or bitlocker_resume for a drive whose protection is suspended
+	Summary string // what was started, for the audit log and the device's activity
+	Queued  bool   // the device is offline: the job waits for it
+}
+
+// startBitLocker checks that BitLocker can be turned on for the device's Windows drive and queues the job. For a drive
+// BitLocker is set up on whose protection is suspended, that job resumes it. A technician's job waits for an offline
+// device whose last report passed every check (or showed the drive suspended); the agent checks again when it runs.
+func (m *module) startBitLocker(ctx context.Context, dev *deviceBrief, in bitlockerRequest) (*bitlockerStarted, error) {
 	id := dev.ID
 	doc, err := m.storedEncryption(ctx, id)
 	if err != nil {
-		return 0, "", err
+		return nil, err
 	}
 	ready := doc.Readiness
 	if ready == nil {
-		return 0, "", httpx.Conflict("the device has not reported whether BitLocker can be turned on; update its agent or refresh its inventory")
+		return nil, httpx.Conflict("the device has not reported whether BitLocker can be turned on; update its agent or refresh its inventory")
 	}
 	mount := strings.ToUpper(strings.TrimSpace(in.MountPoint))
 	if mount == "" {
 		mount = ready.MountPoint
 	}
 	if !driveRe.MatchString(mount) {
-		return 0, "", httpx.BadRequest("mount_point must be a drive such as C:")
+		return nil, httpx.BadRequest("mount_point must be a drive such as C:")
 	}
 	if mount != ready.MountPoint {
-		return 0, "", httpx.BadRequest("BitLocker can only be turned on here for the Windows drive (" + ready.MountPoint + ")")
+		return nil, httpx.BadRequest("BitLocker can only be turned on here for the Windows drive (" + ready.MountPoint + ")")
 	}
-	if !ready.Ready {
+	resume := doc.suspended()
+	switch {
+	case resume && in.Auto:
+		return nil, httpx.Conflict("BitLocker protection is suspended on " + mount)
+	case resume:
+	case !ready.Ready:
 		if f := firstFailure(ready.Checks); f != nil {
-			return 0, "", httpx.Conflict("BitLocker cannot be turned on: " + f.Label + ": " + f.Detail)
+			return nil, httpx.Conflict("BitLocker cannot be turned on: " + f.Label + ": " + f.Detail)
 		}
-		return 0, "", httpx.Conflict("BitLocker cannot be turned on for " + mount + " (" + strings.ReplaceAll(ready.State, "_", " ") + ")")
+		return nil, httpx.Conflict("BitLocker cannot be turned on for " + mount + " (" + strings.ReplaceAll(ready.State, "_", " ") + ")")
 	}
-	checks, err := m.bitlockerServerChecks(ctx, id)
+	checks, err := m.bitlockerServerChecks(ctx, id, resume, !in.Auto)
 	if err != nil {
-		return 0, "", err
+		return nil, err
 	}
 	if f := firstFailure(checks); f != nil {
-		return 0, "", httpx.Conflict(f.Detail + " " + f.Fix)
+		return nil, httpx.Conflict(strings.TrimSpace(f.Detail + " " + f.Fix))
+	}
+	started := &bitlockerStarted{Kind: bitlockerJobKind, Queued: !m.hub.online(id)}
+	lead, where := "Started", mount+" on "+dev.Name
+	if started.Queued {
+		lead, where = "Queued", where+" for when it is next online"
+	}
+	// A configuration's job expires soon: the configuration asks again when the device is back.
+	wait := 15 * time.Minute
+	if !in.Auto {
+		wait = bitlockerQueueFor
+	}
+	create := func(spec jobSpec) error {
+		spec.DeviceID, spec.Kind, spec.CreatedBy, spec.ExpiresIn = id, started.Kind, in.UserID, wait
+		if in.Auto {
+			spec.Source, spec.SourceRef = "policy", in.SourceRef
+		}
+		jobID, err := m.createJob(ctx, spec)
+		var pg *pgconn.PgError
+		if errors.As(err, &pg) && pg.Code == "23505" {
+			return httpx.Conflict("BitLocker is already being turned on for this device")
+		}
+		started.JobID = jobID
+		return err
+	}
+	if resume {
+		started.Kind = bitlockerResumeJob
+		started.Summary = lead + " turning suspended BitLocker protection back on for " + where
+		if err := create(jobSpec{Name: "Resume BitLocker (" + mount + ")", Payload: map[string]any{"mount_point": mount}, Timeout: 300}); err != nil {
+			return nil, err
+		}
+		return started, nil
 	}
 
 	method := strings.TrimSpace(in.EncryptionMethod)
@@ -272,52 +437,44 @@ func (m *module) startBitLocker(ctx context.Context, dev *deviceBrief, in bitloc
 			method = nonEmpty(ready.PolicyMethod, "XtsAes128")
 		}
 		if _, ok := bitlockerMethods[method]; !ok {
-			return 0, "", httpx.BadRequest("encryption_method must be XtsAes128, XtsAes256, Aes128, or Aes256")
+			return nil, httpx.BadRequest("encryption_method must be XtsAes128, XtsAes256, Aes128, or Aes256")
 		}
 		if ready.PolicyMethod != "" && method != ready.PolicyMethod {
-			return 0, "", httpx.BadRequest("group policy on the device requires " + bitlockerMethods[ready.PolicyMethod])
+			return nil, httpx.BadRequest("group policy on the device requires " + bitlockerMethods[ready.PolicyMethod])
 		}
 		if ready.PolicyUsedSpaceOnly != nil {
 			usedSpaceOnly = *ready.PolicyUsedSpaceOnly
 		}
 		if in.UsedSpaceOnly != nil {
 			if ready.PolicyUsedSpaceOnly != nil && *in.UsedSpaceOnly != *ready.PolicyUsedSpaceOnly {
-				return 0, "", httpx.BadRequest("group policy on the device decides whether only used space is encrypted")
+				return nil, httpx.BadRequest("group policy on the device decides whether only used space is encrypted")
 			}
 			usedSpaceOnly = *in.UsedSpaceOnly
 		}
 	}
 
-	spec := jobSpec{DeviceID: id, Kind: bitlockerJobKind, Name: "Turn on BitLocker (" + mount + ")",
-		Payload:   map[string]any{"mount_point": mount, "encryption_method": method, "used_space_only": usedSpaceOnly, "hardware_test": in.HardwareTest},
-		CreatedBy: in.UserID, Timeout: 600, ExpiresIn: 15 * time.Minute}
-	if in.Auto {
-		spec.Source, spec.SourceRef = "policy", in.SourceRef
+	if err := create(jobSpec{Name: "Turn on BitLocker (" + mount + ")", Timeout: 600,
+		Payload: map[string]any{"mount_point": mount, "encryption_method": method, "used_space_only": usedSpaceOnly, "hardware_test": in.HardwareTest}}); err != nil {
+		return nil, err
 	}
-	jobID, err = m.createJob(ctx, spec)
-	var pg *pgconn.PgError
-	if errors.As(err, &pg) && pg.Code == "23505" {
-		return 0, "", httpx.Conflict("BitLocker is already being turned on for this device")
-	}
-	if err != nil {
-		return 0, "", err
-	}
+	started.Summary = lead + " turning on BitLocker for " + where
 	if preEncrypted {
-		return jobID, fmt.Sprintf("Started turning on BitLocker for %s on %s (Windows had already encrypted it with %s)", mount, dev.Name,
-			nonEmpty(bitlockerMethods[pre.Method], pre.Method)), nil
+		started.Summary += " (Windows had already encrypted it with " + nonEmpty(bitlockerMethods[pre.Method], pre.Method) + ")"
+		return started, nil
 	}
 	space := "used space only"
 	if !usedSpaceOnly {
 		space = "full drive"
 	}
-	summary = fmt.Sprintf("Started turning on BitLocker for %s on %s (%s, %s)", mount, dev.Name, bitlockerMethods[method], space)
+	started.Summary += " (" + bitlockerMethods[method] + ", " + space + ")"
 	if in.HardwareTest {
-		summary += ", after a hardware test at the next restart"
+		started.Summary += ", after a hardware test at the next restart"
 	}
-	return jobID, summary, nil
+	return started, nil
 }
 
-// POST /rmm/devices/{id}/bitlocker: turn BitLocker on for the Windows drive.
+// POST /rmm/devices/{id}/bitlocker: turn BitLocker on for the Windows drive, or resume it when its protection is
+// suspended. An offline device is queued.
 // Body: { mount_point: "C:", encryption_method: "XtsAes128", used_space_only: true, hardware_test: false }.
 func (m *module) enableBitLocker(w http.ResponseWriter, r *http.Request) error {
 	id, err := httpx.ID(r, "id")
@@ -339,15 +496,19 @@ func (m *module) enableBitLocker(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	uid := auth.From(ctx).ID
-	jobID, summary, err := m.startBitLocker(ctx, dev, bitlockerRequest{MountPoint: in.MountPoint, EncryptionMethod: in.EncryptionMethod,
+	started, err := m.startBitLocker(ctx, dev, bitlockerRequest{MountPoint: in.MountPoint, EncryptionMethod: in.EncryptionMethod,
 		UsedSpaceOnly: in.UsedSpaceOnly, HardwareTest: in.HardwareTest, UserID: uid})
 	if err != nil {
 		return err
 	}
-	m.a.Audit(r, "bitlocker_enable", "device", id, dev.ClientID, summary)
-	m.a.LogActivity(ctx, app.Activity{ClientID: dev.ClientID, DeviceID: id, UserID: uid, Kind: "device.bitlocker_enable",
-		Severity: "info", Message: summary, Data: map[string]any{"job_id": jobID}})
-	httpx.JSON(w, http.StatusCreated, map[string]any{"job_id": jobID, "online": m.hub.online(id)})
+	action := "enable"
+	if started.Kind == bitlockerResumeJob {
+		action = "resume"
+	}
+	m.a.Audit(r, "bitlocker_"+action, "device", id, dev.ClientID, started.Summary)
+	m.a.LogActivity(ctx, app.Activity{ClientID: dev.ClientID, DeviceID: id, UserID: uid, Kind: "device.bitlocker_" + action,
+		Severity: "info", Message: started.Summary, Data: map[string]any{"job_id": started.JobID}})
+	httpx.JSON(w, http.StatusCreated, map[string]any{"job_id": started.JobID, "online": !started.Queued, "action": action})
 	return nil
 }
 

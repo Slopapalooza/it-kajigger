@@ -1114,14 +1114,15 @@ const supportSessionRow = (s: (typeof supportSessions)[number]) => {
 
 /**
  * Desktops and laptops have BitLocker on, except: the old Windows 10 desktop SRA-WS-103 and the offline BWL-WS-102 (both
- * ready to turn on), HVD-LT-201 (Windows encrypted it but has not protected it yet, also ready), and BWL-LT-201 (being
- * encrypted). Servers are virtual machines without a TPM, so BitLocker cannot be turned on there.
+ * ready to turn on; the offline one's request would wait in the queue), HVD-LT-201 (Windows encrypted it but has not
+ * protected it yet, also ready), BWL-LT-201 (being encrypted), and BWL-LT-202 (protection suspended by an update that
+ * waits for a restart). Servers are virtual machines without a TPM, so BitLocker cannot be turned on there.
  */
-type BitLockerState = "protected" | "ready" | "waiting" | "encrypting" | "no_tpm" | "tpm_off" | "secure_boot_off";
+type BitLockerState = "protected" | "ready" | "waiting" | "suspended" | "encrypting" | "no_tpm" | "tpm_off" | "secure_boot_off";
 // The servers have no TPM; two workstations wait on a firmware setting, so the Not ready view has workstations too.
 export const bitlockerState = (d: DemoDevice): BitLockerState =>
   isServer(d) ? "no_tpm" : d === SRA_WS103 || d === BWL_WS102 ? "ready" : d === HVD_LT201 ? "waiting" : d === BWL_LT201 ? "encrypting"
-    : d === SRA_WS101 ? "tpm_off" : d === HVD_WS102 ? "secure_boot_off" : "protected";
+    : d === BWL_LT202 ? "suspended" : d === SRA_WS101 ? "tpm_off" : d === HVD_WS102 ? "secure_boot_off" : "protected";
 const encrypted = (d: DemoDevice) => bitlockerState(d) === "protected";
 type KeyRow = {
   id: number; device_id: number | null; client_id: number; device_name: string; serial: string | null; mount_point: string; volume_label: string | null;
@@ -1129,8 +1130,9 @@ type KeyRow = {
 };
 const keyId = (seed: string) => guid(`protector:${seed}`).toUpperCase();
 const recoveryKeys: KeyRow[] = [];
-// The drive being encrypted has its key stored already: the agent sends it before encryption starts.
-for (const d of devices.filter((x) => encrypted(x) || bitlockerState(x) === "encrypting")) {
+// The drive being encrypted has its key stored already: the agent sends it before encryption starts. The suspended
+// drive keeps the key it had.
+for (const d of devices.filter((x) => encrypted(x) || bitlockerState(x) === "encrypting" || bitlockerState(x) === "suspended")) {
   recoveryKeys.push({
     id: 700 + d.id, device_id: d.id, client_id: d.client_id, device_name: d.hostname, serial: d.serial, mount_point: "C:", volume_label: "Windows", volume_type: "os",
     protector_id: keyId(`${d.id}:C`), active: true, first_seen_at: daysAgo(100 - d.id), last_seen_at: d.online ? hoursAgo(2 + (d.id % 5)) : daysAgo(1),
@@ -1180,13 +1182,27 @@ function encryption(d: DemoDevice) {
       server_checks: [], can_enable: false, enable_job: null,
     };
   }
-  // As this server answers: the agent line, recovery key storage, and a job line only while one runs.
-  const serverChecks = [
-    d.online
-      ? check("agent", "Agent", "pass", "Online, and able to turn BitLocker on.")
-      : check("agent", "Agent", "fail", "The device is offline.", "Turn BitLocker on while the device is online, so its recovery key can be stored here right away."),
-    check("escrow", "Recovery key storage", "pass", "The device's policy stores recovery keys here."),
-  ];
+  // As this server answers: the agent line (an offline device's request waits in the queue), recovery key storage, and
+  // a job line only while one waits or runs.
+  const agentCheck = (able: string) => (d.online
+    ? check("agent", "Agent", "pass", `Online, and able to ${able}.`)
+    : check("agent", "Agent", "info", "The device is offline. The request waits in the queue for up to 30 days and starts when the device is next online."));
+  if (state === "suspended") {
+    // BitLocker is set up, but its protection is off: the server shows the drive as suspended, with what bears on resuming it.
+    return {
+      ...base,
+      volumes: [{ ...volume, status: "fully_encrypted", percent: 100, method: "XtsAes128", protectors: ["tpm", "recovery_password"], recovery_key_ids: active.map((k) => k.protector_id) }],
+      readiness: {
+        mount_point: "C:", state: "suspended", ready: false, checks: [
+          check("os_volume", "Windows drive", "warn", "BitLocker is set up on C:, but its protection is suspended: the drive's key can be read from the disk.", "Resume protection. Nothing is encrypted again."),
+          check("pending_restart", "Pending restart", "warn", "Windows has a restart pending (updates or servicing).", "Restart the device before resuming: an update that waits for the restart may be what suspended BitLocker."),
+        ],
+      },
+      server_checks: [agentCheck("resume BitLocker"), check("escrow", "Recovery key storage", "pass", "A recovery key for the drive is stored here.")],
+      can_enable: true, enable_job: null,
+    };
+  }
+  const serverChecks = [agentCheck("turn BitLocker on"), check("escrow", "Recovery key storage", "pass", "The device's policy stores recovery keys here.")];
   if (state === "no_tpm" || state === "tpm_off" || state === "secure_boot_off") {
     const tpm = state === "no_tpm"
       ? check("tpm", "TPM", "fail", "No TPM was found.", "Add a virtual TPM to the virtual machine (it needs to be a generation 2 machine with Secure Boot), then refresh the inventory.")
@@ -1235,7 +1251,7 @@ function encryption(d: DemoDevice) {
           : check("pending_restart", "Pending restart", "pass", "None."),
       ],
     },
-    server_checks: serverChecks, can_enable: d.online, enable_job: null,
+    server_checks: serverChecks, can_enable: true, enable_job: null,
   };
 }
 
@@ -1245,11 +1261,11 @@ function bitlockerRow(d: DemoDevice) {
   return {
     id: d.id, name: d.hostname, client_id: d.client_id, client_name: clients.find((c) => c.id === d.client_id)?.name ?? null, online: d.online,
     os_name: d.os_name, agent_version: d.agent_version, reported_at: e.reported_at, readiness: e.readiness, volume: e.volumes[0] ?? null,
-    encrypted_by_windows: bitlockerState(d) === "waiting" ? "XtsAes128" : null, server_checks: e.server_checks.filter((c) => c.status === "fail"),
+    encrypted_by_windows: bitlockerState(d) === "waiting" ? "XtsAes128" : null, server_checks: e.server_checks.filter((c) => c.status !== "pass"),
     can_enable: e.can_enable, enable_job: null,
   };
 }
-const bitlockerViews: Record<string, string[]> = { ready: ["ready"], blocked: ["blocked"], in_progress: ["in_progress", "pending_restart"] };
+const bitlockerViews: Record<string, string[]> = { ready: ["ready", "suspended"], blocked: ["blocked"], in_progress: ["in_progress", "pending_restart"] };
 
 // ---------------------------------------------------------------- backups
 
@@ -2377,7 +2393,7 @@ export function register() {
       && (!reason.length || encryption(d).readiness.checks.some((ch) => ch.status === "fail" && reason.includes(ch.id)));
   };
   const bitlockerCounts = (ds: DemoDevice[]) => {
-    const out: Record<string, number> = { ready: 0, blocked: 0, protected: 0, in_progress: 0, pending_restart: 0 };
+    const out: Record<string, number> = { ready: 0, suspended: 0, blocked: 0, protected: 0, in_progress: 0, pending_restart: 0 };
     for (const d of ds) out[encryption(d).readiness.state]! += 1;
     return out;
   };
