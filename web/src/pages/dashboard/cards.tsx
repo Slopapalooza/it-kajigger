@@ -214,7 +214,7 @@ function ClientDetails({ scope }: CardContext) {
         [label(Mail, "Email"), client.email && <a className="text-brand-700 hover:underline" href={`mailto:${client.email}`}>{client.email}</a>],
         [label(Globe, "Website"), client.website && (
           <a className="inline-flex items-center gap-1 text-brand-700 hover:underline" href={/^https?:\/\//.test(client.website) ? client.website : `https://${client.website}`} target="_blank" rel="noreferrer">
-            {client.website}<ExternalLink className="size-3" />
+            <span className="min-w-0 wrap-anywhere">{client.website}</span><ExternalLink className="size-3 shrink-0" />
           </a>
         )],
         [label(MapPin, "Address"), address],
