@@ -77,10 +77,10 @@ fn reg_type(ty: u32) -> RegType {
     }
 }
 
-fn from_data(d: &RegData) -> RegValue {
+fn from_data(d: &RegData) -> RegValue<'static> {
     match d {
         RegData::Dword(n) => RegValue {
-            bytes: n.to_le_bytes().to_vec(),
+            bytes: n.to_le_bytes().to_vec().into(),
             vtype: REG_DWORD,
         },
         RegData::Sz(s) => {
@@ -88,12 +88,16 @@ fn from_data(d: &RegData) -> RegValue {
             for u in s.encode_utf16().chain(std::iter::once(0)) {
                 bytes.extend_from_slice(&u.to_le_bytes());
             }
-            RegValue { bytes, vtype: REG_SZ }
+            RegValue {
+                bytes: bytes.into(),
+                vtype: REG_SZ,
+            }
         }
         RegData::Raw { ty, hex } => RegValue {
             bytes: (0..hex.len() / 2)
                 .filter_map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok())
-                .collect(),
+                .collect::<Vec<u8>>()
+                .into(),
             vtype: reg_type(*ty),
         },
     }
