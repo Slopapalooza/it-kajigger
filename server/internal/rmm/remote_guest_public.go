@@ -194,7 +194,10 @@ func (m *module) guestAPI(h guestHandler) http.HandlerFunc {
 			return guestError(http.StatusUnsupportedMediaType, "bad_request", "The request must be JSON.")
 		}
 		body, err := io.ReadAll(io.LimitReader(r.Body, guestBodyLimit+1))
-		if err != nil || len(body) > guestBodyLimit {
+		if err != nil {
+			return httpx.BodyError(err, "The request could not be read.")
+		}
+		if len(body) > guestBodyLimit {
 			return guestError(http.StatusRequestEntityTooLarge, "bad_request", "The request is too large.")
 		}
 		var in struct {

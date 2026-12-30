@@ -495,7 +495,7 @@ func soap(t *testing.T, m *module, method, inner string) string {
 	body := `<?xml version="1.0" encoding="utf-8"?><soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body>` +
 		`<` + method + ` xmlns="http://developer.intuit.com/">` + inner + `</` + method + `></soap:Body></soap:Envelope>`
 	rec := httptest.NewRecorder()
-	m.qbwc(rec, httptest.NewRequest("POST", "/public/accounting/qbwc", strings.NewReader(body)))
+	httpx.GuardBodies(http.HandlerFunc(m.qbwc)).ServeHTTP(rec, httptest.NewRequest("POST", "/public/accounting/qbwc", strings.NewReader(body))) // as the server does
 	if rec.Code != 200 {
 		t.Fatalf("%s: %d %s", method, rec.Code, rec.Body.String())
 	}
@@ -554,7 +554,8 @@ func TestWebConnectorSession(t *testing.T) {
 	}
 	receive := func(resp string) string {
 		var b strings.Builder
-		_ = xml.EscapeText(&b, []byte(`<?xml version="1.0" ?><QBXML><QBXMLMsgsRs>`+resp+`</QBXMLMsgsRs></QBXML>`))
+		// Larger than a call without a running session's ticket may be.
+		_ = xml.EscapeText(&b, []byte(`<?xml version="1.0" ?><QBXML><QBXMLMsgsRs>`+resp+strings.Repeat(" ", 2*qbwcMaxSmall)+`</QBXMLMsgsRs></QBXML>`))
 		return soap(t, m, "receiveResponseXML", `<ticket>`+ticket+`</ticket><response>`+b.String()+`</response><hresult></hresult><message></message>`)
 	}
 	expect := func(req, contains string) {

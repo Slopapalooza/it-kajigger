@@ -59,7 +59,7 @@ func newEnrollFixture(t *testing.T) *enrollFixture {
 	r.Get("/whoami", httpx.H(m.agentWhoami))
 	r.Post("/tickets", httpx.H(m.agentTicket))
 	r.Get("/library/{version}", httpx.H(m.agentLibraryDownload))
-	f.srv = httptest.NewServer(r)
+	f.srv = httptest.NewServer(httpx.GuardBodies(r)) // as the server does
 	t.Cleanup(func() {
 		f.srv.Close()
 		_, _ = m.a.DB.Exec(context.Background(), `delete from users where id = $1`, f.userID)

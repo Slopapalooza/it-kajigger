@@ -17,7 +17,8 @@ Service desk and documentation endpoints. Source: `server/internal/psa`.
 | 403 | Missing CSRF header, read-only role on a write, or admin/author-only action |
 | 404 | Record (or sub-record) does not exist |
 | 409 | State conflict: closed ticket, archived secret, duplicate, record still referenced |
-| 413 | Upload larger than 50 MiB |
+| 408 | A request without a sign-in took longer than 10 seconds to arrive |
+| 413 | Upload larger than 50 MiB, or a request without a sign-in larger than 64 KiB |
 | 502 | `POST /certificates/fetch` could not reach the host |
 
 - Lists return `{ "items": [...], "total": n }` and accept `q`, `limit` (default 100, max 1000), `offset`, and

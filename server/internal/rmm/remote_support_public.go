@@ -375,7 +375,10 @@ func (m *module) supportAppAPI(withSecret bool, h supportAppHandler) http.Handle
 			return guestError(http.StatusUnsupportedMediaType, "bad_request", "The request must be JSON.")
 		}
 		body, err := io.ReadAll(io.LimitReader(r.Body, supportBodyLimit+1))
-		if err != nil || len(body) > supportBodyLimit {
+		if err != nil {
+			return httpx.BodyError(err, "The request could not be read.")
+		}
+		if len(body) > supportBodyLimit {
 			return guestError(http.StatusRequestEntityTooLarge, "bad_request", "The request is too large.")
 		}
 		var in supportAppInput

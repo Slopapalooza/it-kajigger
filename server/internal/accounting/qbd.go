@@ -139,7 +139,16 @@ func (m *module) qbwc(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	body, err := readQBWC(r.Body, sessions.live)
+	// readQBWC has size limits of its own. The deadline goes once the call names a running session: a company file's
+	// whole catalog can take minutes over a slow line.
+	httpx.BodyLimit(r, httpx.NoBodyLimit, qbwcOpenTime)
+	body, err := readQBWC(r.Body, func(ticket string) bool {
+		if !sessions.live(ticket) {
+			return false
+		}
+		httpx.TrustBody(r)
+		return true
+	})
 	switch {
 	case errors.Is(err, errQBWCTooLarge):
 		http.Error(w, "request too large", http.StatusRequestEntityTooLarge)
@@ -208,6 +217,7 @@ func (m *module) qbwc(w http.ResponseWriter, r *http.Request) {
 const (
 	qbwcMaxSmall = 64 << 10
 	qbwcMaxLarge = 32 << 20
+	qbwcOpenTime = 10 * time.Second // for all of a call without such a ticket
 )
 
 var errQBWCTooLarge = errors.New("request too large")

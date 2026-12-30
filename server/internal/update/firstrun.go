@@ -270,6 +270,7 @@ func (m *module) putUploadPiece(w http.ResponseWriter, r *http.Request) error {
 	if err != nil || offset < 0 {
 		return httpx.BadRequest("offset must be a number of bytes")
 	}
+	httpx.TrustBody(r) // the caller has the setup code (requireSetupCode)
 	got, err := m.uploads().put(chi.URLParam(r, "id"), offset, http.MaxBytesReader(w, r.Body, uploadChunkMax))
 	if err != nil {
 		return err

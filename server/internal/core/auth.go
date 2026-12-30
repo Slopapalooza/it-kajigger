@@ -332,11 +332,16 @@ func (m *module) setup(w http.ResponseWriter, r *http.Request) error {
 // POST /auth/login
 func (m *module) login(w http.ResponseWriter, r *http.Request) error {
 	var in struct{ Email, Password, Code string }
+	invalidCred := &httpx.Error{Status: http.StatusUnauthorized, Message: "incorrect email or password", Code: "invalid_credentials"}
+	tooMany := &httpx.Error{Status: http.StatusTooManyRequests, Message: "too many failed sign-in attempts; try again in a few minutes"}
+	arrived, allowed := limiter.reading(httpx.ClientIP(r))
+	if !allowed {
+		return tooMany
+	}
 	if err := httpx.Decode(r, &in); err != nil {
 		return err
 	}
-	invalidCred := &httpx.Error{Status: http.StatusUnauthorized, Message: "incorrect email or password", Code: "invalid_credentials"}
-	tooMany := &httpx.Error{Status: http.StatusTooManyRequests, Message: "too many failed sign-in attempts; try again in a few minutes"}
+	arrived()
 	if len(strings.TrimSpace(in.Email)) > maxEmailLen {
 		return invalidCred // no account has such an address; nothing about it is kept
 	}

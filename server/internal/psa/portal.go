@@ -144,6 +144,7 @@ func (m *module) requirePortal(next http.Handler) http.Handler {
 			httpx.Fail(w, r, httpx.Forbidden("the portal is not open"))
 			return
 		}
+		httpx.TrustBody(r)
 		next.ServeHTTP(w, r)
 	})
 }
@@ -249,19 +250,23 @@ func (m *module) portalLinkAllowed(ctx context.Context, contactID int64) (bool, 
 // POST /portal/auth/request {email}: emails a sign-in link to a contact with portal access. The answer is the same
 // whether or not the address is known.
 func (m *module) portalRequestLink(w http.ResponseWriter, r *http.Request) error {
+	if !loadPortalSettings(r.Context(), m).Enabled {
+		return httpx.Forbidden("the portal is not open")
+	}
+	tooMany := &httpx.Error{Status: http.StatusTooManyRequests, Message: "too many requests; try again in a few minutes"}
+	if portalThrottled("ip|"+httpx.ClientIP(r), 10, 15*time.Minute) { // before the body is read
+		return tooMany
+	}
 	var in struct{ Email string }
 	if err := httpx.Decode(r, &in); err != nil {
 		return err
-	}
-	if !loadPortalSettings(r.Context(), m).Enabled {
-		return httpx.Forbidden("the portal is not open")
 	}
 	email := strings.ToLower(strings.TrimSpace(in.Email))
 	if len(email) > portalMaxEmailLen || !validEmail(email) {
 		return httpx.BadRequest("enter your email address")
 	}
-	if portalThrottled("link|"+email, 3, 15*time.Minute) || portalThrottled("ip|"+httpx.ClientIP(r), 10, 15*time.Minute) {
-		return &httpx.Error{Status: http.StatusTooManyRequests, Message: "too many requests; try again in a few minutes"}
+	if portalThrottled("link|"+email, 3, 15*time.Minute) {
+		return tooMany
 	}
 	var contactID int64
 	err := m.a.DB.QueryRow(r.Context(), `select k.id from contacts k join clients c on c.id = k.client_id
@@ -391,24 +396,28 @@ func (m *module) portalUseToken(w http.ResponseWriter, r *http.Request) error {
 
 // POST /portal/auth/password {email, password}
 func (m *module) portalPasswordLogin(w http.ResponseWriter, r *http.Request) error {
+	if !loadPortalSettings(r.Context(), m).Enabled {
+		return httpx.Forbidden("the portal is not open")
+	}
+	ip := httpx.ClientIP(r)
+	tooMany := &httpx.Error{Status: http.StatusTooManyRequests, Message: "too many failed sign-in attempts; try again in a few minutes"}
+	// Per IP across addresses (one caller trying many addresses), before the body is read.
+	if portalThrottled("pwip|"+ip, 60, 10*time.Minute) {
+		return tooMany
+	}
 	var in struct{ Email, Password string }
 	if err := httpx.Decode(r, &in); err != nil {
 		return err
-	}
-	if !loadPortalSettings(r.Context(), m).Enabled {
-		return httpx.Forbidden("the portal is not open")
 	}
 	bad := &httpx.Error{Status: http.StatusUnauthorized, Code: "invalid_credentials", Message: "incorrect email or password"}
 	email := strings.ToLower(strings.TrimSpace(in.Email))
 	if len(email) > portalMaxEmailLen || !strings.Contains(email, "@") {
 		return bad // no contact has such an address
 	}
-	ip := httpx.ClientIP(r)
-	// Per address and IP, per address from anywhere (an attacker rotating IPs), and per IP across addresses (one
-	// caller trying many addresses). A blocked address can still sign in with an emailed link.
-	if portalThrottled("pw|"+ip+"|"+email, 6, 10*time.Minute) || portalThrottled("pwacct|"+email, 20, time.Hour) ||
-		portalThrottled("pwip|"+ip, 60, 10*time.Minute) {
-		return &httpx.Error{Status: http.StatusTooManyRequests, Message: "too many failed sign-in attempts; try again in a few minutes"}
+	// Per address and IP, and per address from anywhere (an attacker rotating IPs). A blocked address can still sign in
+	// with an emailed link.
+	if portalThrottled("pw|"+ip+"|"+email, 6, 10*time.Minute) || portalThrottled("pwacct|"+email, 20, time.Hour) {
+		return tooMany
 	}
 	var id int64
 	var hash *string

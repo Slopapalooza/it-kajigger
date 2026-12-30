@@ -265,6 +265,9 @@ func (l *hookLimiter) allow(id int64, now time.Time) bool {
 	return true
 }
 
+// backupHookTime is how long a backup result may take to arrive.
+const backupHookTime = 30 * time.Second
+
 // POST (or GET, PUT) /api/v1/public/backup-hooks/{token}: a backup result for the monitor the token belongs to.
 func (m *module) backupWebhook(w http.ResponseWriter, r *http.Request) error {
 	token := chi.URLParam(r, "token")
@@ -290,9 +293,10 @@ func (m *module) backupWebhook(w http.ResponseWriter, r *http.Request) error {
 	if !backupHookLimit.allow(mon.ID, time.Now()) {
 		return &httpx.Error{Status: http.StatusTooManyRequests, Message: "too many results for this monitor; try again in a minute"}
 	}
+	httpx.BodyLimit(r, httpx.NoBodyLimit, backupHookTime) // the token is a monitor's; what is past 256 KiB is not read
 	body, err := io.ReadAll(io.LimitReader(r.Body, 256<<10))
 	if err != nil {
-		return httpx.BadRequest("could not read the body")
+		return httpx.BodyError(err, "could not read the body")
 	}
 	input := webhookInput(r.Header.Get("Content-Type"), body, r.URL.Query())
 	out := mon.ruleSet("webhook").evaluate(input)
