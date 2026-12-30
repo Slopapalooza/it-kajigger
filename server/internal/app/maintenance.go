@@ -35,6 +35,7 @@ type Maintenance struct {
 	active atomic.Bool
 	subs   []func(active bool)
 	ended  time.Time // when maintenance last ended on this server
+	work   int       // pieces of work Begin let in that have not ended
 }
 
 const maintenanceKey = "maintenance"
@@ -85,6 +86,64 @@ func (m *Maintenance) OnChange(fn func(active bool)) {
 	m.mu.Lock()
 	m.subs = append(m.subs, fn)
 	m.mu.Unlock()
+}
+
+// Begin counts a piece of work that Settle waits for: a request that changes something, or background work that
+// writes or removes files in the data folder. The caller calls done when the work has ended. In maintenance mode the
+// work must not start: Begin counts nothing and returns the active window. Safe on a nil receiver.
+func (m *Maintenance) Begin() (done func(), on *MaintenanceInfo) {
+	if m == nil {
+		return func() {}, nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.cur != nil && time.Now().Before(m.cur.EndsAt) {
+		c := *m.cur
+		return func() {}, &c
+	}
+	m.work++
+	return sync.OnceFunc(func() {
+		m.mu.Lock()
+		m.work--
+		m.mu.Unlock()
+	}), nil
+}
+
+// BeginAfter is Begin for work that is not tried again by itself: it first waits for maintenance mode to end. It
+// fails only when ctx ends.
+func (m *Maintenance) BeginAfter(ctx context.Context) (done func(), err error) {
+	for {
+		done, on := m.Begin()
+		if on == nil {
+			return done, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+// Settle waits until all work Begin let in on this server has ended. Called in maintenance mode, which lets no new
+// work in, it returns when nothing changes the data folder anymore. It fails only when ctx ends first.
+func (m *Maintenance) Settle(ctx context.Context) error {
+	if m == nil {
+		return nil
+	}
+	for {
+		m.mu.RLock()
+		n := m.work
+		m.mu.RUnlock()
+		if n == 0 {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
 }
 
 func (m *Maintenance) set(info *MaintenanceInfo) {

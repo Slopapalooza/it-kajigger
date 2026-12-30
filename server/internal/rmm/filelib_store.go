@@ -357,6 +357,11 @@ func (m *module) dropBlobIfUnusedLocked(ctx context.Context, sum string) {
 
 // pruneLibraryUploads deletes uploads nobody added to for a day, and stray files in the upload folder.
 func (m *module) pruneLibraryUploads(ctx context.Context) {
+	done, on := m.a.Maint.Begin()
+	if on != nil {
+		return // the files may be going into a backup; the next pass deletes them
+	}
+	defer done()
 	rows, err := m.a.DB.Query(ctx, `delete from library_uploads where updated_at < now() - interval '24 hours' returning id::text`)
 	if err != nil {
 		return

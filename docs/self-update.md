@@ -167,6 +167,9 @@ Update button; update by hand (section 9).
   rollback. Device offline alerts count from the end of maintenance, so the reconnect delay raises no alerts.
 - Background workers (schedules, alerts, ticket email, SLA checks, billing, accounting sync, agent update
   rollouts, backup monitors, the release check) skip their passes. SNMP traps received meanwhile are dropped.
+- Work that writes to the data folder does not start in maintenance mode: publishing the bundled Windows builds
+  (section 8) and signing ITKJ Remote Support again wait for its end. Work already running (a build being signed, an
+  upload) goes on, and an update waits for it (section 7).
 - Everyone sees a banner with the reason and the latest end time, also on the sign-in page.
 - By hand: Administration > Server updates > Maintenance mode, with a reason and a duration (15 min to 8 h). Started
   while an update or restore is being prepared, it cancels that run before it changes anything (the run would
@@ -208,7 +211,8 @@ do not list, so a downgraded updater never prunes them.
 **Without maintenance mode.** Scheduled and manual backups run while everyone keeps working. `pg_dump` reads the
 database in one snapshot, so the dump is consistent. The data folder is archived after the dump, so it can hold files
 newer than the dump; a file removed while it is archived is left out, and one changed while it is copied is noted.
-The backup's warnings and its job log name them. Update backups run in maintenance mode and fail on any change instead.
+The backup's warnings and its job log name them. Update backups run in maintenance mode, after the work that was
+changing files has ended, and fail on any change instead.
 An agent build replaced or a file library version deleted between the dump and the archive is listed in the dump but
 missing from the archive: after a restore of such a backup, the server lists those files once in the activity feed, so
 they can be uploaded or deleted again.
@@ -343,7 +347,7 @@ backup from a newer version is refused.
 |---|---|---|
 | 1. Administrator clicks Update now; the server verifies the manifest again, checks the updater heartbeat, records the run, audits it, writes `request.json` (prepare). | server | up |
 | 2. Verify the signature with the updater's own key, newer than `.env`, `min_from`; free space; pull both images by digest. | updater | up |
-| 3. Seeing `prepared`, the server turns maintenance mode on, waits a few seconds for requests in flight, writes `request.json` (install). | server | read-only |
+| 3. Seeing `prepared`, the server turns maintenance mode on, waits a few seconds for agent sessions to close and up to 5 minutes for changes still being made (requests in flight, a build being signed, a mailbox being read), and writes `request.json` (install). Changes that take longer end the run with nothing changed. | server | read-only |
 | 4. Backup (section 6). A failed backup ends the run with nothing changed. | updater | read-only |
 | 5. `KAJIGGER_IMAGE` in `.env` set to the new image, `docker compose up -d --no-deps kajigger`. The new server starts in maintenance mode, runs its migrations, writes `server.json`. | updater | restarting |
 | 6. Health: `server.json` shows the new version with migrations done, `/healthz` answers, and the container stays up for 30 s without restarting. Timeout 10 min. | updater | read-only |
@@ -376,7 +380,7 @@ log, and history as an update, and the same steps in the updater (`restore.go`):
 |---|---|---|
 | 1. The server checks the updater (it must report `restores`), records the run, audits it, and writes `request.json` (phase `restore`) with the backup's name and how the run the backup was taken during ended (`closes`). | server | up |
 | 2. Check the backup: a name in the updater's own folder, `backup.json` with an image from the repository the deployment's own image comes from, pinned by digest, every file against its SHA-256. Free space for a fresh backup. The backup's image on the host, downloaded by its recorded reference if not. An imported backup (unpacked from an archive) runs on the deployment's own image instead. | updater | up |
-| 3. Seeing `prepared`, the server turns maintenance mode on and writes `request.json` (install). | server | read-only |
+| 3. Seeing `prepared`, the server turns maintenance mode on, waits as for an update, and writes `request.json` (install). | server | read-only |
 | 4. A fresh backup of the server as it is (kind `restore`, kept like update backups), so the restore can be undone. | updater | read-only |
 | 5. Stop the server, drop and restore the database, restore the data folder, write `restored.json`, set `KAJIGGER_IMAGE` to the backup's image, start it. | updater | restarting |
 | 6. Health check as for an update, for the backup's version. | updater | read-only or up |
@@ -461,7 +465,8 @@ digest, so its signature covers the builds too.
 When the server starts, it publishes each bundled build it has not published before (`server/internal/rmm/bundle.go`):
 it checks the file against `bundle.json`, then stores it exactly like an upload (same checks, signed with this
 server's code-signing certificate, audited in the System's name). A bundled build an administrator deletes stays
-deleted. Failures go to the activity feed and the audit log and are tried again at the next start.
+deleted. Failures go to the activity feed and the audit log and are tried again at the next start. A server that starts
+in maintenance mode, as after an update, publishes its builds when maintenance mode ends.
 
 Publishing never starts an agent rollout: a new agent build is used for new installs, pinned policies, and "Update
 now", and an administrator starts the rollout under Agent updates. The admin access module and the ITKJ Remote module
@@ -521,7 +526,9 @@ the master key as typed. `internal/app` tests the setup code and the record of a
 and the integration test `internal/update/firstrun_integration_test.go` every request of the first-run page on a new
 server, one updated from an older version, one whose accounts are gone, and one where only the database or only the
 update volume is new. `internal/updater/administrators_integration_test.go` checks which accounts count as active
-administrators. `internal/backuparchive` tests the archive (every chunk
+administrators. `internal/update/settle_integration_test.go` checks that an install waits for work that still changes
+files, and `internal/rmm/bundle_integration_test.go` that the data folder stays as it is once maintenance mode has begun
+while the bundled builds are being signed. `internal/backuparchive` tests the archive (every chunk
 boundary, wrong key, cut-short, changed, and extra bytes, files that do not match `backup.json`), and
 `internal/offsite` the targets against an in-process S3-compatible bucket that checks every signature (path and host
 addressing, multipart with a retried part and an aborted upload, paging, refusals) and an in-process SSH server
