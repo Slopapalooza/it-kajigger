@@ -31,14 +31,21 @@ export default function SystemBanners() {
   );
 }
 
-/** The demo build (docs/demo.md): says what this is, so nobody mistakes the sample data for a real company's. */
+const OPENSSF = "https://www.bestpractices.dev/projects/19083";
+
+/** The demo build (docs/demo.md): says what this is, so nobody mistakes the sample data for a real company's, and
+ * shows the project's OpenSSF badges. Their images come from bestpractices.dev, so they always show the current level. */
 function DemoBanner() {
   return (
-    <div role="note" className="flex shrink-0 items-center gap-2 border-b border-brand-200 bg-brand-50 px-4 py-1.5 text-[13px] text-brand-900 print:hidden">
+    <div role="note" className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-brand-200 bg-brand-50 px-4 py-1.5 text-[13px] text-brand-900 print:hidden">
       <FlaskConical className="size-4 shrink-0" />
       <span className="min-w-0 flex-1">
         <strong className="font-semibold">Demo:</strong> all data is fictional and runs in your browser.
         <span className="max-sm:hidden"> Changes last until you reload; remote control, scripts, payments, and email don't work here.</span>
+      </span>
+      <span className="flex shrink-0 items-center gap-2 max-xl:order-last max-xl:basis-full sm:max-xl:pl-7">
+        <a href={OPENSSF} target="_blank" rel="noreferrer"><img src={`${OPENSSF}/badge`} alt="OpenSSF Best Practices badge" referrerPolicy="no-referrer" className="h-4" /></a>
+        <a href={`${OPENSSF}/baseline-1`} target="_blank" rel="noreferrer"><img src={`${OPENSSF}/baseline`} alt="OpenSSF Baseline badge" referrerPolicy="no-referrer" className="h-4" /></a>
       </span>
       <a href="https://github.com/Slopapalooza/it-kajigger" target="_blank" rel="noreferrer" className="shrink-0 font-semibold underline-offset-2 hover:underline">Get IT-Kajigger</a>
     </div>
