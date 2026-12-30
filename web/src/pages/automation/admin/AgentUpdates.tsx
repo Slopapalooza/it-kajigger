@@ -38,7 +38,8 @@ const spreadStyle: Record<SpreadKind, { bar: string; label: string | null; tone:
   unpublished: { bar: "bg-ink-300", label: "No build published for this platform", tone: "gray" },
 };
 
-function VersionSpread({ versions, releases, devices }: { versions: VersionCount[]; releases: AgentRelease[]; devices: number }) {
+function VersionSpread({ versions, releases, devices, onOpen }: { versions: VersionCount[]; releases: AgentRelease[]; devices: number; onOpen: (o: Opened) => void }) {
+  const scope = useScope();
   const rows = useMemo(() => {
     const newest = new Map<string, string>();
     for (const r of releases) {
@@ -72,6 +73,7 @@ function VersionSpread({ versions, releases, devices }: { versions: VersionCount
               <>
                 <AlertTriangle className="size-4 text-amber-500" />
                 <span className="font-medium text-ink-900">{behind.toLocaleString()} of {plural(total, "device")} {behind === 1 ? "is" : "are"} not on the newest build.</span>
+                <Button size="sm" onClick={() => onOpen("behind")}>{scope.client ? `Show those of ${scope.client.name}` : behind === 1 ? "Show the device" : `Show the ${behind.toLocaleString()} devices`}</Button>
               </>
             ) : (
               <>
@@ -83,23 +85,31 @@ function VersionSpread({ versions, releases, devices }: { versions: VersionCount
           <div className="flex h-2.5 gap-0.5 overflow-hidden rounded-full" role="img" aria-label="Share of devices on each agent version">
             {rows.map((r) => (
               <Tooltip key={`${r.version}/${r.os}`} content={`${r.name}${r.platform ? ` (${r.platform})` : ""}: ${plural(r.devices, "device")}`}>
-                <div className={spreadStyle[r.kind].bar} style={{ width: `${(r.devices / total) * 100}%`, minWidth: 4 }} />
+                {/* For the mouse only: the list below has the same rows as buttons. */}
+                <div className={cx("cursor-pointer", spreadStyle[r.kind].bar)} style={{ width: `${(r.devices / total) * 100}%`, minWidth: 4 }} onClick={() => onOpen({ version: r.version, os: r.os })} />
               </Tooltip>
             ))}
           </div>
-          <ul className="mt-3 grid gap-x-8 gap-y-1.5 sm:grid-cols-2 xl:grid-cols-3">
+          <ul className="-mx-2 mt-2 grid gap-x-4 sm:grid-cols-2 xl:grid-cols-3">
             {rows.map((r) => (
-              <li key={`${r.version}/${r.os}`} className="flex items-center gap-2 text-[13px]">
-                <span className={cx("size-2.5 shrink-0 rounded-sm", spreadStyle[r.kind].bar)} />
-                <span className={cx("font-medium text-ink-900", r.version !== "unknown" && "font-mono text-[12.5px]")}>{r.name}</span>
-                {r.platform && <span className="text-ink-500">{r.platform}</span>}
-                <span className="text-ink-600 tabular-nums">{plural(r.devices, "device")} · {r.online.toLocaleString()} online</span>
-                {r.kind !== "newest" && spreadStyle[r.kind].label && (
-                  <Tooltip content={r.kind === "behind" ? `The newest build for this platform is ${r.top}` : spreadStyle[r.kind].label}>
-                    <span><Badge tone={spreadStyle[r.kind].tone}>{r.kind === "behind" ? "Behind" : r.kind === "ahead" ? "Unpublished build" : r.kind === "unknown" ? "Unknown" : "No build"}</Badge></span>
-                  </Tooltip>
-                )}
-                {r.kind === "newest" && <Badge tone="green">Newest</Badge>}
+              <li key={`${r.version}/${r.os}`}>
+                <button
+                  type="button"
+                  onClick={() => onOpen({ version: r.version, os: r.os })}
+                  className="flex w-full cursor-pointer flex-wrap items-center gap-x-2 gap-y-0.5 rounded-md px-2 py-1 text-left text-[13px] hover:bg-ink-50"
+                >
+                  <span className={cx("size-2.5 shrink-0 rounded-sm", spreadStyle[r.kind].bar)} />
+                  {/* Brand-colored like a link: the row opens the devices on this version. */}
+                  <span className={cx("font-medium text-brand-700", r.version !== "unknown" && "font-mono text-[12.5px]")}>{r.name}</span>
+                  {r.platform && <span className="text-ink-500">{r.platform}</span>}
+                  <span className="text-ink-600 tabular-nums">{plural(r.devices, "device")} · {r.online.toLocaleString()} online</span>
+                  {r.kind !== "newest" && spreadStyle[r.kind].label && (
+                    <Tooltip content={r.kind === "behind" ? `The newest build for this platform is ${r.top}` : spreadStyle[r.kind].label}>
+                      <span><Badge tone={spreadStyle[r.kind].tone}>{r.kind === "behind" ? "Behind" : r.kind === "ahead" ? "Unpublished build" : r.kind === "unknown" ? "Unknown" : "No build"}</Badge></span>
+                    </Tooltip>
+                  )}
+                  {r.kind === "newest" && <Badge tone="green">Newest</Badge>}
+                </button>
               </li>
             ))}
           </ul>
@@ -384,11 +394,18 @@ const STATUS_FILTERS: AttemptStatus[] = ["offered", "started", "succeeded", "fai
 /** A device to move with Update now: from a failed attempt or from the devices on a build. */
 type UpdateTarget = { id: number; name: string; current: string | null; version?: string };
 
-/** The devices that still run a build, online first, with what the server intends for each. */
-function DevicesOnBuild({ release, onUpdate }: { release: AgentRelease; onUpdate?: (t: UpdateTarget) => void }) {
+/** What the drawer shows: a published build, a version some devices run (its build may be deleted), or every device behind. */
+type Opened = { release: number } | { version: string; os: string | null } | "behind";
+
+/** Which devices a list holds, as GET /rmm/agent-updates/devices takes it. */
+type DeviceFilter = { version: string; os?: string; arch?: string } | { behind: true };
+
+/** The devices on a version, or on any version behind the newest build: online first, with what the server intends for each. */
+function DevicesOnVersions({ filter, onUpdate }: { filter: DeviceFilter; onUpdate?: (t: UpdateTarget) => void }) {
   const scope = useScope();
   const [page, setPage] = useState(0);
-  const query = { version: release.version, os: release.os, arch: release.arch, limit: DEVICES_PAGE, offset: page * DEVICES_PAGE, ...scope.query };
+  const mixed = "behind" in filter;
+  const query = { ...filter, limit: DEVICES_PAGE, offset: page * DEVICES_PAGE, ...scope.query };
   const { data, error, isLoading } = useQuery({
     queryKey: [UPDATES_KEY, "devices", query],
     queryFn: () => api.get<List<DeviceOnVersion>>("/rmm/agent-updates/devices", query),
@@ -400,8 +417,10 @@ function DevicesOnBuild({ release, onUpdate }: { release: AgentRelease; onUpdate
   if (isLoading) return <Loading />;
   if (rows.length === 0) {
     return (
-      <EmptyState icon={CheckCircle2} title={`No device runs ${release.version}`}>
-        {scope.client ? `No device of ${scope.client.name} reported this version.` : "Devices appear here while they report this version."}
+      <EmptyState icon={CheckCircle2} title={mixed ? "No device is behind" : filter.version === "unknown" ? "Every device has reported a version" : `No device runs ${filter.version}`}>
+        {mixed
+          ? `${scope.client ? `Every device of ${scope.client.name}` : "Every device"} that reported a version runs the newest build for its platform.`
+          : scope.client ? `This list shows the devices of ${scope.client.name} only.` : filter.version === "unknown" ? undefined : "Devices appear here while they report this version."}
       </EmptyState>
     );
   }
@@ -410,7 +429,7 @@ function DevicesOnBuild({ release, onUpdate }: { release: AgentRelease; onUpdate
       <table className="w-full border-collapse text-[13px]">
         <thead>
           <tr className={headRow}>
-            <th className={th}>Device</th><th className={th}>Client</th><th className={th}>Last seen</th><th className={th}>Agent update</th>{onUpdate && <th className={th} />}
+            <th className={th}>Device</th><th className={th}>Client</th>{mixed && <th className={th}>Version</th>}<th className={th}>Last seen</th><th className={th}>Agent update</th>{onUpdate && <th className={th} />}
           </tr>
         </thead>
         <tbody>
@@ -418,11 +437,12 @@ function DevicesOnBuild({ release, onUpdate }: { release: AgentRelease; onUpdate
             const st = deviceUpdateStatus(d.agent_update);
             // Update now only where there is a newer build to move to.
             const newest = d.agent_update?.newest_version;
-            const behind = !!newest && cmpVersion(d.agent_version, newest) < 0;
+            const behind = !!newest && cmpVersion(d.agent_version ?? "", newest) < 0;
             return (
               <tr key={d.id} className="border-b border-ink-100 align-top last:border-0">
                 <td className="max-w-56 px-3 py-2.5"><DeviceWithClient id={d.id} clientId={d.client_id} name={d.name} online={d.online} /></td>
                 <td className="px-3 py-2.5 whitespace-nowrap text-ink-700">{d.client_name ?? dash}</td>
+                {mixed && <td className="px-3 py-2.5 font-mono text-[12.5px] whitespace-nowrap">{d.agent_version ?? dash}</td>}
                 <td className="px-3 py-2.5 whitespace-nowrap text-ink-700">{d.online ? "Online now" : d.last_seen_at ? <Ago ts={d.last_seen_at} /> : dash}</td>
                 <td className="max-w-96 min-w-48 px-3 py-2.5">
                   <Badge tone={st.tone}>{st.label}</Badge>
@@ -445,18 +465,18 @@ function DevicesOnBuild({ release, onUpdate }: { release: AgentRelease; onUpdate
 
 const DEVICES_PAGE = 25;
 
-/** What happened on each device this build was offered to. */
-function AttemptsOfBuild({ release, pauses, onUpdate }: { release: AgentRelease; pauses: boolean; onUpdate?: (t: UpdateTarget) => void }) {
+/** What happened on each device a version was offered to. `release` is its build, unless that is deleted. */
+function AttemptsOfVersion({ version, release, pauses, onUpdate }: { version: string; release: AgentRelease | undefined; pauses: boolean; onUpdate?: (t: UpdateTarget) => void }) {
   const scope = useScope();
   const [status, setStatus] = useState("all");
-  const query = { version: release.version, status: status === "all" ? undefined : status, limit: 500, ...scope.query };
+  const query = { version, status: status === "all" ? undefined : status, limit: 500, ...scope.query };
   const { data, error, isLoading } = useQuery({
     queryKey: [UPDATES_KEY, "attempts", query],
     queryFn: () => api.get<List<Attempt>>("/rmm/agent-updates", query),
     refetchInterval: 15_000,
   });
   const rows = data?.items ?? [];
-  const counts: Record<string, number | null> = !scope.clientId
+  const counts: Record<string, number | null> = release && !scope.clientId
     ? { all: release.offered + release.started + release.succeeded + release.failed + release.rolled_back, offered: release.offered, started: release.started, succeeded: release.succeeded, failed: release.failed, rolled_back: release.rolled_back }
     : {};
   const when = (label: string, ts: string | null) => ts && <div className="whitespace-nowrap"><span className="text-ink-500">{label}</span> <Ago ts={ts} /></div>;
@@ -494,8 +514,9 @@ function AttemptsOfBuild({ release, pauses, onUpdate }: { release: AgentRelease;
                   <td className="px-3 py-2.5 font-mono text-[12.5px] whitespace-nowrap">{a.from_version ?? dash}</td>
                   <td className="px-3 py-2.5 whitespace-nowrap text-ink-700">{sourceLabel[a.source] ?? a.source}</td>
                   <td className="px-3 py-2.5"><AttemptStatusBadge status={a.status} /></td>
-                  <td className={cx("max-w-72 min-w-40 px-3 py-2.5", a.status === "failed" || a.status === "rolled_back" ? "text-red-700" : "text-ink-600")}>
+                  <td className={cx("max-w-72 min-w-40 px-3 py-2.5", (a.status === "failed" || a.status === "rolled_back") && !a.moved_on ? "text-red-700" : "text-ink-600")}>
                     {reasonSentence(a.reason) || dash}
+                    {a.moved_on && <p className="mt-0.5 text-[12px] font-medium text-emerald-700">Now runs <span className="font-mono">{a.agent_version}</span>.</p>}
                     {leftOut(a, pauses) && <p className="mt-0.5 text-[12px] text-ink-500">Could not download it, so it does not count toward the pause.</p>}
                   </td>
                   <td className="px-3 py-2.5 text-right tabular-nums">{a.offers}</td>
@@ -506,7 +527,7 @@ function AttemptsOfBuild({ release, pauses, onUpdate }: { release: AgentRelease;
                   </td>
                   {onUpdate && (
                     <td className="px-3 py-2.5 text-right">
-                      {(a.status === "failed" || a.status === "rolled_back") && (
+                      {(a.status === "failed" || a.status === "rolled_back") && !a.moved_on && (
                         <Button size="sm" icon={AgentUpdateIcon} onClick={() => onUpdate({ id: a.device_id, name: a.device_name, current: a.agent_version, version: a.version })}>Update now</Button>
                       )}
                     </td>
@@ -522,33 +543,50 @@ function AttemptsOfBuild({ release, pauses, onUpdate }: { release: AgentRelease;
   );
 }
 
-/** One build, opened from its row: the devices still on it, and what happened where it was offered. */
-function BuildDrawer({ release, pauses, onClose, onUpdate }: { release: AgentRelease | null; pauses: boolean; onClose: () => void; onUpdate?: (t: UpdateTarget) => void }) {
+/** The devices on a build or version, with what happened where it was offered; or every device behind the newest build. */
+function DevicesDrawer({ opened, releases, versions, pauses, onClose, onUpdate }: {
+  opened: Opened | null; releases: AgentRelease[]; versions: VersionCount[]; pauses: boolean; onClose: () => void; onUpdate?: (t: UpdateTarget) => void;
+}) {
   const scope = useScope();
   const [tab, setTab] = useState("devices");
-  const attempts = release ? release.offered + release.started + release.succeeded + release.failed + release.rolled_back : 0;
-  return (
-    <Drawer
-      open={!!release}
-      onClose={() => { onClose(); setTab("devices"); }}
-      width="max-w-6xl"
-      title={release ? `Agent ${release.version}` : ""}
-      subtitle={release ? <>{platformLabel(release.os, release.arch)}{scope.client ? ` · devices of ${scope.client.name} only` : ""}</> : undefined}
-    >
-      {release && (
-        <>
-          <Tabs
-            value={tab}
-            onChange={setTab}
-            tabs={[
-              { id: "devices", label: "Devices on this version", count: scope.clientId ? null : release.devices_on },
-              { id: "attempts", label: "Update attempts", count: scope.clientId ? null : attempts },
-            ]}
-          />
-          {tab === "devices" ? <DevicesOnBuild key={release.id} release={release} onUpdate={onUpdate} /> : <AttemptsOfBuild key={release.id} release={release} pauses={pauses} onUpdate={onUpdate} />}
-        </>
-      )}
-    </Drawer>
+  const only = scope.client ? ` · devices of ${scope.client.name} only` : "";
+  const drawer = (title: string, subtitle: ReactNode, body: ReactNode) => (
+    <Drawer open={!!opened} onClose={() => { onClose(); setTab("devices"); }} width="max-w-6xl" title={title} subtitle={subtitle}>{body}</Drawer>
+  );
+  if (opened === "behind") return drawer("Devices behind", <>Not on the newest build for their platform{only}</>, <DevicesOnVersions filter={{ behind: true }} onUpdate={onUpdate} />);
+
+  let release: AgentRelease | undefined;
+  let filter: { version: string; os?: string; arch?: string } | undefined;
+  let count = 0;
+  if (opened && "release" in opened) {
+    release = releases.find((r) => r.id === opened.release);
+    if (release) filter = { version: release.version, os: release.os, arch: release.arch };
+    count = release?.devices_on ?? 0;
+  } else if (opened) {
+    // A version some devices run, on every architecture. Its build gives the attempt counts while it is published.
+    release = releases.find((r) => r.version === opened.version && r.os === opened.os);
+    filter = { version: opened.version, os: opened.os ?? undefined };
+    count = versions.find((v) => v.version === opened.version && v.os === opened.os)?.devices ?? 0;
+  }
+  if (!filter) return drawer("", undefined, opened && <EmptyState icon={PackageOpen} title="This build has been deleted" />);
+  const key = `${filter.version}/${filter.os}/${filter.arch}`;
+  const devices = <DevicesOnVersions key={key} filter={filter} onUpdate={onUpdate} />;
+  if (filter.version === "unknown") return drawer("Devices that never reported a version", <>{platformLabel(filter.os)}{only}</>, devices);
+  const attempts = release ? release.offered + release.started + release.succeeded + release.failed + release.rolled_back : null;
+  return drawer(
+    `Agent ${filter.version}`,
+    <>{platformLabel(filter.os, filter.arch)}{!release && " · its build is no longer on this server"}{only}</>,
+    <>
+      <Tabs
+        value={tab}
+        onChange={setTab}
+        tabs={[
+          { id: "devices", label: "Devices on this version", count: scope.clientId ? null : count },
+          { id: "attempts", label: "Update attempts", count: scope.clientId ? null : attempts },
+        ]}
+      />
+      {tab === "devices" ? devices : <AttemptsOfVersion key={key} version={filter.version} release={release} pauses={pauses} onUpdate={onUpdate} />}
+    </>,
   );
 }
 
@@ -570,7 +608,7 @@ function Attention({ items: all, pauses, onRetry }: { items: Attempt[]; pauses: 
     <Card
       title="Needs attention"
       pad={false}
-      help="Devices whose newest update attempt failed. Each device is listed once, with its most recent target version."
+      help="Devices whose update failed and that still run an older agent. Each device is listed once, with its most recent target version, until it runs that version or a newer one."
       actions={items.length > 0 ? <Tooltip content={plural(items.length, "device")}><span className="rounded-full bg-red-50 px-2 py-0.5 text-[12px] font-semibold text-red-700 tabular-nums">{items.length}</span></Tooltip> : undefined}
     >
       {items.length === 0 ? (
@@ -756,7 +794,7 @@ export default function AgentUpdates() {
   const bundledAgent = bundledVersion(bundle.data, "agent");
   const [uploading, setUploading] = useState(false);
   const [rolloutFor, setRolloutFor] = useState<AgentRelease | null>(null);
-  const [openId, setOpenId] = useState<number | null>(null);
+  const [open, setOpen] = useState<Opened | null>(null);
   const [retry, setRetry] = useState<UpdateTarget | null>(null);
 
   const releases = overview.data?.releases ?? [];
@@ -764,7 +802,6 @@ export default function AgentUpdates() {
   const builds = files.data?.items ?? [];
   const waitingTrays = builds.filter((b) => b.component === "tray" && !builds.some((a) => a.component === "agent" && a.version === b.version && a.os === b.os && a.arch === b.arch));
   const attention = (overview.data?.attention ?? []).filter((a) => !scope.clientId || a.client_id === scope.clientId);
-  const opened = releases.find((r) => r.id === openId) ?? null;
   const refresh = () => invalidate(UPDATES_KEY, "list", "rmm-device");
 
   const run: Run = async (fn, done, ask) => {
@@ -802,7 +839,7 @@ export default function AgentUpdates() {
       )}
       {overview.error ? <ErrorNote error={overview.error} /> : overview.isLoading || !d ? <Loading /> : (
         <>
-          <VersionSpread versions={versions} releases={releases} devices={d.devices} />
+          <VersionSpread versions={versions} releases={releases} devices={d.devices} onOpen={setOpen} />
           <AutoUpdateCard isAdmin={isAdmin} halted={releases.filter((r) => r.rollout?.state === "halted" && !r.superseded_by).map((r) => r.version)} onChanged={refresh} />
           <Card title="Agent builds" pad={false} className="mb-4">
             {releases.length === 0 ? (
@@ -820,7 +857,7 @@ export default function AgentUpdates() {
               </>
             ) : (
               <>
-                <ReleasesTable releases={releases} builds={builds} isAdmin={isAdmin} pauses={pauses} run={run} onOpen={(r) => setOpenId(r.id)} onRollout={setRolloutFor} />
+                <ReleasesTable releases={releases} builds={builds} isAdmin={isAdmin} pauses={pauses} run={run} onOpen={(r) => setOpen({ release: r.id })} onRollout={setRolloutFor} />
                 <WaitingTrayBuilds trays={waitingTrays} isAdmin={isAdmin} run={run} />
                 <p className="border-t border-ink-100 bg-ink-50/50 px-4 py-2 text-[12px] text-ink-500">
                   A build that is not rolling out is still used for new installs, pinned versions, and Update now.
@@ -832,7 +869,7 @@ export default function AgentUpdates() {
         </>
       )}
 
-      <BuildDrawer release={opened} pauses={pauses} onClose={() => setOpenId(null)} onUpdate={canWrite ? setRetry : undefined} />
+      <DevicesDrawer opened={open} releases={releases} versions={versions} pauses={pauses} onClose={() => setOpen(null)} onUpdate={canWrite ? setRetry : undefined} />
       <RolloutDialog release={rolloutFor} devices={d?.devices} onClose={() => setRolloutFor(null)} onDone={refresh} />
       <UploadBuildDialog open={uploading} onClose={() => setUploading(false)} builds={builds} devices={d?.devices} onDone={refresh} />
       <UpdateNowDialog

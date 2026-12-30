@@ -540,6 +540,15 @@ func (m *module) noteAgentVersion(ctx context.Context, deviceID int64, version s
 		m.resolveAlert(ctx, deviceID, "agent_update", "The agent updated to "+version)
 		m.dispatch(ctx, deviceID) // jobs that waited for the update
 		m.recheckAfterSettle(deviceID)
+	} else {
+		// No update of ours brought this version, but it may have been installed by hand after updates failed.
+		var from, failed string
+		if m.a.DB.QueryRow(ctx, `select coalesce(x.from_version, ''), x.version from alerts a
+				join agent_update_attempts x on x.device_id = a.device_id and x.version = a.data ->> 'version'
+			where a.device_id = $1 and a.condition_key = 'agent_update' and a.status <> 'resolved'`, deviceID).Scan(&from, &failed) == nil &&
+			movedOn(from, failed, version) {
+			m.resolveAlert(ctx, deviceID, "agent_update", "The agent now runs "+version)
+		}
 	}
 	// An "update now" request is done once the device runs what was asked for.
 	var requested *string
@@ -1219,8 +1228,7 @@ func (m *module) updatesOverview(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	attention, err := m.a.QueryMaps(ctx, attemptSelect+` where x.status in ('failed', 'rolled_back') and ($1::bigint[] is null or d.client_id = any($1))
-		order by x.finished_at desc nulls last limit 50`, clients)
+	attention, err := m.updatesNeedingAttention(ctx, clients)
 	if err != nil {
 		return err
 	}
@@ -1230,6 +1238,60 @@ func (m *module) updatesOverview(w http.ResponseWriter, r *http.Request) error {
 		and ($1::bigint[] is null or d.client_id = any($1))`, clients).Scan(&auto)
 	httpx.OK(w, map[string]any{"releases": releases, "versions": versions, "attention": attention, "devices": total, "requested": auto})
 	return nil
+}
+
+// movedOn reports whether a device whose update from one version to another failed has got past that failure: it runs
+// the version by now, or one newer than both. A failed step back to an older version is not settled by the device still
+// running the newer one.
+func movedOn(from, version, current string) bool {
+	return current != "" && (current == version || cmpVersion(current, version) > 0 && cmpVersion(current, from) > 0)
+}
+
+// maxAttention is how many failed attempts the overview lists.
+const maxAttention = 50
+
+// updatesNeedingAttention lists the latest failed and rolled-back attempts, without those the device has moved on from.
+// clients limits it to the devices of those clients; nil means every client.
+func (m *module) updatesNeedingAttention(ctx context.Context, clients []int64) ([]map[string]any, error) {
+	// Versions are compared here, not in SQL, so read little of each attempt until it is known which ones count.
+	rows, err := m.a.DB.Query(ctx, `select x.id, coalesce(x.from_version, ''), x.version, coalesce(d.agent_version, '')
+		from agent_update_attempts x join devices d on d.id = x.device_id
+		where x.status in ('failed', 'rolled_back') and x.version is distinct from d.agent_version
+			and ($1::bigint[] is null or d.client_id = any($1))
+		order by x.finished_at desc nulls last, x.id desc`, clients)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	ids := []int64{}
+	for len(ids) < maxAttention && rows.Next() {
+		var id int64
+		var from, version, current string
+		if err := rows.Scan(&id, &from, &version, &current); err != nil {
+			return nil, err
+		}
+		if !movedOn(from, version, current) {
+			ids = append(ids, id)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	items, err := m.a.QueryMaps(ctx, attemptSelect+` where x.id = any($1) order by x.finished_at desc nulls last, x.id desc`, ids)
+	markMovedOn(items)
+	return items, err
+}
+
+// markMovedOn sets moved_on on attempt rows: the attempt failed, and the device has got past that since.
+func markMovedOn(items []map[string]any) {
+	for _, it := range items {
+		status, _ := it["status"].(string)
+		from, _ := it["from_version"].(string)
+		version, _ := it["version"].(string)
+		current, _ := it["agent_version"].(string)
+		it["moved_on"] = (status == "failed" || status == "rolled_back") && movedOn(from, version, current)
+	}
 }
 
 // neverDownloadedSQL is true for an attempt x that failed because the device could not download the build, unless an
@@ -1273,6 +1335,7 @@ func (m *module) listUpdateAttempts(w http.ResponseWriter, r *http.Request) erro
 	if err != nil {
 		return err
 	}
+	markMovedOn(items)
 	httpx.OK(w, httpx.List{Items: items, Total: total})
 	return nil
 }

@@ -2480,17 +2480,18 @@ export function register() {
       return [
         { id: d.id * 10 + 1, ...who, version: AGENT_PREVIOUS, from_version: null, source: "rollout", status: "succeeded", reason: null, offers: 1, failures: 0, offered_at: earlier, started_at: earlier, finished_at: earlier, next_offer_at: null },
         { id: d.id * 10 + 2, ...who, ...agentUpdate(d).last_attempt },
-      ];
+      ].map((a) => ({ ...a, never_downloaded: false, moved_on: false }));
     }).filter((a) => (!version || a.version === version) && (!status || status.includes(a.status)))
       .sort((a, b) => String(b.finished_at ?? b.offered_at).localeCompare(String(a.finished_at ?? a.offered_at)));
     return paged(rows, c);
   });
-  // The devices on one build, online first, as on the server.
+  // The devices on one version, or on any older than the newest build, online first, as on the server.
   get("/rmm/agent-updates/devices", (c) => {
     const version = c.query.get("version");
-    if (!version) throw new DemoError(400, "version is required", "bad_request");
+    const behind = c.query.get("behind") === "true";
+    if (!version && !behind) throw new DemoError(400, "version or behind=true is required", "bad_request");
     const rows = devices
-      .filter((d) => d.agent_version === version && inClient(c, d.client_id))
+      .filter((d) => (behind ? d.agent_version !== AGENT_VERSION : d.agent_version === version) && inClient(c, d.client_id))
       .sort((a, b) => Number(b.online) - Number(a.online) || (a.display_name ?? a.hostname).localeCompare(b.display_name ?? b.hostname))
       .map((d) => ({ id: d.id, name: d.display_name ?? d.hostname, client_id: d.client_id, client_name: d.client_name, online: d.online, last_seen_at: d.last_seen_at, agent_version: d.agent_version, agent_update: agentUpdate(d) }));
     return paged(rows, c);

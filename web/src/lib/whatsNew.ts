@@ -35,6 +35,12 @@ export const WHATS_NEW: WhatsNewRelease[] = [
         body: "While you arrange a dashboard, the menu beside Reset to default makes your layout the default. Technicians who arranged their own keep it.",
         admin: true,
       },
+      {
+        title: "See which devices run an old agent",
+        body: "On Agent updates, a version under Versions in use opens the devices that run it, also when its build is no longer on the server. One button lists every device that is behind. Needs attention drops a device once it runs the version that failed or a newer one.",
+        to: "/admin/agent-updates",
+        link: "Open Agent updates",
+      },
     ],
   },
   {

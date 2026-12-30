@@ -40,6 +40,8 @@ export type Attempt = {
   offered_at: string | null; started_at: string | null; finished_at: string | null; next_offer_at: string | null;
   /** It failed because the device could not download the build, so it does not count toward pausing the rollout. */
   never_downloaded: boolean;
+  /** It failed, but the device has since got this version or a newer one. */
+  moved_on: boolean;
 };
 
 export type VersionCount = { version: string; os: string | null; devices: number; online: number };
@@ -64,9 +66,9 @@ export type DeviceAgentUpdate = {
   last_attempt?: Pick<Attempt, "version" | "from_version" | "source" | "status" | "reason" | "offers" | "failures" | "offered_at" | "started_at" | "finished_at" | "next_offer_at"> | null;
 };
 
-/** A device on one agent version (GET /rmm/agent-updates/devices), with what the server intends for it. */
+/** A device in a list by agent version (GET /rmm/agent-updates/devices), with what the server intends for it. */
 export type DeviceOnVersion = {
-  id: number; name: string; client_id: number; client_name: string | null; online: boolean; last_seen_at: string | null; agent_version: string;
+  id: number; name: string; client_id: number; client_name: string | null; online: boolean; last_seen_at: string | null; agent_version: string | null;
   agent_update: DeviceAgentUpdate | null;
 };
 
