@@ -22,29 +22,29 @@ export const WHATS_NEW: WhatsNewRelease[] = [
     items: [
       {
         title: "See why a Windows update fails, and repair it",
-        body: "A device's Overview shows each Windows update that fails with its error code, the likely cause, and what to do, with a button for the repair. In the Windows updates section of a policy, repairs can also run by themselves. Needs agent 0.1.50.",
+        body: "A device's Overview shows each Windows update that fails with its error code, the likely cause, and what to do, with a button for the repair. In the Windows updates section of a policy, repairs can also run by themselves. Needs agent 0.1.51.",
         to: "/policies",
         link: "Open Policies",
       },
       {
         title: "See what uses the space on a drive",
-        body: "Disk space in a device's Ghost Shell measures a drive or a folder and shows the largest folders and files, which you can delete there. It also empties temporary folders and the recycle bin. Needs agent 0.1.48.",
+        body: "Disk space in a device's Ghost Shell measures a drive or a folder and shows the largest folders and files, which you can delete there. It also empties temporary folders and the recycle bin. Needs agent 0.1.51.",
       },
       {
         title: "Disk space without waiting for a scan",
-        body: "Devices keep their finished disk space scans, so Disk space opens with the last one. A scan every night at about 3:00 keeps it current; the Ghost Shell section of a policy sets the time, or turns it off. The results stay on the device. Needs agent 0.1.49.",
+        body: "Devices keep their finished disk space scans, so Disk space opens with the last one. A scan every night at about 3:00 keeps it current; the Ghost Shell section of a policy sets the time, or turns it off. The results stay on the device. Needs agent 0.1.51.",
       },
       {
         title: "Make folders and text files on a device",
-        body: "Files in a device's Ghost Shell has buttons for a new folder and a new text file. The file can have any extension, or none, and opens in the text editor. New folders need agent 0.1.50.",
+        body: "Files in a device's Ghost Shell has buttons for a new folder and a new text file. The file can have any extension, or none, and opens in the text editor. New folders need agent 0.1.51.",
       },
       {
         title: "Remove old user profiles",
-        body: "The folders in C:\\Users show whose they are and when they were last used, in Files and in Disk space. Remove profile deletes a profile that nobody needs anymore, with everything in it; the account stays. Needs agent 0.1.48.",
+        body: "The folders in C:\\Users show whose they are and when they were last used, in Files and in Disk space. Remove profile deletes a profile that nobody needs anymore, with everything in it; the account stays. Needs agent 0.1.51.",
       },
       {
         title: "Turn off Microsoft services that slow devices down",
-        body: "Background activity in a configuration turns off Microsoft services and scheduled tasks that keep the disk or processor busy, such as the compatibility and inventory scans, Windows Error Reporting, and SysMain. Each one is its own choice, and removing the configuration puts back what it changed. Needs agent 0.1.48.",
+        body: "Background activity in a configuration turns off Microsoft services and scheduled tasks that keep the disk or processor busy, such as the compatibility and inventory scans, Windows Error Reporting, and SysMain. Each one is its own choice, and removing the configuration puts back what it changed. Needs agent 0.1.51.",
         to: "/configurations",
         link: "Open Configurations",
       },
@@ -64,15 +64,15 @@ export const WHATS_NEW: WhatsNewRelease[] = [
       },
       {
         title: "See whether anyone is using a device",
-        body: "A device's Overview says how long nobody had used it at its last check-in, next to the desktop preview and under Device information. Needs agent 0.1.49.",
+        body: "A device's Overview says how long nobody had used it at its last check-in, next to the desktop preview and under Device information. Needs agent 0.1.51.",
       },
       {
         title: "Chocolatey problems that repair themselves",
-        body: "One damaged package file in Chocolatey used to stop every install and update on a device. The agent now repairs it, and checks that Chocolatey works before it removes an old version. When an installer fails, the job says why. Needs agent 0.1.49.",
+        body: "One damaged package file in Chocolatey used to stop every install and update on a device. The agent now repairs it, and checks that Chocolatey works before it removes an old version. When an installer fails, the job says why. Needs agent 0.1.51.",
       },
       {
         title: "Chocolatey through a proxy",
-        body: "For devices that reach the internet only through a proxy, a policy can set its address and port under Third-party updates. Chocolatey then uses it for every install and update. A proxy that asks for a user name and password does not work. Needs agent 0.1.50.",
+        body: "For devices that reach the internet only through a proxy, a policy can set its address and port under Third-party updates. Chocolatey then uses it for every install and update. A proxy that asks for a user name and password does not work. Needs agent 0.1.51.",
         to: "/policies",
         link: "Open Policies",
         admin: true,
