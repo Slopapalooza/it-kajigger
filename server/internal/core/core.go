@@ -84,6 +84,7 @@ func Mount(pub, priv chi.Router, a *app.App) {
 	priv.Get("/activities", httpx.H(m.listActivities))
 	priv.Get("/search", httpx.H(m.search))
 	priv.Get("/dashboard", httpx.H(m.dashboard))
+	priv.Get("/dashboard/cards", httpx.H(m.dashboardCards))
 
 	priv.Get("/api-keys", httpx.H(m.listAPIKeys))
 	priv.Post("/api-keys", httpx.H(m.createAPIKey))
@@ -184,7 +185,7 @@ func billingValue(v any) any {
 // Settings that any signed-in user may read and admins may write through the generic endpoint.
 // Integration settings with secrets (NetBox, SMTP) have their own endpoints in their modules.
 var openSettings = map[string]bool{"company": true, "tickets": true, "choco": true, "portal": true, "client_defaults": true,
-	"certificates": true, auth.SignInSetting: true}
+	"certificates": true, auth.SignInSetting: true, dashboardSetting: true}
 
 func (m *module) getSetting(w http.ResponseWriter, r *http.Request) error {
 	key := chi.URLParam(r, "key")
@@ -292,6 +293,9 @@ func checkSetting(key string, v map[string]any) error {
 			return httpx.BadRequest(fmt.Sprintf("idle_minutes must be a whole number of minutes from %d to %d (7 days)", auth.MinIdleMinutes, auth.MaxIdleMinutes))
 		}
 		return nil
+	}
+	if key == dashboardSetting {
+		return checkDashboardSetting(v)
 	}
 	if key != "tickets" {
 		return nil

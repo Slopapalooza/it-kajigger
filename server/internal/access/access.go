@@ -78,7 +78,7 @@ var rules = compile([]struct {
 	{get, "/audit", nil, false},
 	{get, "/activities", p("devices.view"), false},
 	{get, "/search", nil, false},
-	{get, "/dashboard", nil, false},
+	{get, "/dashboard/**", nil, false}, // each card checks its own permission (core/dashboard_cards.go)
 
 	// Clients.
 	{get, "/clients/{}/policies", p("devices.view"), false},

@@ -16,3 +16,15 @@ const TypeSQL = `coalesce(d.type_override, ` + DetectedTypeSQL + `)`
 
 // KnownTypeSQL is TypeSQL once it is more than a guess, else null: a new device's agent has not reported its chassis yet.
 const KnownTypeSQL = `(case when d.type_override is not null or d.chassis is not null then ` + TypeSQL + ` end)`
+
+// JSONNumber is a number in a jsonb object as float8, or null when it is missing or not a number. jsonb holds numbers that
+// float8 refuses, so one far too large or too close to zero is brought within bounds first.
+func JSONNumber(object, key string) string {
+	return "(case when jsonb_typeof(" + object + "->'" + key + "') = 'number' then round(least(greatest((" + object + "->>'" + key + "')::numeric, -1e30), 1e30), 20)::float8 end)"
+}
+
+// MonitoredVolumesSQL lists the volumes in the last heartbeat of the device d as rows v(value) (use it after "cross join
+// lateral"), without the ones a technician took out of monitoring (device_volume_exclusions).
+const MonitoredVolumesSQL = `(select v.value from jsonb_array_elements(case when jsonb_typeof(d.metrics->'volumes') = 'array' then d.metrics->'volumes' else '[]' end) v
+	where jsonb_typeof(v.value) = 'object' and not exists (select 1 from device_volume_exclusions x where x.device_id = d.id
+		and lower(x.volume) = lower(coalesce(nullif(rtrim(btrim(v.value->>'name'), '\/'), ''), btrim(v.value->>'name')))))`

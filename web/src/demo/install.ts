@@ -4,6 +4,7 @@
 
 import { DemoError, dispatch } from "./server";
 import { register as registerCore } from "./data/core";
+import { register as registerDashboard } from "./data/dashboard";
 import { register as registerHealth } from "./data/health";
 import { register as registerServerBackups } from "./data/serverBackups";
 import { register as registerGhost } from "./data/ghost";
@@ -25,6 +26,7 @@ import { register as registerClientExport } from "./data/clientExport";
 export function installDemo() {
   // Order matters only where patterns overlap: the first registered route that matches answers.
   registerCore();
+  registerDashboard();
   registerHealth();
   registerServerBackups();
   registerFields();

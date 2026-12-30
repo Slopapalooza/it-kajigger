@@ -7,9 +7,9 @@ export type Point = { t: number; v: number };
 
 const H = 132;
 const PAD = { top: 8, right: 8, bottom: 20, left: 34 };
-const LINE = "#2f6fb7"; // one calm blue for every metric; green/amber/red stay reserved for status
+export const LINE = "#2f6fb7"; // one calm blue for every metric; green/amber/red stay reserved for status
 
-function useWidth<T extends HTMLElement>() {
+export function useWidth<T extends HTMLElement>() {
   const ref = useRef<T>(null);
   const [width, setWidth] = useState(0);
   useEffect(() => {

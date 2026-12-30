@@ -11,8 +11,8 @@ a fictional MSP, Brightline IT, and its clients Summit Ridge Accounting, Harborv
 - Pages read from fixtures. Some changes stay until the page is reloaded (ticket replies, status changes and time,
   acknowledging and resolving alerts, approving patches and Auto approve rules, approving Admin access requests,
   invoices made from unbilled work, device folders and moving devices between them, custom field values, a device's
-  name, type, and folder, which volumes are monitored, the Chocolatey package list); other changes answer "Changes are
-  not saved in the demo."
+  name, type, and folder, which volumes are monitored, the Chocolatey package list, how the dashboard is arranged);
+  other changes answer "Changes are not saved in the demo."
 - Importing credentials never reads the chosen file: any file previews as the same sample export, and the records the
   visitor imports appear in the list (without secrets) until the page is reloaded.
 - A client export is made in a few seconds and shows made-up keys. There is no file behind its download.
