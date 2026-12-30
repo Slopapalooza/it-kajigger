@@ -249,23 +249,64 @@ func markSuperseded(releases []map[string]any) {
 	}
 }
 
-// GET /rmm/agent-updates/devices?version=&os=&arch=&client_id=&limit=&offset=: the approved devices that run a
-// version, online ones first, each with what the server intends for its agent (as on the device page).
+// devicesBehind lists what approved devices run that is older than the newest build of their platform, as
+// "version/os/arch" keys (see versionKeySQL). Devices that never reported a version are not among them.
+func (m *module) devicesBehind(ctx context.Context) ([]string, error) {
+	rows, err := m.a.QueryMaps(ctx, `select distinct d.agent_version as version, d.os_family as os, `+versionKeyArch+` as arch
+		from devices d where d.approval = 'approved' and coalesce(d.agent_version, '') <> ''`)
+	if err != nil {
+		return nil, err
+	}
+	newest, behind := map[string]string{}, []string{}
+	for _, row := range rows {
+		version, _ := row["version"].(string)
+		os, _ := row["os"].(string)
+		arch, _ := row["arch"].(string)
+		platform := os + "/" + arch
+		if _, ok := newest[platform]; !ok {
+			newest[platform] = m.newestRelease(ctx, os, arch)
+		}
+		if top := newest[platform]; top != "" && cmpVersion(version, top) < 0 {
+			behind = append(behind, version+"/"+platform)
+		}
+	}
+	return behind, nil
+}
+
+const (
+	versionKeyArch = `coalesce(nullif(d.arch, ''), 'x86_64')`
+	versionKeySQL  = `(d.agent_version || '/' || d.os_family || '/' || ` + versionKeyArch + `)`
+)
+
+// GET /rmm/agent-updates/devices?version=&behind=&os=&arch=&client_id=&limit=&offset=: the approved devices that run a
+// version ("unknown": that never reported one), or with behind=true those that run any version older than the newest
+// build of their platform. Online ones first, each with what the server intends for its agent (as on the device page).
 func (m *module) listDevicesOnVersion(w http.ResponseWriter, r *http.Request) error {
 	version := strings.TrimSpace(r.URL.Query().Get("version"))
-	if version == "" {
-		return httpx.BadRequest("version is required")
-	}
-	where, args := []string{"d.approval = 'approved'", "d.agent_version = $1"}, []any{version}
+	where, args := []string{"d.approval = 'approved'"}, []any{}
 	add := func(expr string, v any) {
 		args = append(args, v)
 		where = append(where, strings.ReplaceAll(expr, "?", "$"+strconv.Itoa(len(args))))
+	}
+	switch {
+	case r.URL.Query().Get("behind") == "true":
+		behind, err := m.devicesBehind(r.Context())
+		if err != nil {
+			return err
+		}
+		add(versionKeySQL+" = any(?)", behind)
+	case version == "unknown":
+		where = append(where, "coalesce(d.agent_version, '') = ''")
+	case version != "":
+		add("d.agent_version = ?", version)
+	default:
+		return httpx.BadRequest("version or behind=true is required")
 	}
 	if v := r.URL.Query().Get("os"); v != "" {
 		add("d.os_family = ?", v)
 	}
 	if v := r.URL.Query().Get("arch"); v != "" {
-		add("coalesce(nullif(d.arch, ''), 'x86_64') = ?", v)
+		add(versionKeyArch+" = ?", v)
 	}
 	if v, ok := httpx.QInt64(r, "client_id"); ok {
 		add("d.client_id = ?", v)

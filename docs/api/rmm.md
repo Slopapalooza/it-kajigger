@@ -1732,7 +1732,7 @@ the setting. When `pause_on_failures` is false, no rollout pauses itself, whatev
 |---|---|---|
 | GET | `/rmm/agent-updates/overview` | `{releases, versions, attention, devices, requested}`, see below |
 | GET | `/rmm/agent-updates` | Attempts: filters `version`, `status` (comma list), `device_id`, `client_id`, `limit`, `offset` |
-| GET | `/rmm/agent-updates/devices` | The approved devices that run a version: `version*`, `os`, `arch`, `client_id`, `limit` (default 25, at most 100), `offset`. Online devices first. Rows: `id, name, client_id, client_name, online, last_seen_at, agent_version, agent_update` (as on `GET /rmm/devices/{id}`). 400 without `version`. |
+| GET | `/rmm/agent-updates/devices` | The approved devices that run a version: `version` (`unknown` = never reported one), or `behind=true` for the devices on any version older than the newest build of their platform (a build whose rollout has halted does not count); one of the two is required. Also `os`, `arch`, `client_id`, `limit` (default 25, at most 100), `offset`. Online devices first. Rows: `id, name, client_id, client_name, online, last_seen_at, agent_version, agent_update` (as on `GET /rmm/devices/{id}`). |
 | POST | `/rmm/devices/{id}/update-agent` | "Update now": `{version?}` (left out = the newest published build, not counting a build whose rollout has halted) -> `{requested, target_version, offered, reason?}`. `offered` is false when the device is not connected (it is offered at the next connect) or already runs that version. 409 when that version is not published for the device's platform. Also the bulk action `update_agent` with `params.version`. |
 | POST | `/rmm/agent-rollouts` | admin. `{version*, os?, arch?, stage: pilot|all, pilot_group_id?, pilot_percent?, max_failures?, auto_promote_hours?}` -> the rollout. Creates it, or restarts an existing one for that release with the new settings. 400 when the build is not published, or a pilot has neither a group nor a percentage. |
 | POST | `/rmm/agent-rollouts/{id}/pause` | admin. active -> paused |
@@ -1775,13 +1775,15 @@ Overview:
   max_failures (null: as the setting says), auto_promote_hours, halted_reason, started_at, promoted_at, created_by_name}`), and `superseded_by`
   (null, or the newer version every device is offered instead; see Superseded builds).
 - `versions`: the version spread, `[{version, os, devices, online}]` (`unknown` when a device never reported one).
-- `attention`: the latest failed or rolled-back attempts (attempt rows, at most 50).
+- `attention`: the latest failed or rolled-back attempts (attempt rows, at most 50), without those the device has moved
+  on from (`moved_on`).
 - `devices`: approved devices in total; `requested`: devices with an "update now" request still open.
 
 Attempt row: `id, device_id, device_name, client_id, client_name, online, agent_version` (what the device runs now),
 `version` (the target), `from_version, source (rollout|pin|manual), status (offered|started|succeeded|failed|rolled_back),
 reason, offers, failures, offered_at, started_at, finished_at, next_offer_at, never_downloaded` (it failed because the
-device could not download the build; see Pausing after failures). There is one row per device and target version; offering
+device could not download the build; see Pausing after failures), `moved_on` (it failed or was rolled back, and the
+device has since got that version or a newer one, however it was installed). There is one row per device and target version; offering
 the same version again reuses it.
 
 `GET /rmm/devices/{id}` adds `agent_update`: `{current_version, newest_version, target_version, source, state, reason,
@@ -1796,7 +1798,7 @@ Activity kinds: `agent.update_offered`, `agent.update_requested`, `agent.update_
 Alerts use kind `agent_update`: one per device when an update is rolled back or has failed three times (severity
 `moderate`; its message and failure count follow later failures, and it rises to `major` with a second notification
 at the fifth failure, when the server stops trying by itself; resolved when an update of that device next
-succeeds, or by hand), and one (`major`) when a rollout halts (resolved when the rollout is resumed or removed).
+succeeds, when the device connects with that version or a newer one installed some other way, or by hand), and one (`major`) when a rollout halts (resolved when the rollout is resumed or removed).
 
 ## Notification channels (admin)
 

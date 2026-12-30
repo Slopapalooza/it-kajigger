@@ -130,7 +130,7 @@ func TestAgentOldBuilds(t *testing.T) {
 	rec := httptest.NewRecorder()
 	r.ServeHTTP(rec, httptest.NewRequest("GET", "/devices", nil))
 	if rec.Code != 400 {
-		t.Errorf("no version: %d", rec.Code)
+		t.Errorf("neither version nor behind: %d", rec.Code)
 	}
 
 	mustDo(t, m.deleteAgentBuild(ctx, agentBuild{Version: ver("1.0.0"), OS: osName, Arch: "x86_64"}))
