@@ -118,15 +118,22 @@ func (u *Updater) databaseSize(ctx context.Context) (int64, error) {
 	return n, nil
 }
 
-// dirSize adds up the regular files under dir.
+// exportsDir is the folder in the data folder with client exports (internal/clientexport). They are deleted after a few
+// days, with the keys that open them, so they stay out of backups, which are kept longer.
+const exportsDir = "exports"
+
+// dirSize adds up the regular files under the data folder dir that go into a backup.
 func dirSize(dir string) (int64, error) {
 	var n int64
-	err := filepath.WalkDir(dir, func(_ string, e fs.DirEntry, err error) error {
+	err := filepath.WalkDir(dir, func(path string, e fs.DirEntry, err error) error {
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
 				return nil // removed while counting (the server keeps working during a scheduled backup)
 			}
 			return err
+		}
+		if e.IsDir() && path == filepath.Join(dir, exportsDir) {
+			return fs.SkipDir
 		}
 		if e.Type().IsRegular() {
 			if info, err := e.Info(); err == nil {
@@ -532,9 +539,10 @@ func hashFile(path string) (string, int64, error) {
 	return hex.EncodeToString(h.Sum(nil)), n, err
 }
 
-// tarDir writes a gzipped tar of the contents of dir (regular files, folders, and symbolic links). Live (the server
-// keeps working): a file that disappears is skipped, and one whose size changes while it is copied is copied as far
-// as its size when it was opened (padded if it shrank); both are returned as warnings. Otherwise any change fails it.
+// tarDir writes a gzipped tar of the contents of the data folder dir (regular files, folders, and symbolic links),
+// without its client exports. Live (the server keeps working): a file that disappears is skipped, and one whose size
+// changes while it is copied is copied as far as its size when it was opened (padded if it shrank); both are returned
+// as warnings. Otherwise any change fails it.
 func tarDir(dir, dst string, live bool) ([]string, error) {
 	// Everything is read through an os.Root of the data folder: the server can still write there while the backup
 	// runs, and a directory it swaps for a symlink must not lead the walk out of the folder (into the deployment
@@ -570,6 +578,9 @@ func tarDir(dir, dst string, live bool) ([]string, error) {
 		}
 		if rel == "." {
 			return nil
+		}
+		if rel == exportsDir && e.IsDir() {
+			return fs.SkipDir
 		}
 		info, err := root.Lstat(rel)
 		if err != nil {

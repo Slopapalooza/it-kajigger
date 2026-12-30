@@ -91,6 +91,9 @@ var rules = compile([]struct {
 	{"POST", "/clients", p("clients.edit"), true},
 	{get, "/clients/**", nil, false},
 	{write, "/clients/**", p("clients.edit"), false},
+	// An export for the hand-off to another provider: every secret, document, and file of one client. The handlers
+	// also refuse API keys, and ask for the technician's password to make one.
+	{any_, "/client-exports/**", p("clients.export"), false},
 
 	// NetBox outside a client.
 	{get, "/netbox/config", nil, false},
@@ -469,6 +472,7 @@ var recordRoutes = compileRecords([]struct {
 }{
 	{"/clients/{id}/**", `select $1::bigint`, false},
 	{"/billing/clients/{id}/**", `select $1::bigint`, false},
+	{"/client-exports/{id}/**", `select client_id from client_exports where id = $1::text::bigint`, false},
 	{"/tickets/{id}/**", `select client_id from tickets where id = $1`, false},
 	{"/contacts/{id}/**", `select client_id from contacts where id = $1`, false},
 	{"/vendors/{id}/**", `select client_id from vendors where id = $1`, true},

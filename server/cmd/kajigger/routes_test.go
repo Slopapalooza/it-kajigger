@@ -14,6 +14,7 @@ import (
 	"kajigger/internal/auth"
 	"kajigger/internal/billing"
 	"kajigger/internal/branding"
+	"kajigger/internal/clientexport"
 	"kajigger/internal/config"
 	"kajigger/internal/core"
 	"kajigger/internal/fields"
@@ -39,6 +40,7 @@ func TestEveryWriteRouteHasAPermission(t *testing.T) {
 		psa.Mount(api, priv, a)
 		billing.Mount(api, priv, a)
 		netbox.Mount(api, priv, a)
+		clientexport.Mount(priv, a)
 		rmm.Mount(api, priv, a)
 		jit.Mount(api, priv, a)
 		fields.Mount(priv, a)

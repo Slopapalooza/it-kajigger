@@ -17,6 +17,7 @@ type Entry = {
 const ENTITY_TYPES: { value: string; label: string; href?: (id: string, clientId: number | null) => string }[] = [
   { value: "user", label: "Technician" },
   { value: "client", label: "Client", href: (id) => `/c/${id}` },
+  { value: "client_export", label: "Client export", href: (_, c) => `${c ? `/c/${c}` : ""}/client-export` },
   { value: "device", label: "Device", href: (id, c) => `${c ? `/c/${c}` : ""}/devices/${id}` },
   { value: "device group", label: "Device group" },
   { value: "job", label: "Job" },

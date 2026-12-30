@@ -578,6 +578,11 @@ func (m *module) confirmIdentity(r *http.Request, u *auth.User, password, what s
 	return nil
 }
 
+// ConfirmIdentity is confirmIdentity for other modules: creating a client export asks for the password too.
+func ConfirmIdentity(a *app.App, r *http.Request, u *auth.User, password, what string) error {
+	return (&module{a: a}).confirmIdentity(r, u, password, what)
+}
+
 // PATCH /me: update own name and UI preferences.
 func (m *module) updateMe(w http.ResponseWriter, r *http.Request) error {
 	u := auth.From(r.Context())

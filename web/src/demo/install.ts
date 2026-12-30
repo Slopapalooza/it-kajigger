@@ -20,6 +20,7 @@ import { register as registerLibrary } from "./data/library";
 import { register as registerConfigurations } from "./data/configurations";
 import { register as registerCompliance } from "./data/compliance";
 import { register as registerPolicyTemplates } from "./data/policyTemplates";
+import { register as registerClientExport } from "./data/clientExport";
 
 export function installDemo() {
   // Order matters only where patterns overlap: the first registered route that matches answers.
@@ -35,6 +36,7 @@ export function installDemo() {
   registerPolicyTemplates();
   registerRmm();
   registerPsa();
+  registerClientExport();
   registerBilling();
   registerNetbox();
   registerJit();

@@ -8,7 +8,7 @@ import {
 import { FileSignature, FileText, FolderKanban, Gauge, Ghost, KeySquare, Mail, Mails, PackageCheck, ScreenShare, Signature } from "lucide-react";
 import { BarChart3, BookOpenCheck, CircleFadingArrowUp, CloudDownload, DatabaseBackup, History, MessageSquareText } from "lucide-react";
 import { Archive, Ban, ClipboardCheck, Hourglass, ShieldUser, UserPlus } from "lucide-react";
-import { FileStack, Folder, FolderLock, LibraryBig, Settings2 } from "lucide-react";
+import { FileStack, Folder, FolderLock, LibraryBig, PackageOpen, Settings2 } from "lucide-react";
 
 export type Counts = Record<string, number>;
 
@@ -153,7 +153,7 @@ export const NAV: NavSection[] = [
     ],
   },
   {
-    id: "docs", label: "Documentation", icon: BookOpen, badge: "expiring", perm: ["docs.view", "credentials.view"],
+    id: "docs", label: "Documentation", icon: BookOpen, badge: "expiring", perm: ["docs.view", "credentials.view", "clients.export"],
     children: [
       { label: "Knowledge base", path: "/documents", icon: BookOpen, perm: "docs.view" },
       { label: "Credentials", path: "/credentials", icon: KeyRound, perm: "credentials.view",
@@ -162,6 +162,8 @@ export const NAV: NavSection[] = [
       { label: "Certificates", path: "/certificates", icon: ShieldCheck, perm: "docs.view" },
       { label: "Software and licenses", path: "/licenses", icon: Disc3, perm: "docs.view" },
       { label: "Files", path: "/files", icon: Files, perm: "docs.view" },
+      { label: "Client export", path: "/client-export", icon: PackageOpen, perm: "clients.export", msp: true,
+        keywords: "hand off handoff offboarding leave leaving move moving another provider download everything keepass vault zip markdown" },
       { heading: "People" },
       { label: "Customer contacts", path: "/contacts", icon: Contact, perm: "docs.view", keywords: "people users",
         single: { label: "People", keywords: "contacts employees staff users" } },

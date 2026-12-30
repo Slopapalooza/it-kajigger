@@ -251,7 +251,9 @@ invoices, answer quotes, and read the knowledge base articles shared with them.
 **Documentation.** A knowledge base with version history, an encrypted credential vault (each reveal is audited,
 stored authenticator seeds show live codes, and a client's passwords import from the exports of the common password
 managers and browsers), domains and TLS certificates with expiry tracking, software licenses, files, and vendors, per
-client.
+client. When a client moves to another provider, an encrypted export hands over its passwords as a KeePass vault, its
+documentation as Markdown, and its files, and is deleted after the days you choose
+([docs/client-export.md](docs/client-export.md)).
 
 **Reports.** Time and utilization, tickets and SLAs, revenue, receivables aging, recurring revenue, device health, and
 a per-client summary.
@@ -452,6 +454,7 @@ software, or power state; use it on a machine you care about. More in [agent/REA
 | [docs/jit-capability-matrix.md](docs/jit-capability-matrix.md) | Which Windows configurations support which admin access route |
 | [docs/https.md](docs/https.md) | HTTPS handled by the server itself, with Let's Encrypt |
 | [docs/configurations.md](docs/configurations.md) | Configurations: named bundles of Windows settings applied by policy or to single devices |
+| [docs/client-export.md](docs/client-export.md) | Handing a client's passwords, documentation, and files over to another provider |
 | [docs/ghost-shell.md](docs/ghost-shell.md) | Ghost Shell design and safety rules |
 | [docs/single-company-mode.md](docs/single-company-mode.md) | What single company mode hides and keeps, and switching between modes |
 | [docs/self-update.md](docs/self-update.md) | Releases, one-click server updates, server backups, and updating by hand |

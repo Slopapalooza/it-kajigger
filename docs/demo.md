@@ -15,6 +15,7 @@ a fictional MSP, Brightline IT, and its clients Summit Ridge Accounting, Harborv
   not saved in the demo."
 - Importing credentials never reads the chosen file: any file previews as the same sample export, and the records the
   visitor imports appear in the list (without secrets) until the page is reloaded.
+- A client export is made in a few seconds and shows made-up keys. There is no file behind its download.
 - Ghost Shell works on a pretend computer behind each online device: services, processes, printers, and event logs
   change as the visitor works, and the terminal is a simulated PowerShell and Command Prompt that knows the common
   commands (`help` lists them). The front desk PC SRA-WS-102 has a print job stuck at the reception copier to fix.
@@ -76,6 +77,7 @@ The fake API lives in `web/src/demo/`:
 | `data/ghost-disk.ts` | What fills the pretend drives: Windows, programs, user profiles, temporary files, recycle bins, and what each kind of server keeps |
 | `data/ghost-space.ts` | Ghost Shell Disk space: a scan of that disk, its results by folder, and emptying temporary folders and the recycle bin |
 | `data/psa.ts`, `data/billing.ts` | Tickets and replies, contacts, documentation, time, invoices, quotes, and agreements |
+| `data/clientExport.ts` | Client exports: one that is ready, one that expired, and new ones that take a few seconds |
 | `data/netbox.ts` | NetBox objects per client, the same sites, racks, and networks `server/cmd/devseed` creates |
 | `data/jit.ts` | Admin access requests, sessions, rules, catalog, blocklist, audit, and settings |
 | `data/admin.ts` | Administration: API keys, the audit log, code signing, email templates and their previews, notification channels, single sign-on, ticket email, data retention, and the company logo. The audit log and the ticket email logs are built from the other modules' tickets, devices, and alerts |

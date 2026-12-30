@@ -453,6 +453,30 @@ func TestTarRoundTripAndEscapes(t *testing.T) {
 	}
 }
 
+// Client exports and their keys are deleted after a few days; a copy in a backup would be kept much longer.
+func TestBackupsLeaveClientExportsOut(t *testing.T) {
+	src := t.TempDir()
+	must(t, os.MkdirAll(filepath.Join(src, "exports"), 0o750))
+	must(t, os.MkdirAll(filepath.Join(src, "files", "exports"), 0o750))
+	must(t, os.WriteFile(filepath.Join(src, "exports", "secret"), []byte("12345"), 0o600))
+	must(t, os.WriteFile(filepath.Join(src, "files", "exports", "kept"), []byte("123"), 0o600))
+	if n, err := dirSize(src); err != nil || n != 3 {
+		t.Errorf("dirSize = %d, %v; want 3", n, err)
+	}
+	arch := filepath.Join(t.TempDir(), "a.tar.gz")
+	if _, err := tarDir(src, arch, false); err != nil {
+		t.Fatal(err)
+	}
+	dst := t.TempDir()
+	must(t, untar(arch, dst))
+	if _, err := os.Stat(filepath.Join(dst, "exports")); err == nil {
+		t.Error("the exports are in the backup")
+	}
+	if _, err := os.Stat(filepath.Join(dst, "files", "exports", "kept")); err != nil {
+		t.Error("another folder named exports is missing from the backup")
+	}
+}
+
 // The server can write the update volume, so a status.json it planted there must not steer the updater.
 func TestRecoverIgnoresStatusInTheUpdateVolume(t *testing.T) {
 	u, f, _ := setup(t)

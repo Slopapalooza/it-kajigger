@@ -184,7 +184,8 @@ The updater backs up the server's database and data folder on the Docker host: e
 and owned like the deployment folder, with:
 
 - `db.dump`: `pg_dump -Fc` run inside the Postgres container (same major version as the server's database).
-- `data.tar.gz`: the server's data volume (uploads, agent builds, the file library).
+- `data.tar.gz`: the server's data volume (uploads, agent builds, the file library), without client exports, which
+  must not outlive their expiry.
 - `backup.json`: the kind, the version that ran and the image it ran as, the newest migration, each file's size and
   SHA-256, when it was checked, the note, whether it is pinned, and the last test restore.
 

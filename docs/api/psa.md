@@ -7,7 +7,7 @@ Service desk and documentation endpoints. Source: `server/internal/psa`.
 - Base path `/api/v1`. All endpoints need a signed-in technician (session cookie or `Authorization: Bearer kjk_...`).
 - Every non-GET request from a browser session must send `X-Requested-With: kajigger`.
 - JSON bodies and responses, `snake_case` keys. The only non-JSON endpoints are `POST /files` (multipart) and
-  `GET /files/{id}/download` (file content).
+  `GET /files/{id}/download` (file content), and `GET /client-exports/{id}/download` (a ZIP file).
 - Errors: `{ "error": "message", "code": "..." }` (`code` is optional).
 
 | Status | Meaning |
@@ -446,6 +446,39 @@ after the record's own notes ("Other URLs:", "Fields:"). The folder, group, vaul
 `description`, with `/` between levels. A TOTP secret becomes `otp_secret` when it is 6 digits, 30 seconds, and SHA-1;
 any other one-time code (8 digits, HOTP, Steam) is kept in the notes with a warning. `password_changed_at` is the
 export's password date where it has one (Bitwarden JSON, Firefox) and the import time otherwise.
+
+---
+
+## Client exports `/client-exports`
+
+One encrypted ZIP with a client's passwords (a KeePass vault), documentation, and files, for its hand-off to another
+provider ([client-export.md](../client-export.md)). Every route needs `clients.export` and access to the client, and
+answers 404 `msp_only` in single company mode.
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| GET | `/client-exports?client_id=` | List, newest first; `limit` (default 50, max 200) and `offset` |
+| GET | `/client-exports/preview?client_id=` | What an export would hold: counts per kind, `file_bytes`, and `infrastructure` (whether the client has a NetBox tenant) |
+| POST | `/client-exports` | `{client_id, days?, include_notes?, password}` -> 201 with the export. `days` is 1 to 30 (default 7) and counts from when the file is ready. 403 `password_required` or `reauth_required`; 409 while another export of the client is being made; 507 `insufficient_storage` |
+| GET | `/client-exports/{id}` | One export |
+| POST | `/client-exports/{id}/reveal` | `{zip_key, vault_key}`. Audited |
+| GET | `/client-exports/{id}/download` | The whole file; ranges are ignored. Audited |
+| DELETE | `/client-exports/{id}` | Deletes the file and keys now, or stops an export that is being made. Answers the export |
+
+`reveal` and `download` answer 409 while the export is being made, and 410 `export_gone` once it expired or was
+deleted. API keys get 403 for them and for `POST`.
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `status` | enum | `queued`, `building`, `ready`, `failed`, `expired`, `deleted` |
+| `client_id`, `client_name` | int \| null, string | The name stays when the client is gone |
+| `days`, `include_notes` | int, bool | As asked |
+| `created_by_name`, `created_at`, `ready_at`, `expires_at` | | |
+| `ended_at`, `ended_by_name` | | When it expired, failed, or was deleted. `ended_by_name` is null when the server did it |
+| `error` | string \| null | Why it failed |
+| `warnings` | string[] | What could not be included |
+| `contents` | object | Counts per kind: `credentials`, `recovery_keys`, `admin_passwords`, `license_keys`, `wifi_keys`, `secret_fields`, `articles`, `files`, `contacts`, `vendors`, `domains`, `certificates`, `licenses`, `devices`, `infrastructure` |
+| `size`, `downloads`, `last_download_at` | | Bytes, and how often it was downloaded |
 
 ---
 

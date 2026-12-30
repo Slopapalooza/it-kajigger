@@ -53,7 +53,7 @@ func TestRestoreSummaries(t *testing.T) {
 // counts, what the server or a device writes by itself, and settings an administrator makes once.
 var notLost = strings.Fields(`
 	configuration_parts document_versions library_versions script_versions software_assignments ticket_materials
-	backup_monitor_jobs compliance_exceptions jit_rule_revisions jit_exceptions jit_grants jit_catalog_items
+	backup_monitor_jobs client_exports compliance_exceptions jit_rule_revisions jit_exceptions jit_grants jit_catalog_items
 	accounting_payouts agent_releases agent_rollouts agent_update_attempts deploy_id_aliases email_inbound email_outbox
 	enrollment_claims jobs jit_attempts jit_blocked_digests jit_capability_history jit_decisions jit_events jit_halts jit_keys
 	jit_leases jit_qr_challenges jit_requests jit_technician_suspensions library_uploads portal_sessions portal_tokens

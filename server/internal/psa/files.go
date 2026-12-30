@@ -58,6 +58,15 @@ func blobPath(a *app.App, sha string) (string, error) {
 	return filepath.Join(a.Cfg.DataDir, "files", sha[:2], sha), nil
 }
 
+// OpenBlob opens the stored content of a file by its SHA-256.
+func OpenBlob(a *app.App, sha string) (*os.File, error) {
+	path, err := blobPath(a, sha)
+	if err != nil {
+		return nil, err
+	}
+	return os.Open(path)
+}
+
 // spooledBlob is upload content written to a temporary file, hashed on the way through.
 type spooledBlob struct {
 	tmp  string

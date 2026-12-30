@@ -173,6 +173,7 @@ const permissions = [
   {"key": "billing.view", "group": "Billing", "label": "View billing", "help": "Invoices, payments, quotes, agreements, unbilled work, and purchases.", "write": false},
   {"key": "billing.edit", "group": "Billing", "label": "Manage billing", "help": "Create and send invoices and quotes, record payments and refunds, manage agreements and purchases.", "write": true},
   {"key": "clients.edit", "group": "Clients", "label": "Manage clients", "help": "Create, edit, and archive clients, and give contacts access to the client portal. Creating clients needs access to all clients.", "write": true},
+  {"key": "clients.export", "group": "Clients", "label": "Export clients", "help": "Make and download an encrypted file with everything stored for a client, for its hand-off to another provider. It holds every password, recovery key, document, and file of the client, also those the role does not show otherwise. Every export and download is in the audit log.", "write": true},
   {"key": "docs.view", "group": "Documentation", "label": "View documentation", "help": "Contacts, vendors, knowledge base, files, domains, certificates, and licenses.", "write": false},
   {"key": "docs.edit", "group": "Documentation", "label": "Edit documentation", "help": "Change those records.", "write": true},
   {"key": "credentials.view", "group": "Documentation", "label": "See credentials", "help": "The list of stored credentials, without their secrets.", "write": false},
