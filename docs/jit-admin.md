@@ -2877,9 +2877,16 @@ replace would hand that user the credential:
 - only administrators, SYSTEM, and TrustedInstaller can change the file or any folder above it.
 
 One that fails, or whose file is missing or unreadable, keeps the route off (`credential_providers_unverified`); the
-broker's log names it and says why. A credential provider filter always keeps it off (`credential_provider_filters`),
-because it can hide the password option or change what other providers send. The broker checks every 60 seconds, for
-every attempt, and again for every release, so an add-on that was added or replaced meanwhile counts at once.
+broker's log names it and says why. A revoked certificate fails the first check, but only once the device has the
+revocation in its cache, as the broker never asks over the network: the same add-on can pass on one device and fail on
+another, and can start to fail later. A provider whose `Disabled` value is 1 does not count, as Windows does not load
+it. From broker 0.1.53 neither does one for which Windows has nothing to load: no DLL, handler, `TreatAs`, or app
+package is registered for its class, as with providers that Windows itself no longer has. It counts again once one is
+registered.
+
+A credential provider filter always keeps the route off (`credential_provider_filters`), because it can hide the
+password option or change what other providers send. The broker checks every 60 seconds, for every attempt, and again
+for every release, so an add-on that was added or replaced meanwhile counts at once.
 
 The elevation provider is registered by the module's installer, which has no policy, so the running broker leaves it
 two values beside the install state (`HKLM\SOFTWARE\ITKJ\JIT`, writable by administrators only): `NativeOtherProviders`,

@@ -810,7 +810,10 @@ pub fn protected_component(path: &str) -> Result<String, String> {
     }
     let signature = authenticode::inspect(target, &file).evidence;
     if signature.state != crate::wire::signature_state::TRUSTED {
-        return Err(format!("its signature is {}", signature.state));
+        return Err(match signature.revocation.as_deref() {
+            Some(signer::revocation::REVOKED) => "the certificate it is signed with was revoked".into(),
+            _ => format!("its signature is {}", signature.state),
+        });
     }
     Ok(signature
         .subject

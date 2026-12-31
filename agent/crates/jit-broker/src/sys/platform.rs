@@ -628,6 +628,29 @@ pub struct ProviderEntry {
     pub dll: Option<String>,
     /// `Disabled` is 1 under its provider key: LogonUI does not load it.
     pub disabled: bool,
+    /// Nothing on this device says which program the class is, so Windows has nothing to load for it: an entry left
+    /// behind by something that is gone. False whenever that could not be read.
+    pub loads_nothing: bool,
+}
+
+/// Whether a class has no program at all: no `InprocServer32` with a default value, no handler, no other class that
+/// stands in for it (`TreatAs`), and no app package that brings it. Only "not found" counts; any other answer may hide
+/// a program.
+fn loads_nothing(classes: &RegKey, clsid: &str) -> bool {
+    let missing = |e: std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    let open = |path: String| classes.open_subkey_with_flags(path, KEY_QUERY_VALUE | KEY_WOW64_64KEY);
+    let no_server = match open(format!(r"CLSID\{clsid}\InprocServer32")) {
+        Ok(key) => key.get_raw_value("").is_err_and(missing),
+        Err(e) => missing(e),
+    };
+    no_server
+        && [
+            format!(r"CLSID\{clsid}\InprocHandler32"),
+            format!(r"CLSID\{clsid}\TreatAs"),
+            format!(r"PackagedCom\ClassIndex\{clsid}"),
+        ]
+        .into_iter()
+        .all(|path| open(path).is_err_and(missing))
 }
 
 const AUTHENTICATION: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication";
@@ -642,6 +665,7 @@ pub fn credential_provider_entries(which: &str) -> std::io::Result<Vec<ProviderE
         Err(e) => return Err(e),
     };
     let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let classes = hklm.open_subkey_with_flags(r"SOFTWARE\Classes", KEY_READ | KEY_WOW64_64KEY);
     let mut out = Vec::new();
     for clsid in root.enum_keys().take(256) {
         let clsid = clsid?;
@@ -657,7 +681,13 @@ pub fn credential_provider_entries(which: &str) -> std::io::Result<Vec<ProviderE
             .and_then(|k| k.get_value::<String, _>(""))
             .ok()
             .map(|raw| expand_system_root(&raw, &system_root));
-        out.push(ProviderEntry { clsid, dll, disabled });
+        let loads_nothing = dll.is_none() && classes.as_ref().is_ok_and(|c| loads_nothing(c, &clsid));
+        out.push(ProviderEntry {
+            clsid,
+            dll,
+            disabled,
+            loads_nothing,
+        });
     }
     Ok(out)
 }
@@ -677,6 +707,40 @@ pub(crate) fn expand_system_root(raw: &str, system_root: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a class without any program loads nothing: a DLL, a handler, a class that stands in for it, or an app
+    /// package each make it a real add-on again.
+    #[test]
+    fn a_class_without_a_program_loads_nothing() {
+        const CLSID: &str = "{2D8B3101-E025-480D-917C-835522C7F628}";
+        let name = format!(r"Software\itkj-test-classes-{}", std::process::id());
+        let hkcu = RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+        let _ = hkcu.delete_subkey_all(&name);
+        let (classes, _) = hkcu.create_subkey(&name).unwrap();
+        let mut seen = vec![("no class at all", loads_nothing(&classes, CLSID))];
+        let (server, _) = classes.create_subkey(format!(r"CLSID\{CLSID}\InprocServer32")).unwrap();
+        seen.push(("a server key without a DLL", loads_nothing(&classes, CLSID)));
+        server.set_value("", &r"C:\x\provider.dll").unwrap();
+        let with_dll = loads_nothing(&classes, CLSID);
+        server.set_value("", &1u32).unwrap();
+        let unreadable = loads_nothing(&classes, CLSID);
+        server.delete_value("").unwrap();
+        let mut others = Vec::new();
+        for path in [
+            format!(r"CLSID\{CLSID}\InprocHandler32"),
+            format!(r"CLSID\{CLSID}\TreatAs"),
+            format!(r"PackagedCom\ClassIndex\{CLSID}"),
+        ] {
+            classes.create_subkey(&path).unwrap();
+            others.push((path.clone(), loads_nothing(&classes, CLSID)));
+            classes.delete_subkey_all(&path).unwrap();
+        }
+        seen.push(("all removed again", loads_nothing(&classes, CLSID)));
+        hkcu.delete_subkey_all(&name).unwrap();
+        assert!(seen.iter().all(|(_, nothing)| *nothing), "{seen:?}");
+        assert!(!with_dll && !unreadable, "{with_dll} {unreadable}");
+        assert!(others.iter().all(|(_, nothing)| !nothing), "{others:?}");
+    }
 
     #[test]
     fn product_types_map_and_fail_closed() {
