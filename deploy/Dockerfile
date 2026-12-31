@@ -14,7 +14,7 @@ COPY web/ ./
 # vite.config.ts writes the build to ../server/web/dist
 RUN mkdir -p /src/server/web && npm run build
 
-FROM golang:1.26-alpine@sha256:4d2cf55d41880773be5cf6ad35fbdd53d3555d44e476a7892594482eac973bbe AS server
+FROM golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS server
 ARG VERSION=dev
 ARG COMMIT=
 ARG RELEASE_KEY=
