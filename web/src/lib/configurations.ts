@@ -132,7 +132,7 @@ export type ConfigPartState = {
   /** Group Policy settings only: the names of the settings behind the keys that are not applied, by key in lowercase. */
   key_labels?: Record<string, string>;
   /** State `acknowledged`: it failed, for a reason a technician acknowledged. */
-  acknowledged?: { at: string; by_name: string | null; note: string } | null;
+  acknowledged?: { at: string; by_name: string | null; note: string; /** It does not count against compliance either. */ excused?: boolean } | null;
 };
 
 /** A device of a configuration (`GET /rmm/configurations/{id}/devices`): one row per device, its worst part state. */

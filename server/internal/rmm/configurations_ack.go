@@ -3,6 +3,9 @@ package rmm
 // Acknowledged failures: a technician who knows that a part cannot apply on a device (BitLocker without a TPM) says so
 // once. The part then shows as acknowledged, not failed, until it fails for another reason. New revisions do not change
 // that. Once the part applies, the acknowledgment is gone: failing after that is news again.
+//
+// An acknowledged failure still counts against the device's compliance, unless the technician excused it as well. The
+// excuse covers the same reasons and ends with the acknowledgment.
 
 import (
 	"context"
@@ -30,6 +33,7 @@ const (
 // cfgAck is a technician's acknowledgment of a part's failure on a device.
 type cfgAck struct {
 	Reasons []string
+	Excused []string // those of Reasons that do not count against compliance either
 	Note    string
 	At      time.Time
 	By      *string
@@ -37,15 +41,25 @@ type cfgAck struct {
 
 // covers reports whether every one of the reasons was acknowledged.
 func (a *cfgAck) covers(reasons []string) bool {
-	if a == nil || len(reasons) == 0 {
-		return false
+	return a != nil && coversAll(a.Reasons, reasons)
+}
+
+// excuses reports whether every one of the reasons was excused from compliance.
+func (a *cfgAck) excuses(reasons []string) bool {
+	return a != nil && coversAll(a.Excused, reasons)
+}
+
+func coversAll(known, reasons []string) bool {
+	return len(reasons) > 0 && !slices.ContainsFunc(reasons, func(r string) bool { return !slices.Contains(known, r) })
+}
+
+// cfgPartReasons names why a part failed on a device, with the detail cfgDeviceState gave. What the server itself found
+// comes before anything the device reported.
+func cfgPartReasons(rp *resolvedPart, rep *dcReport, detail string) []string {
+	if rp != nil && rp.Problem != "" {
+		rep = nil
 	}
-	for _, r := range reasons {
-		if !slices.Contains(a.Reasons, r) {
-			return false
-		}
-	}
-	return true
+	return cfgFailReasons(detail, rep)
 }
 
 // cfgFailReasons names why a part failed: each failing setting with its detail, what failed for users (whoever they are:
@@ -84,7 +98,7 @@ func cfgFailReasons(detail string, rep *dcReport) []string {
 
 // loadCfgAcks reads acknowledgments by device and part; cond limits them ("a.device_id = $1").
 func (m *module) loadCfgAcks(ctx context.Context, cond string, args ...any) (map[int64]map[int64]*cfgAck, error) {
-	rows, err := m.a.DB.Query(ctx, `select a.device_id, a.part_id, a.reasons, a.note, a.acknowledged_at, u.name
+	rows, err := m.a.DB.Query(ctx, `select a.device_id, a.part_id, a.reasons, a.excused_reasons, a.note, a.acknowledged_at, u.name
 		from configuration_acknowledgments a left join users u on u.id = a.acknowledged_by where `+cond, args...)
 	if err != nil {
 		return nil, err
@@ -94,7 +108,7 @@ func (m *module) loadCfgAcks(ctx context.Context, cond string, args ...any) (map
 	for rows.Next() {
 		var did, pid int64
 		var a cfgAck
-		if err := rows.Scan(&did, &pid, &a.Reasons, &a.Note, &a.At, &a.By); err != nil {
+		if err := rows.Scan(&did, &pid, &a.Reasons, &a.Excused, &a.Note, &a.At, &a.By); err != nil {
 			return nil, err
 		}
 		if out[did] == nil {
@@ -158,6 +172,8 @@ type cfgAckRequest struct {
 	DeviceIDs []int64 `json:"device_ids"`
 	PartIDs   []int64 `json:"part_ids"`
 	Note      string  `json:"note"`
+	// Excuse, for acknowledging: whether the failures count against compliance no longer. Left out, that stays as it is.
+	Excuse *bool `json:"excuse"`
 }
 
 type cfgAckDevice struct {
@@ -223,14 +239,25 @@ func cfgAckWhere(devs []cfgAckDevice) string {
 	return fmt.Sprintf("%d devices", len(devs))
 }
 
-// POST /rmm/configurations/{id}/acknowledge {device_ids, part_ids?, note?}
+// POST /rmm/configurations/{id}/acknowledge {device_ids, part_ids?, note?, excuse?}
 //
 // Acknowledges what fails now. Reasons acknowledged earlier stay, so a part that alternates between two does not come back.
+// With excuse, what fails now does not count against the devices' compliance either; false takes that back.
 func (m *module) acknowledgeConfiguration(w http.ResponseWriter, r *http.Request) error {
 	ctx := r.Context()
 	id, name, in, devs, err := m.readCfgAck(r)
 	if err != nil {
 		return err
+	}
+	excuse := in.Excuse != nil && *in.Excuse
+	if excuse {
+		// The same permission and the same reason as excusing a device from a whole check.
+		if u := auth.From(ctx); u != nil && !u.Can("devices.manage") {
+			return httpx.Forbidden("excusing a failure from compliance needs the permission Manage devices")
+		}
+		if in.Note == "" {
+			return httpx.BadRequest("note: say why the failure is excused from compliance")
+		}
 	}
 	reports := map[int64]map[int64]*dcReport{}
 	ids := make([]int64, len(devs))
@@ -252,6 +279,10 @@ func (m *module) acknowledgeConfiguration(w http.ResponseWriter, r *http.Request
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
+		return err
+	}
+	acks, err := m.loadCfgAcks(ctx, "a.configuration_id = $1 and a.device_id = any($2)", id, ids)
+	if err != nil {
 		return err
 	}
 	resolver, err := m.newCfgResolver(ctx)
@@ -280,24 +311,32 @@ func (m *module) acknowledgeConfiguration(w http.ResponseWriter, r *http.Request
 				continue
 			}
 			rep := reports[d.id][rp.ID]
-			if state, detail := cfgDeviceState(rc, rp, rep); state == "failed" {
-				if rp.Problem != "" {
-					rep = nil
-				}
-				failing[rp.ID] = cfgFailReasons(detail, rep)
+			state, detail := cfgDeviceState(rc, rp, rep)
+			if state != "failed" {
+				continue
 			}
+			reasons, ack := cfgPartReasons(rp, rep, detail), acks[d.id][rp.ID]
+			// Without part_ids, a part that already is as asked keeps its own note.
+			if len(in.PartIDs) == 0 && (in.Excuse == nil && ack.covers(reasons) || excuse && ack.excuses(reasons)) {
+				continue
+			}
+			failing[rp.ID] = reasons
 		}
 		if len(failing) == 0 {
 			continue
 		}
 		if err := pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
 			for pid, reasons := range failing {
-				if _, err := tx.Exec(ctx, `insert into configuration_acknowledgments as a(device_id, part_id, configuration_id, reasons, note, acknowledged_by)
-					values($1, $2, $3, $4, $5, $6)
-					on conflict (device_id, part_id) do update set configuration_id = excluded.configuration_id, note = excluded.note,
+				// Without a new note, the one that says why an earlier reason is excused stays.
+				if _, err := tx.Exec(ctx, `insert into configuration_acknowledgments as a(device_id, part_id, configuration_id, reasons, note, acknowledged_by, excused_reasons)
+					values($1, $2, $3, $4, $5, $6, case when $8::boolean then $4::text[] else '{}' end)
+					on conflict (device_id, part_id) do update set configuration_id = excluded.configuration_id,
+						note = case when excluded.note = '' and $8::boolean is null and cardinality(a.excused_reasons) > 0 then a.note else excluded.note end,
 						acknowledged_by = excluded.acknowledged_by, acknowledged_at = now(),
-						reasons = (excluded.reasons || array(select x from unnest(a.reasons) x where not (x = any(excluded.reasons))))[1:$7]`,
-					d.id, pid, id, reasons, in.Note, uid, cfgAckReasonsMax); err != nil {
+						reasons = (excluded.reasons || array(select x from unnest(a.reasons) x where not (x = any(excluded.reasons))))[1:$7],
+						excused_reasons = case when $8::boolean is null then a.excused_reasons
+							else (excluded.excused_reasons || array(select x from unnest(a.excused_reasons) x where not (x = any(excluded.reasons))))[1:$7] end`,
+					d.id, pid, id, reasons, in.Note, uid, cfgAckReasonsMax, in.Excuse); err != nil {
 					return err
 				}
 			}
@@ -311,6 +350,9 @@ func (m *module) acknowledgeConfiguration(w http.ResponseWriter, r *http.Request
 	}
 	if parts > 0 {
 		summary := fmt.Sprintf("Acknowledged that the configuration %s fails on %s", name, cfgAckWhere(changed))
+		if excuse {
+			summary += ", and excused it from compliance"
+		}
 		if in.Note != "" {
 			summary += ": " + in.Note
 		}
@@ -325,7 +367,11 @@ func cfgAckMeta(devs []cfgAckDevice, in cfgAckRequest) map[string]any {
 	for i, d := range devs {
 		ids[i] = d.id
 	}
-	return map[string]any{"device_ids": ids, "part_ids": emptyIfNil(in.PartIDs)}
+	meta := map[string]any{"device_ids": ids, "part_ids": emptyIfNil(in.PartIDs)}
+	if in.Excuse != nil {
+		meta["excuse"] = *in.Excuse
+	}
+	return meta
 }
 
 // POST /rmm/configurations/{id}/unacknowledge {device_ids, part_ids?}

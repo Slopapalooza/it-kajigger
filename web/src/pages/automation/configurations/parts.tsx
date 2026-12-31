@@ -205,8 +205,8 @@ export function RotationLine({ r }: { r: ConfigRotation }) {
   );
 }
 
-/** Acknowledging a part's failure on the device shown, and taking that back. Absent for those who may not. */
-export type AckActions = { onAcknowledge: (part: ConfigPartState) => void; onUndo: (part: ConfigPartState) => void };
+/** Acknowledging a part's failure on the device shown, excusing it from compliance as well, and taking that back. Absent for those who may not. */
+export type AckActions = { onAcknowledge: (part: ConfigPartState) => void; onExcuse?: (part: ConfigPartState) => void; onUndo: (part: ConfigPartState) => void };
 
 function AckLine({ part, ack }: { part: ConfigPartState; ack?: AckActions }) {
   if (part.state === "failed" && ack) {
@@ -214,10 +214,16 @@ function AckLine({ part, ack }: { part: ConfigPartState; ack?: AckActions }) {
   }
   const a = part.acknowledged;
   if (!a) return null;
+  const link = (label: string, onClick: () => void) => (
+    <> · <button type="button" data-noclick onClick={(e) => { e.stopPropagation(); onClick(); }} className="font-medium text-brand-700 hover:underline">{label}</button></>
+  );
+  // The encryption check reports BitLocker's failures, so there is nothing to excuse here.
+  const excuse = part.type === "bitlocker" ? undefined : ack?.onExcuse;
   return (
     <p className="mt-0.5 text-[12.5px] break-words text-ink-500">
-      Acknowledged {a.by_name ? `by ${a.by_name} ` : ""}<Tooltip content={fmtDateTime(a.at)}><span>{timeAgo(a.at)}</span></Tooltip>{a.note && `: ${a.note}`}
-      {ack && <> · <button type="button" data-noclick onClick={(e) => { e.stopPropagation(); ack.onUndo(part); }} className="font-medium text-brand-700 hover:underline">Show as failed again</button></>}
+      Acknowledged{a.excused ? " and excused from compliance" : ""} {a.by_name ? `by ${a.by_name} ` : ""}<Tooltip content={fmtDateTime(a.at)}><span>{timeAgo(a.at)}</span></Tooltip>{a.note && `: ${a.note}`}
+      {excuse && link(a.excused ? "Change…" : "Excuse from compliance…", () => excuse(part))}
+      {ack && link("Show as failed again", () => ack.onUndo(part))}
     </p>
   );
 }

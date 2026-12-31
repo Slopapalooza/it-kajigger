@@ -14,6 +14,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"kajigger/internal/app"
 	"kajigger/internal/auth"
 	"kajigger/internal/compliance"
 	"kajigger/internal/db"
@@ -123,5 +124,17 @@ func TestComplianceAndDeviceReportAgreeOnUpdates(t *testing.T) {
 				t.Errorf("%s: the notes say %s", c.name, notes)
 			}
 		}
+	}
+
+	// Failures of configurations that were excused one by one are listed with their reasons.
+	of := compliance.ConfigurationsOf
+	t.Cleanup(func() { compliance.ConfigurationsOf = of })
+	compliance.ConfigurationsOf = func(context.Context, *app.App, []int64) (map[int64]compliance.Configurations, error) {
+		return map[int64]compliance.Configurations{deviceID: {Count: 1, Excused: []compliance.ExcusedFailure{
+			{Configuration: "Workstations", Part: "Background activity", Detail: "Access is denied", Reason: "Windows refuses the change"}}}}, nil
+	}
+	row := run("compliance")["rows"].([]any)[0].(map[string]any)
+	if why := fmt.Sprint(row["why"]); row["configurations"] != "Exception" || !strings.Contains(why, "Workstations (Background activity) excepted: Windows refuses the change") {
+		t.Errorf("an excused failure: %v, %s", row["configurations"], why)
 	}
 }
