@@ -2945,6 +2945,12 @@ D26 is the rule. `docs/jit-capability-matrix.md` holds the certification table a
   is `off`. The server reads any other value as `off` (D28), as it reads an unknown, null, or absent value (N14).
 - `surfaces[]` (section 12.2), `is_vm`, and `offline`.
 
+The report goes with the broker's `register` at every start. From broker 0.1.53 the broker also compares it every 60
+seconds, while it is connected, with the last one it sent, and sends `register` again when it differs, at most 8 times
+an hour for this reason. Earlier brokers send a changed report only at their next start, so on them a setting that
+allows a route takes effect on the device while the server still refuses the route. A broker whose key is retired or
+revoked, or that asked to retire it, does not send one: a `register` returns a retired record to `approved`.
+
 Two native row columns stay off the report: `prompt_limit_s` (section 11.6), which only the broker uses, and
 `long_command_lines` (section 11.3), for which the report gains a field before any row sets it.
 

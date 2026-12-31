@@ -781,6 +781,31 @@ mod tests {
     use super::*;
     use crate::wire::v2::UacFacts;
 
+    /// Turning on `native_other_providers` for a device with another product's sign-in add-on changes the report twice:
+    /// once the policy is in force, and once `repair` registered the elevation provider. The broker has to send both,
+    /// as the server refuses the route until a report calls it certified.
+    #[test]
+    fn allowing_other_add_ons_changes_the_report_at_each_step() {
+        let mut facts = candidate();
+        facts.security.credential_providers.third_party = 1;
+        facts.install.elevprov_registered = false;
+        let report = |f: &Facts| {
+            let caps = compute(f, &[], TESTED);
+            let native = &caps.routes.native_uac;
+            let shown = (native.state, native.reason.clone());
+            (shown, serde_json::to_value(&caps).unwrap())
+        };
+        let (shown, before) = report(&facts);
+        assert_eq!(shown, (RouteState::Unsupported, Some("credential_providers".into())));
+        facts.other_providers_allowed = true;
+        let (shown, allowed) = report(&facts);
+        assert_eq!(shown, (RouteState::Unsupported, Some("not_installed".into())));
+        facts.install.elevprov_registered = true;
+        let (shown, ready) = report(&facts);
+        assert_eq!(shown, (RouteState::Certified, None));
+        assert!(before != allowed && allowed != ready);
+    }
+
     /// The configuration the prototype measured (Windows 11 25H2, workgroup, standard user, console), everything
     /// installed.
     fn candidate() -> Facts {
