@@ -134,7 +134,7 @@ const SECTIONS: Section[] = [
       { kind: "choice", key: "native_auto_continue" },
       { kind: "bool", key: "native_other_providers", label: "Allow UAC prompt requests on devices with other sign-in add-ons", loosening: true, yesNo: true,
         help: "Remote support tools often install one, even when that feature is not in use. Windows loads it into every UAC prompt, where it could see the temporary administrator's credential. Every add-on must be validly signed and in a folder only administrators can change; otherwise UAC prompt requests stay off on that device.",
-        note: "Needs agent 0.1.52 or later. A change reaches a device within a few minutes." },
+        note: "Needs agent 0.1.53 or later. A device follows a change within about 15 minutes." },
       { kind: "num", key: "native_wait_s", label: "Tell the user the request is still waiting after", unit: "s", help: `The prompt stays open, and the user may choose No without losing the request. At most ${NATIVE_WAIT_MAX_S} seconds: Windows closes the prompt about two minutes after the last input.` },
       { kind: "num", key: "native_auth_s", label: "Take back the credential given to Windows after at most", unit: "s", advanced: true, help: "The temporary administrator's credential is closed when it signs in, or at this limit. This does not end work that already started; the end of the admin session does." },
       { kind: "num", key: "native_quiet_s", label: "End the admin session once no program has run for", unit: "s", advanced: true, help: "An admin session from a UAC prompt ends early when the temporary administrator has had no running program this long." },

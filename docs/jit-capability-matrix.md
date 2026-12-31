@@ -142,6 +142,7 @@ beside the released credential. The broker checks them in this order (`docs/jit-
 | A credential provider filter | `credential_provider_filters`, whatever the settings say |
 | A provider that is not validly signed, that someone other than an administrator can change, or whose file is missing or cannot be read | `credential_providers_unverified`, whatever the settings say |
 | Only providers that pass both checks | `credential_providers`, unless the setting `native_other_providers` is on |
+| A provider that is turned off (`Disabled` is 1) or, from broker 0.1.53, for which Windows has nothing to load | Not counted |
 
 ## 4. Surface table
 

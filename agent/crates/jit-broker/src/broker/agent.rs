@@ -180,8 +180,7 @@ fn set_online(shared: &Arc<Shared>, online: bool) {
         // Everything not yet acknowledged goes again, in `seq` order from the first one, then the current state.
         shared.resend_all(&mut core);
         if core.pins.is_none() {
-            let body = server::register_body(shared, &core);
-            shared.emit(&mut core, crate::wire::up::REGISTER, body);
+            server::register(shared, &mut core);
         }
         server::send_state(shared, &mut core);
     }

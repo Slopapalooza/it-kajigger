@@ -131,6 +131,9 @@ pub struct Core {
     /// Whether `register` went again on this server connection after a changed key was accepted (CN1, W3T3-N1).
     /// Reset when the link comes online.
     pub approval_registered: bool,
+    /// The capability report of the last `register` (`server::report_changes` sends another once it differs). `None`
+    /// until one was stored for sending.
+    pub reported: Option<Value>,
     /// Request revokes that came while their request was starting: local request ID to the revoke's reason
     /// (`lease::RequestRevoke`). The start refuses the request under the lock that would open its lease, or ends it
     /// as revoked. No time limit: an entry stands while its request starts (`lease::remember_revoked_start`).
@@ -190,6 +193,20 @@ pub fn reregister_after(state: KeyStatus, retire_sent: bool, reregistered: bool)
 /// `register` per connection, not one per pair.
 pub fn register_on_approval(before: KeyStatus, now: KeyStatus, registered: bool) -> bool {
     before == KeyStatus::ChangedPending && now == KeyStatus::Approved && !registered
+}
+
+/// Whether the broker sends `register` again because its capability report is `now` and the last one sent was `sent`
+/// (pure, D26). Only while `online`: a change seen offline is still a change at the first look after the link is back,
+/// so the outbox does not collect reports nobody needs. Never for a key the server retired or revoked, or once this
+/// process sent `retire`: a `register` returns a retired record to `approved` (contract 4.3).
+pub fn register_on_report(
+    sent: Option<&Value>,
+    now: &Value,
+    status: KeyStatus,
+    retire_sent: bool,
+    online: bool,
+) -> bool {
+    online && !retire_sent && !matches!(status, KeyStatus::Retired | KeyStatus::Revoked) && sent != Some(now)
 }
 
 /// The contents of `retired.json` (contract 4.1).
@@ -888,6 +905,7 @@ fn start() -> anyhow::Result<Shared> {
         retire: None,
         reregistered: false,
         approval_registered: false,
+        reported: None,
         revoked_starts: HashMap::new(),
     };
     let shared = Shared {
@@ -905,8 +923,7 @@ fn start() -> anyhow::Result<Shared> {
     };
     {
         let mut core = shared.lock();
-        let body = server::register_body(&shared, &core);
-        shared.emit(&mut core, up::REGISTER, body);
+        server::register(&shared, &mut core);
         if origin == KeyOrigin::Replaced {
             shared.report_event(
                 &mut core,
@@ -1409,9 +1426,9 @@ pub fn requester_json(r: &crate::wire::Requester) -> Value {
 #[cfg(test)]
 mod tests {
     use super::{
-        control_action, register_on_approval, reregister_after, retire_refusal, retired_json, supervisor_report,
-        supervisor_starting, Retire, CONTROL_MAX_AGE_S, SUPERVISOR_BOOT_GRACE_MS, SUPERVISOR_DEBOUNCE_MS,
-        SUPERVISOR_GRACE_MS,
+        control_action, register_on_approval, register_on_report, reregister_after, retire_refusal, retired_json,
+        supervisor_report, supervisor_starting, Retire, CONTROL_MAX_AGE_S, SUPERVISOR_BOOT_GRACE_MS,
+        SUPERVISOR_DEBOUNCE_MS, SUPERVISOR_GRACE_MS,
     };
     use crate::wire::KeyStatus;
 
@@ -1510,6 +1527,28 @@ mod tests {
             .map(|s| frame(*s, &mut registered))
             .collect();
         assert_eq!(sent, [false, true, false, false]);
+    }
+
+    /// D26: a report that differs from the last one sent goes out, and never one that would bring back a key the
+    /// server let go or one this process retired.
+    #[test]
+    fn a_changed_report_makes_the_broker_register_again() {
+        use KeyStatus::*;
+        let (old, new) = (
+            serde_json::json!({"state": "unsupported"}),
+            serde_json::json!({"state": "certified"}),
+        );
+        for status in [Approved, ChangedPending, Unknown] {
+            assert!(register_on_report(Some(&old), &new, status, false, true), "{status:?}");
+            assert!(register_on_report(None, &new, status, false, true), "none was stored");
+            assert!(!register_on_report(Some(&new), &new, status, false, true), "unchanged");
+            assert!(!register_on_report(Some(&old), &new, status, true, true), "retiring");
+            // Offline: the next look after the link is back still sees the change.
+            assert!(!register_on_report(Some(&old), &new, status, false, false));
+        }
+        for status in [Retired, Revoked] {
+            assert!(!register_on_report(Some(&old), &new, status, false, true), "{status:?}");
+        }
     }
 
     #[test]

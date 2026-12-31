@@ -31,6 +31,36 @@ pub fn register_body(shared: &Shared, core: &Core) -> Value {
     register_json(&shared.key.public_b64(), &shared.platform.os, caps, core.pins.as_ref())
 }
 
+/// Sends `register` and keeps the capability report it carried, which [`report_changes`] compares with.
+pub fn register(shared: &Shared, core: &mut Core) {
+    let body = register_body(shared, core);
+    let report = body["capabilities"].clone();
+    if shared.emit(core, up::REGISTER, body) {
+        core.reported = Some(report);
+    }
+}
+
+/// Sends `register` again when the capability report is no longer the one the server has (D26): the policy now allows
+/// other products' sign-in add-ons, `repair` registered the elevation provider, a UAC setting changed. The server
+/// refuses work on a route the report does not call certified, so an old report keeps a route off that works here.
+/// `admit` is asked last, once a report would go; a report it holds back is compared again at the next look.
+pub fn report_changes(shared: &Shared, admit: impl FnOnce() -> bool) {
+    // Read before the lock: this may read the device's facts again, which checks signatures.
+    let report = serde_json::to_value(super::caps::capabilities()).unwrap_or(Value::Null);
+    let mut core = shared.lock();
+    let changed = super::register_on_report(
+        core.reported.as_ref(),
+        &report,
+        core.file.key_status,
+        core.retire.is_some(),
+        core.online,
+    );
+    if changed && admit() {
+        log::info!("what this device supports has changed: registering again");
+        register(shared, &mut core);
+    }
+}
+
 /// The `register` body from its parts (the cross-side wire test builds it from fixed ones).
 pub fn register_json(
     public_key: &str,
@@ -211,8 +241,7 @@ fn on_pins(shared: &Arc<Shared>, body: Value) {
                 pins.grant_key_id
             );
             core.pins = Some(pins);
-            let body = register_body(shared, &core);
-            shared.emit(&mut core, up::REGISTER, body);
+            register(shared, &mut core);
             core.state_dirty = true;
         }
         Err(e) => {
@@ -270,8 +299,7 @@ fn on_key_status(shared: &Arc<Shared>, body: Value) {
             log::info!(
                 "the server says this broker key is retired, but this broker did not retire it: registering again"
             );
-            let body = register_body(shared, &core);
-            shared.emit(&mut core, up::REGISTER, body);
+            register(shared, &mut core);
         }
         if core.file.key_status == b.state {
             return;
@@ -294,8 +322,7 @@ fn on_key_status(shared: &Arc<Shared>, body: Value) {
         if super::register_on_approval(before, b.state, core.approval_registered) {
             core.approval_registered = true;
             log::info!("the server accepted this broker's changed key: registering again");
-            let body = register_body(shared, &core);
-            shared.emit(&mut core, up::REGISTER, body);
+            register(shared, &mut core);
         }
         b.state == KeyStatus::Revoked
     };
@@ -321,8 +348,7 @@ fn on_rotate(shared: &Arc<Shared>, body: Value) {
                 return;
             }
             core.pins = Some(next);
-            let body = register_body(shared, &core);
-            shared.emit(&mut core, up::REGISTER, body);
+            register(shared, &mut core);
             shared.report_event(
                 &mut core,
                 "key_rotated",

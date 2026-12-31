@@ -499,20 +499,29 @@ struct Others {
 /// provider from the count, as Windows documents for providers; a filter counts whatever its `Disabled` value, as nothing
 /// says Windows skips one (security review F16).
 fn third_party(which: &str, own: &[&str], system32: &std::path::Path) -> Others {
-    let honors_disabled = which == "Credential Providers";
-    let entries = match sys::platform::credential_provider_entries(which) {
-        Ok(entries) => entries,
-        Err(e) => {
-            return Others {
-                count: 1,
-                unverified: 1,
-                notes: vec![format!("{which} could not be read: {e}")],
-            };
-        }
-    };
+    match sys::platform::credential_provider_entries(which) {
+        Ok(entries) => others_among(entries, which, own, system32),
+        Err(e) => Others {
+            count: 1,
+            unverified: 1,
+            notes: vec![format!("{which} could not be read: {e}")],
+        },
+    }
+}
+
+/// [`third_party`] for a list already read. A provider for which Windows has nothing to load is only logged: no foreign
+/// code reaches the prompt through it, and many devices still list providers that Windows itself no longer has. It
+/// counts again as soon as a program is registered for it, as this runs for every attempt and every release.
+fn others_among(
+    entries: Vec<sys::platform::ProviderEntry>,
+    which: &str,
+    own: &[&str],
+    system32: &std::path::Path,
+) -> Others {
+    let providers = which == "Credential Providers";
     let mut others = Others::default();
     for entry in entries {
-        if (entry.disabled && honors_disabled) || own.iter().any(|c| c.eq_ignore_ascii_case(&entry.clsid)) {
+        if (entry.disabled && providers) || own.iter().any(|c| c.eq_ignore_ascii_case(&entry.clsid)) {
             continue;
         }
         let full = entry.dll.as_deref().map(|dll| {
@@ -526,6 +535,13 @@ fn third_party(which: &str, own: &[&str], system32: &std::path::Path) -> Others 
             .as_deref()
             .is_some_and(|dll| crate::evidence::windows_component(dll, system32))
         {
+            continue;
+        }
+        if providers && entry.loads_nothing {
+            others.notes.push(crate::util::clean_text(&format!(
+                "{which} {} (no DLL): not counted: Windows has nothing to load for it",
+                entry.clsid
+            )));
             continue;
         }
         others.count += 1;
@@ -781,8 +797,66 @@ mod tests {
     use super::*;
     use crate::wire::v2::UacFacts;
 
+    /// Turning on `native_other_providers` for a device with another product's sign-in add-on changes the report twice:
+    /// once the policy is in force, and once `repair` registered the elevation provider. The broker has to send both,
+    /// as the server refuses the route until a report calls it certified.
+    #[test]
+    fn allowing_other_add_ons_changes_the_report_at_each_step() {
+        let mut facts = candidate();
+        facts.security.credential_providers.third_party = 1;
+        facts.install.elevprov_registered = false;
+        let report = |f: &Facts| {
+            let caps = compute(f, &[], TESTED);
+            let native = &caps.routes.native_uac;
+            let shown = (native.state, native.reason.clone());
+            (shown, serde_json::to_value(&caps).unwrap())
+        };
+        let (shown, before) = report(&facts);
+        assert_eq!(shown, (RouteState::Unsupported, Some("credential_providers".into())));
+        facts.other_providers_allowed = true;
+        let (shown, allowed) = report(&facts);
+        assert_eq!(shown, (RouteState::Unsupported, Some("not_installed".into())));
+        facts.install.elevprov_registered = true;
+        let (shown, ready) = report(&facts);
+        assert_eq!(shown, (RouteState::Certified, None));
+        assert!(before != allowed && allowed != ready);
+    }
+
     /// The configuration the prototype measured (Windows 11 25H2, workgroup, standard user, console), everything
     /// installed.
+    /// An entry left behind without a program does not count as another product's add-on; one whose program could not be
+    /// read does, and so does a filter.
+    #[test]
+    fn an_entry_that_loads_nothing_is_not_an_add_on() {
+        let system32 = sys::fs::system_dir();
+        let entry = |dll: Option<&str>, loads_nothing: bool| sys::platform::ProviderEntry {
+            clsid: "{2D8B3101-E025-480D-917C-835522C7F628}".into(),
+            dll: dll.map(str::to_string),
+            disabled: false,
+            loads_nothing,
+        };
+        let among = |entries, which| {
+            let found = others_among(entries, which, &[], &system32);
+            assert_eq!(found.notes.len(), 1, "{found:?}");
+            (found.count, found.unverified, found.notes[0].clone())
+        };
+        let (count, unverified, note) = among(vec![entry(None, true)], "Credential Providers");
+        assert_eq!((count, unverified), (0, 0));
+        assert!(note.contains("nothing to load"), "{note}");
+        for (entry, which) in [
+            (entry(None, false), "Credential Providers"),
+            (
+                entry(Some(r"C:\itkj-no-such-folder\provider.dll"), false),
+                "Credential Providers",
+            ),
+            (entry(None, true), "Credential Provider Filters"),
+        ] {
+            let (count, unverified, note) = among(vec![entry], which);
+            assert_eq!((count, unverified), (1, 1), "{note}");
+            assert!(note.contains("not accepted"), "{note}");
+        }
+    }
+
     fn candidate() -> Facts {
         Facts {
             build: "10.0.26200.7840".into(),

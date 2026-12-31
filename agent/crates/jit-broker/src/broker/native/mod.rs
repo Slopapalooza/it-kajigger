@@ -80,6 +80,11 @@ const ROUTE_CHECK_EVERY: Duration = Duration::from_secs(60);
 /// Looks in a row that find the route not certified before the broker removes the provider's registration: one
 /// unreadable fact at start (a boot) does not undo an install.
 const ROUTE_MISSES: u32 = 2;
+/// At most this many capability reports because something changed (`server::report_changes`) in [`REPORT_WINDOW`]: a
+/// fact that keeps changing back and forth must not fill the server's report history. The newest state still goes out,
+/// once the window has room.
+const MAX_REPORTS: usize = 8;
+const REPORT_WINDOW: Duration = Duration::from_secs(60 * 60);
 
 /// The attempt registry and the signal for waiting `status` calls.
 struct State {
@@ -126,13 +131,18 @@ fn notify() {
 /// [`REFUSED_EVENT_WINDOW`]. Returns whether this one may go.
 fn admit_report(times: &Mutex<VecDeque<Instant>>, now: Instant) -> bool {
     let mut times = times.lock().unwrap_or_else(|e| e.into_inner());
+    admit(&mut times, now, MAX_REFUSED_EVENTS, REFUSED_EVENT_WINDOW)
+}
+
+/// Counts one more in `times` unless `max` were counted in the last `window`. Returns whether this one may go.
+fn admit(times: &mut VecDeque<Instant>, now: Instant, max: usize, window: Duration) -> bool {
     while times
         .front()
-        .is_some_and(|&t| now.saturating_duration_since(t) >= REFUSED_EVENT_WINDOW)
+        .is_some_and(|&t| now.saturating_duration_since(t) >= window)
     {
         times.pop_front();
     }
-    if times.len() >= MAX_REFUSED_EVENTS {
+    if times.len() >= max {
         return false;
     }
     times.push_back(now);
@@ -186,6 +196,8 @@ struct RouteWatch {
     serving: bool,
     misses: u32,
     clear_pending: bool,
+    /// When reports went out because something changed ([`MAX_REPORTS`]).
+    reports: VecDeque<Instant>,
 }
 
 impl RouteWatch {
@@ -256,6 +268,10 @@ impl RouteWatch {
         } else if steps.clear_state {
             self.clear_state();
         }
+        // This look read the facts again, so the report is a current one.
+        super::server::report_changes(shared, || {
+            admit(&mut self.reports, Instant::now(), MAX_REPORTS, REPORT_WINDOW)
+        });
     }
 
     fn clear_state(&mut self) {
@@ -1874,6 +1890,28 @@ mod tests {
             t0 + REFUSED_EVENT_WINDOW - Duration::from_millis(1)
         ));
         assert!(admit_report(&times, t0 + REFUSED_EVENT_WINDOW));
+    }
+
+    /// A fact that keeps changing back and forth: the reports stop at the limit, and go on once the window has room.
+    #[test]
+    fn changed_reports_are_capped_per_hour() {
+        let mut times = VecDeque::new();
+        let t0 = Instant::now();
+        for i in 0..MAX_REPORTS as u32 {
+            assert!(admit(
+                &mut times,
+                t0 + ROUTE_CHECK_EVERY * i,
+                MAX_REPORTS,
+                REPORT_WINDOW
+            ));
+        }
+        let later = t0 + ROUTE_CHECK_EVERY * MAX_REPORTS as u32;
+        assert!(!admit(&mut times, later, MAX_REPORTS, REPORT_WINDOW));
+        assert!(admit(&mut times, t0 + REPORT_WINDOW, MAX_REPORTS, REPORT_WINDOW));
+        assert!(
+            !admit(&mut times, t0 + REPORT_WINDOW, MAX_REPORTS, REPORT_WINDOW),
+            "one left the window, one came in"
+        );
     }
 
     fn open() -> Gate {
