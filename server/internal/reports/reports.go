@@ -817,7 +817,12 @@ func runCompliance(ctx context.Context, a *app.App, p *params) (*Result, error) 
 				case compliance.Unknown:
 					why = append(why, strings.TrimSuffix(x.Detail+". "+x.Fix, "."))
 				case compliance.Excepted:
-					why = append(why, c.Label+" excepted: "+d.Exceptions[c.ID].Reason)
+					if e, ok := d.Exceptions[c.ID]; ok {
+						why = append(why, c.Label+" excepted: "+e.Reason)
+					}
+				}
+				for _, e := range x.Excused {
+					why = append(why, fmt.Sprintf("%s (%s) excepted: %s", e.Configuration, e.Part, e.Reason))
 				}
 			}
 			r["why"] = strings.Join(why, ". ")

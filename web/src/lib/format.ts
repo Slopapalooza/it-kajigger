@@ -44,6 +44,14 @@ export function dateInput(v: unknown): string {
   return typeof v === "string" ? v.slice(0, 10) : "";
 }
 
+/** Value for <input type="date">: today in the browser's time zone, or that many days later. */
+export function dayInput(later = 0): string {
+  const d = new Date();
+  d.setDate(d.getDate() + later);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
 export function fmtBytes(n: unknown, digits = 1): string {
   const v = Number(n);
   if (!isFinite(v) || v <= 0) return "0 B";

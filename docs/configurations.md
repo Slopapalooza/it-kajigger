@@ -224,8 +224,8 @@ Compliance uses the same rule as the Patching page and **Reports › Device heal
 The check looks at every configuration the device should have, also one it has not reported yet:
 
 - One that failed, or that differs from a report-only configuration, makes the device **Not compliant**,
-  also when the failure is [acknowledged](#acknowledging-a-failure): to accept it for compliance, excuse the device. Only an
-  acknowledged BitLocker failure is left out, because **Drive encryption** already reports that drive.
+  also when the failure is only [acknowledged](#acknowledging-a-failure). A failure that is excused as well does not count.
+  An acknowledged BitLocker failure is left out either way, because **Drive encryption** already reports that drive.
 - One that is not applied yet makes it **Not known**: the device has not reported the current revision, waits for a restart,
   a download, or the network, or its agent is too old for a section. The check names these configurations.
 - A section that waits only for people to sign in counts as applied. The device applies it when they do.
@@ -267,9 +267,15 @@ that.
 ### Excusing a device
 
 A device's Overview has the same checks with what to do about each one. When a device cannot meet one, **Excuse** it with
-a reason and, if you like, a last day; it then counts as compliant without it. **Reports › Security compliance** lists
-the result per device, client, or requirement, with every exception and its reason, to print or export for an audit or
-a cyber insurance form.
+a reason; it then counts as compliant without it. **Reports › Security compliance** lists the result per device, client,
+or requirement, with every exception and its reason, to print or export for an audit or a cyber insurance form.
+
+- An excuse never ends unless you give it a last day, which must be after today. Updates of IT-Kajigger or of the agent do
+  not end it.
+- After its last day the device is **Not compliant** again. The device and the Compliance page then show when the excuse
+  ended and its reason, and **Excuse again** renews it.
+- Excusing a device from **Configurations** covers every configuration, also one that fails later. To accept a single
+  failure, such as one setting that Windows refuses to change, [excuse that failure](#acknowledging-a-failure) instead.
 
 ## When two configurations set the same thing
 
@@ -358,6 +364,12 @@ no longer holds back a pilot. To acknowledge the same on several devices, select
   section that fails.
 - Once the section has applied, the acknowledgment is gone: if it fails later, it shows as **Failed**.
 - **Show as failed again** takes the acknowledgment back.
+
+The device stays **Not compliant** while the failure is only acknowledged. When that failure does not matter for your
+security requirements, choose **Yes** under **Excuse from compliance** and say why, or **Excuse from compliance** next to
+a failure acknowledged earlier. It then no longer counts, and the compliance report lists it with the reason. The excuse
+covers only what fails now: another reason, or another setting, makes the device **Not compliant** again, and the excuse
+ends once the section has applied. It needs the permission **Manage devices**.
 
 ## Passwords
 

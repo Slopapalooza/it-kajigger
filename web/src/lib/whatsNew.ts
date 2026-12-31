@@ -54,6 +54,18 @@ export const WHATS_NEW: WhatsNewRelease[] = [
         link: "Open the settings",
         admin: true,
       },
+      {
+        title: "Excuse one failing part of a configuration",
+        body: "Acknowledge now asks whether to excuse the failure from compliance. With Yes and a reason, a device is no longer marked not compliant only because Windows refuses, say, to turn off News and Interests. If the part fails for another reason, the device shows again.",
+        to: "/configurations",
+        link: "Open Configurations",
+      },
+      {
+        title: "Excused devices no longer come back by surprise",
+        body: "An excuse from a compliance check never ends unless you choose a last day, which must now be after today. Once one has ended, the device says so, with its reason, and Excuse again renews it.",
+        to: "/compliance",
+        link: "Open Compliance",
+      },
     ],
   },
   {

@@ -175,13 +175,10 @@ func cfgPartsView(rc *resolvedConfig, reports map[int64]*dcReport, acks map[int6
 			"warnings": []string{}, "keys": []map[string]any{}, "users": []map[string]any{}, "applied_at": nil, "checked_at": nil,
 			"drift_corrections": 0, "last_drift_at": nil, "skipped_keys": []string{}, "overridden_by": []cfgOverride{}}
 		if st == "failed" {
-			from := rep
-			if rp != nil && rp.Problem != "" {
-				from = nil
-			}
-			if ack := acks[partID]; ack.covers(cfgFailReasons(det, from)) {
+			reasons := cfgPartReasons(rp, rep, det)
+			if ack := acks[partID]; ack.covers(reasons) {
 				st = "acknowledged"
-				row["state"], row["acknowledged"] = st, map[string]any{"at": ack.At, "by_name": ack.By, "note": ack.Note}
+				row["state"], row["acknowledged"] = st, map[string]any{"at": ack.At, "by_name": ack.By, "note": ack.Note, "excused": ack.excuses(reasons)}
 			}
 		}
 		if rep != nil {

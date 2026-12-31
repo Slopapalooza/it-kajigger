@@ -62,6 +62,7 @@ function Missing({ d, check, checks }: { d: ComplianceDevice; check: string; che
         const r = d.checks[c.id];
         if (!r) return null;
         const x = d.exceptions?.[c.id];
+        const ended = d.ended_exceptions?.[c.id];
         const tab = CHECK_TAB[c.id];
         return (
           <li key={c.id} className="text-[13px]">
@@ -70,6 +71,10 @@ function Missing({ d, check, checks }: { d: ComplianceDevice; check: string; che
               : <span className={cx("font-medium", r.state === "fail" ? "text-red-700" : "text-ink-600")}>{c.label}</span>}
             <span className="text-ink-600">: {checkDetail(r)}{r.state === "unknown" && r.fix ? `. ${r.fix}` : ""}</span>
             {x && r.state === "excepted" && <span className="block text-[12.5px] text-ink-500">Excused{x.until ? ` until ${fmtDate(x.until)}` : ""}: {x.reason}</span>}
+            {r.excused?.map((e) => <span key={`${e.configuration_id} ${e.part}`} className="block text-[12.5px] text-ink-500">Excused for {e.configuration_name}, {e.part}: {e.reason}</span>)}
+            {ended && !x && ["fail", "unknown"].includes(r.state) && (
+              <Link to={`/c/${d.client_id}/devices/${d.device_id}`} className="block text-[12.5px] text-amber-800 hover:underline">The excuse ended after {fmtDate(ended.until)}: {ended.reason}</Link>
+            )}
           </li>
         );
       })}

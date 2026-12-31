@@ -1,6 +1,7 @@
 package rmm
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -48,14 +49,28 @@ func TestAcknowledgedFailures(t *testing.T) {
 	if state != "applied" || parts[1]["state"] != "acknowledged" || parts[1]["detail"] != "TPM: No TPM was found." || parts[1]["acknowledged"] == nil {
 		t.Fatalf("acknowledged: %s %v", state, parts)
 	}
-	if got := configurationProgress([]resolvedConfig{*rc}, reports); len(got.Failed) != 0 || got.Count != 1 {
+	if got := configurationProgress([]resolvedConfig{*rc}, reports, acks); len(got.Failed) != 0 || got.Count != 1 {
 		t.Errorf("the encryption check reports an acknowledged BitLocker failure: %+v", got)
 	}
 	rc.Parts[1].Type = "hardening"
-	if got := configurationProgress([]resolvedConfig{*rc}, reports); strings.Join(got.Failed, ",") != rc.Name || len(got.Failed) != 1 {
+	if got := configurationProgress([]resolvedConfig{*rc}, reports, acks); strings.Join(got.Failed, ",") != rc.Name || len(got.Failed) != 1 || len(got.Excused) != 0 {
 		t.Errorf("acknowledging does not make a device compliant: %+v", got)
 	}
+	acks[12].Excused, acks[12].Note = acks[12].Reasons, "Replaced in March"
+	if got := configurationProgress([]resolvedConfig{*rc}, reports, acks); len(got.Failed) != 0 || len(got.Excused) != 1 ||
+		got.Excused[0].Part != "BitLocker" || got.Excused[0].Reason != "Replaced in March" || got.Excused[0].Detail != "TPM: No TPM was found." {
+		t.Errorf("excusing the failure does: %+v", got)
+	}
 	reports[12].Detail = "Secure Boot is off."
+	if got := configurationProgress([]resolvedConfig{*rc}, reports, acks); len(got.Failed) != 1 || len(got.Excused) != 0 {
+		t.Errorf("a new reason is not excused: %+v", got)
+	}
+	// Acknowledged as well, but not excused.
+	acks[12].Reasons = append(slices.Clone(acks[12].Reasons), reasons(reports[12])...)
+	if got := configurationProgress([]resolvedConfig{*rc}, reports, acks); len(got.Failed) != 1 || len(got.Excused) != 0 {
+		t.Errorf("a reason that is only acknowledged: %+v", got)
+	}
+	acks[12].Reasons = acks[12].Excused
 	if _, state, _, _ := cfgPartsView(rc, reports, acks, nil); state != "failed" {
 		t.Errorf("a new reason: %s", state)
 	}
@@ -64,6 +79,10 @@ func TestAcknowledgedFailures(t *testing.T) {
 	acks[12] = &cfgAck{Reasons: cfgFailReasons(cfgTooLarge, nil)}
 	if parts, _, _, _ := cfgPartsView(rc, reports, acks, nil); parts[1]["state"] != "acknowledged" {
 		t.Errorf("a problem the server found: %v", parts[1])
+	}
+	acks[12].Excused = acks[12].Reasons
+	if got := configurationProgress([]resolvedConfig{*rc}, reports, acks); len(got.Failed) != 0 || len(got.Excused) != 1 {
+		t.Errorf("a problem the server found, excused: %+v", got)
 	}
 	if cfgStateGroup("acknowledged") != "other" {
 		t.Error("an acknowledged failure counts as other")

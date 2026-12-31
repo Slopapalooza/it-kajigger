@@ -9,6 +9,7 @@
 // security" only reports.
 
 import { BACKGROUND, backgroundKeys } from "@/lib/configCatalog";
+import type { ExcusedFailure } from "@/lib/compliance";
 import { browserNames, CONFIG_AGENT, type ConfigDeviceCounts, type ConfigMode, type ConfigRollout, type RolloutRequest } from "@/lib/configurations";
 import { groupPolicyDraftOf, groupPolicyKeys } from "@/lib/policyTemplates";
 import { deviceByName, devices, type DemoDevice } from "./base";
@@ -470,13 +471,13 @@ function partState(d: DemoDevice, rec: Rec, part: Part, allSkipped: boolean, ind
 }
 
 /** Failures acknowledged in this visit, and one that was before: a PC whose vendor does not support Secure Boot. */
-const acks = new Map<string, { at: string; by_name: string; note: string }>();
+const acks = new Map<string, { at: string; by_name: string; note: string; excused: boolean }>();
 let acksSeeded = false;
 function ackOf(deviceId: number, part: { part_id: number; type: string; state: string }) {
   if (!acksSeeded) {
     acksSeeded = true;
     const pc = deviceByName("HVD-WS-102");
-    for (const r of records) for (const p of r.parts) if (p.type === "bitlocker") acks.set(`${pc.id}:${p.id}`, { at: daysAgo(9), by_name: "Jordan Ellis", note: "Drives the panoramic X-ray; its vendor does not support Secure Boot" });
+    for (const r of records) for (const p of r.parts) if (p.type === "bitlocker") acks.set(`${pc.id}:${p.id}`, { at: daysAgo(9), by_name: "Jordan Ellis", note: "Drives the panoramic X-ray; its vendor does not support Secure Boot", excused: false });
   }
   return part.state === "failed" ? acks.get(`${deviceId}:${part.part_id}`) : undefined;
 }
@@ -710,12 +711,17 @@ function allAdminPasswords(): Record<string, any>[] {
 }
 
 /** A device's configurations by state, for its compliance (compliance.ts). */
-export function configurationStates(d: DemoDevice): { name: string; state: string }[] {
+export function configurationStates(d: DemoDevice): { name: string; state: string; excused: ExcusedFailure[] }[] {
   return resolved(d).map(({ rec }) => {
     const one = deviceRows(rec).find((x) => x.device_id === d.id);
-    // An acknowledged failure still counts, except BitLocker's: the encryption check reports it.
-    const fails = one?.parts.some((p: { state: string; type: string }) => p.state === "acknowledged" && p.type !== "bitlocker");
-    return { name: rec.name, state: fails ? "failed" : String(one?.state) };
+    // An acknowledged failure still counts, unless it was excused too. BitLocker's does not: the encryption check reports it.
+    const known = (one?.parts ?? []).filter((p: { state: string; type: string }) => p.state === "acknowledged") as Record<string, any>[];
+    const fails = known.some((p) => p.type !== "bitlocker" && !p.acknowledged.excused);
+    const excused = known.filter((p) => p.acknowledged.excused).map((p) => ({
+      configuration_id: rec.id, configuration_name: rec.name, part: p.label, detail: p.detail ?? "", reason: p.acknowledged.note,
+      created_by_name: p.acknowledged.by_name, created_at: p.acknowledged.at,
+    }));
+    return { name: rec.name, state: fails ? "failed" : String(one?.state), excused };
   });
 }
 
@@ -900,12 +906,16 @@ export function register() {
     const only = ((c.body?.part_ids ?? []) as number[]).map(Number);
     const hit = new Set<number>();
     let n = 0;
+    const excuse = c.body?.excuse as boolean | undefined;
+    if (excuse && !String(c.body?.note ?? "").trim()) throw new DemoError(400, "note: say why the failure is excused from compliance", "bad_request");
     for (const d of deviceRows(recOf(c.params.id!)).filter((x) => ids.includes(x.device_id))) {
-      for (const p of d.parts as { part_id: number; state: string }[]) {
-        if (p.state !== (undo ? "acknowledged" : "failed") || (only.length && !only.includes(p.part_id))) continue;
+      for (const p of d.parts as { part_id: number; state: string; acknowledged?: { note: string; excused: boolean } }[]) {
+        const known = p.state === "acknowledged";
+        if (only.length ? !only.includes(p.part_id) : !undo && known && (excuse === undefined || p.acknowledged!.excused)) continue;
+        if (undo ? !known : !known && p.state !== "failed") continue;
         const key = `${d.device_id}:${p.part_id}`;
         if (undo) acks.delete(key);
-        else acks.set(key, { at: new Date().toISOString(), by_name: "Alex Morgan", note: String(c.body?.note ?? "") });
+        else acks.set(key, { at: new Date().toISOString(), by_name: "Alex Morgan", note: String(c.body?.note ?? "") || (excuse === undefined && p.acknowledged?.excused ? p.acknowledged.note : ""), excused: excuse ?? !!p.acknowledged?.excused });
         hit.add(d.device_id);
         n++;
       }

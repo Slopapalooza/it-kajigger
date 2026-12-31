@@ -139,9 +139,15 @@ func (m *module) writeDeviceCompliance(w http.ResponseWriter, r *http.Request, i
 	d := list[0]
 	httpx.OK(w, map[string]any{"checked": true, "state": d.State, "checks": complianceChecks(s, func(id string, row map[string]any) {
 		res := d.Results[id]
-		row["state"], row["detail"], row["fix"], row["exception"] = res.State, res.Detail, res.Fix, nil
+		row["state"], row["detail"], row["fix"], row["exception"], row["ended_exception"] = res.State, res.Detail, res.Fix, nil, nil
 		if x, ok := d.Exceptions[id]; ok {
 			row["exception"] = x
+		}
+		if x, ok := d.Ended[id]; ok {
+			row["ended_exception"] = x
+		}
+		if len(res.Excused) > 0 {
+			row["excused"] = res.Excused
 		}
 	})})
 	return nil
@@ -158,8 +164,9 @@ func complianceCheckOf(r *http.Request) (compliance.Check, error) {
 	return compliance.Check{}, httpx.NotFound("compliance check")
 }
 
-// PUT /rmm/devices/{id}/compliance/{check}/exception {reason, until?}: the device is excused from the check until that
-// day, or until the exception is removed.
+// PUT /rmm/devices/{id}/compliance/{check}/exception {reason, until?}: the device is excused from the check through that
+// day, or until the exception is removed. A last day of today is refused: the device would fail again tomorrow, which
+// nobody means who excuses it.
 func (m *module) putComplianceException(w http.ResponseWriter, r *http.Request) error {
 	ctx := r.Context()
 	id, err := httpx.ID(r, "id")
@@ -195,11 +202,11 @@ func (m *module) putComplianceException(w http.ResponseWriter, r *http.Request) 
 	}
 	var stored bool
 	err = m.a.DB.QueryRow(ctx, `insert into compliance_exceptions(device_id, check_id, reason, until, created_by)
-		select $1, $2, $3, $4::text::date, nullif($5, 0) where $4::text is null or $4::text::date >= current_date
+		select $1, $2, $3, $4::text::date, nullif($5, 0) where $4::text is null or $4::text::date > current_date
 		on conflict (device_id, check_id) do update set reason = excluded.reason, until = excluded.until, created_by = excluded.created_by, created_at = now()
 		returning true`, id, check.ID, in.Reason, in.Until, userIDOf(r)).Scan(&stored)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return httpx.BadRequest("until is in the past")
+		return httpx.BadRequest("until is the last day the device is excused, so it must be after today. Leave it empty for no end.")
 	}
 	if err != nil {
 		return err

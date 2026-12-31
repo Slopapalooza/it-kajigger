@@ -10,7 +10,9 @@ export type CheckState = "pass" | "fail" | "unknown" | "excepted" | "not_applica
 /** A check and what a device must have to pass it. `counted`: whether it decides if a device complies. */
 export type ComplianceCheck = { id: CheckId; label: string; requirement: string; counted: boolean };
 /** What a check found. `as_of` is when the device was last online, for an answer from then, and `then` what was wrong at that time. */
-export type CheckResult = { state: CheckState; detail: string; fix?: string; as_of?: string; then?: string };
+export type CheckResult = { state: CheckState; detail: string; fix?: string; as_of?: string; then?: string; excused?: ExcusedFailure[] };
+/** A failing part of a configuration that a technician excused by itself (it was acknowledged on the Configurations tab). */
+export type ExcusedFailure = { configuration_id: number; configuration_name: string; part: string; detail: string; reason: string; created_by_name: string | null; created_at: string };
 export type ComplianceException = { reason: string; until: string | null; created_by_name: string | null; created_at: string | null };
 export type ComplianceSettings = {
   checks: Record<string, boolean>; encryption_for: "laptops" | "workstations" | "all"; update_days: number; signature_days: number; stale_days: number;
@@ -23,11 +25,13 @@ export type ComplianceDevice = {
   device_id: number; device_name: string; client_id: number; client_name: string; device_type: string; role: string; os_name: string | null;
   online: boolean; last_seen_at: string | null; state: "pass" | "fail" | "unknown";
   checks: Record<string, CheckResult>; exceptions: Record<string, ComplianceException> | null;
+  /** Exceptions whose last day is over. */
+  ended_exceptions?: Record<string, ComplianceException> | null;
 };
 export type DeviceCompliance = {
   /** False for a device the checks are not for (not approved, or not Windows). */
   checked: boolean; state: "pass" | "fail" | "unknown" | null;
-  checks: (ComplianceCheck & CheckResult & { exception: ComplianceException | null })[];
+  checks: (ComplianceCheck & CheckResult & { exception: ComplianceException | null; ended_exception?: ComplianceException | null })[];
 };
 
 export const CHECK_STATE: Record<CheckState, { label: string; tone: Tone }> = {

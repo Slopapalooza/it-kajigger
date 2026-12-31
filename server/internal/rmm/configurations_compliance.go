@@ -62,6 +62,10 @@ func (m *module) complianceConfigurations(ctx context.Context, ids []int64) (map
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	acks, err := m.loadCfgAcks(ctx, "a.device_id = any($1)", ids)
+	if err != nil {
+		return nil, err
+	}
 	resolver, err := m.newCfgResolver(ctx)
 	if err != nil {
 		return nil, err
@@ -77,7 +81,7 @@ func (m *module) complianceConfigurations(ctx context.Context, ids []int64) (map
 		if err != nil {
 			return nil, err
 		}
-		out[d.id] = configurationProgress(list, reports[d.id])
+		out[d.id] = configurationProgress(list, reports[d.id], acks[d.id])
 	}
 	return out, nil
 }
@@ -85,9 +89,9 @@ func (m *module) complianceConfigurations(ctx context.Context, ids []int64) (map
 // configurationProgress sorts the configurations a device should have by how far it got with them. A part that waits only
 // for people to sign in counts as applied: it has nothing left to do on the device until then, and an account nobody uses
 // any more would keep it waiting for good. So does one that is not for this device, or that a stronger one overrides.
-// Acknowledging a failure does not make a device compliant: excusing it is the compliance page's own decision. Only for
-// BitLocker the failure is left to the encryption check, which reports the same drive.
-func configurationProgress(list []resolvedConfig, reports map[int64]*dcReport) compliance.Configurations {
+// Acknowledging a failure does not make a device compliant; excusing it as well does (configurations_ack.go). Only for
+// BitLocker an acknowledged failure is left to the encryption check, which reports the same drive.
+func configurationProgress(list []resolvedConfig, reports map[int64]*dcReport, acks map[int64]*cfgAck) compliance.Configurations {
 	var out compliance.Configurations
 	add := func(to *[]string, name string) {
 		if !slices.Contains(*to, name) {
@@ -101,10 +105,14 @@ func configurationProgress(list []resolvedConfig, reports map[int64]*dcReport) c
 		}
 		out.Count++
 		for j := range rc.Parts {
-			rep := reports[rc.Parts[j].ID]
-			state, _ := cfgDeviceState(rc, &rc.Parts[j], rep)
+			rp := &rc.Parts[j]
+			rep, ack := reports[rp.ID], acks[rp.ID]
+			state, detail := cfgDeviceState(rc, rp, rep)
 			switch {
-			case state == "failed" && rc.Parts[j].Type == bitlockerPartType && rep != nil && rep.Acked:
+			case state == "failed" && ack.excuses(cfgPartReasons(rp, rep, detail)):
+				out.Excused = append(out.Excused, compliance.ExcusedFailure{ConfigurationID: rc.ID, Configuration: rc.Name, Part: rp.Label,
+					Detail: detail, Reason: ack.Note, ByName: ack.By, At: ack.At})
+			case state == "failed" && rp.Type == bitlockerPartType && rep != nil && rep.Acked:
 			case state == "failed":
 				add(&out.Failed, rc.Name)
 			case state == "differs":

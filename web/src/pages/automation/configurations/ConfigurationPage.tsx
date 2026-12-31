@@ -138,9 +138,14 @@ function DevicesTab({ c, canRetry, onChanged }: { c: ConfigurationDetail; canRet
   const list = useList<ConfigDevice>(`/rmm/configurations/${c.id}/devices`, { ...scope.query, state: state || undefined, pilot: pilot || undefined }, { pageSize: 50, refetchInterval: 30_000 });
   const [busy, setBusy] = useState<number | "all" | null>(null);
   const [selected, setSelected] = useState<Set<string | number>>(new Set());
+  const canExcuse = useCanEdit("devices.manage");
   const acknowledge = useAcknowledge(() => { setSelected(new Set()); void list.refetch(); onChanged(); });
   useEffect(() => setSelected(new Set()), [state, pilot, list.q, list.page]);
-  const chosen = list.rows.filter((d) => selected.has(d.device_id) && d.state === "failed");
+  const picked = list.rows.filter((d) => selected.has(d.device_id));
+  const failing = picked.filter((d) => d.state === "failed");
+  // Without a failure among them, those whose acknowledged failures still count against compliance can be excused.
+  const excusable = canExcuse && !failing.length ? picked.filter((d) => d.parts?.some((p) => p.acknowledged && !p.acknowledged.excused && p.type !== "bitlocker")) : [];
+  const chosen = failing.length ? failing : excusable;
 
   const retry = async (deviceIds: number[]) => {
     setBusy(deviceIds.length === 1 ? deviceIds[0]! : "all");
@@ -213,8 +218,8 @@ function DevicesTab({ c, canRetry, onChanged }: { c: ConfigurationDetail; canRet
       onSelect={canRetry ? setSelected : undefined}
       bulk={
         <Button size="sm" icon={Check} disabled={!chosen.length}
-          onClick={() => acknowledge.ask({ configurationId: c.id, devices: chosen.map((d) => ({ id: d.device_id, name: d.device_name })) })}>
-          {chosen.length ? `Acknowledge failures on ${plural(chosen.length, "device")}…` : "None of them fails"}
+          onClick={() => acknowledge.ask({ configurationId: c.id, devices: chosen.map((d) => ({ id: d.device_id, name: d.device_name })), excuse: !failing.length })}>
+          {failing.length ? `Acknowledge failures on ${plural(failing.length, "device")}…` : excusable.length ? `Excuse ${plural(excusable.length, "device")} from compliance…` : "None of them fails"}
         </Button>
       }
       searchPlaceholder="Search devices…"

@@ -1,5 +1,5 @@
 // Compliance: the checks of server/internal/compliance on the demo's devices, worked out from the other fixtures (drives,
-// antivirus, updates, Windows builds, configurations), plus one excused device. The requirements can be changed until the
+// antivirus, updates, Windows builds, configurations), plus one excused device and an excuse that ended. The requirements can be changed until the
 // page is reloaded.
 
 import { keptText } from "@/lib/antivirusFacts";
@@ -26,7 +26,9 @@ let settings: ComplianceSettings = structuredClone(DEFAULTS);
 
 const exceptions = new Map<string, ComplianceException>([
   [`${deviceByName("HVD-WS-102").id}:encryption`, { reason: "Drives the panoramic X-ray; its vendor does not support Secure Boot", until: day(120), created_by_name: "Jordan Ellis", created_at: daysAgo(9) }],
+  [`${deviceByName("HVD-APP01").id}:firewall`, { reason: "The vendor of the imaging software asked for it during setup", until: day(-2), created_by_name: "Jordan Ellis", created_at: daysAgo(16) }],
 ]);
+const over = (x: ComplianceException) => !!x.until && x.until < day(0);
 
 const plural = (n: number) => (n === 1 ? "1 day" : `${n} days`);
 
@@ -87,6 +89,12 @@ function windows(d: DemoDevice): Result {
 
 function configurations(d: DemoDevice): Result {
   const all = configurationStates(d);
+  const excused = all.flatMap((c) => c.excused);
+  const r = configurationsApplied(all);
+  return excused.length ? { ...(r.state === "pass" ? { state: "excepted", detail: "All are applied, apart from excused failures" } : r), excused } : r;
+}
+
+function configurationsApplied(all: ReturnType<typeof configurationStates>): Result {
   const fix = "The device's Configurations tab shows why.";
   const of = (state: string) => all.filter((c) => c.state === state).map((c) => c.name).join(", ");
   if (!all.length) return { state: "not_applicable", detail: "No configuration applies to the device" };
@@ -103,11 +111,14 @@ const RUN: Record<CheckId, (d: DemoDevice) => Result> = { encryption, firewall, 
 function judge(d: DemoDevice) {
   const checks: Record<string, Result> = {};
   const excused: Record<string, ComplianceException> = {};
+  const ended: Record<string, ComplianceException> = {};
   let state: "pass" | "fail" | "unknown" = "pass";
   for (const c of CHECKS) {
     const r = RUN[c.id](d);
-    const x = exceptions.get(`${d.id}:${c.id}`);
+    const any = exceptions.get(`${d.id}:${c.id}`);
+    const x = any && !over(any) ? any : undefined;
     if (x) excused[c.id] = x;
+    else if (any) ended[c.id] = any;
     if (x && (r.state === "fail" || r.state === "unknown")) r.state = "excepted";
     checks[c.id] = r;
     if (!settings.checks[c.id]) continue;
@@ -116,7 +127,7 @@ function judge(d: DemoDevice) {
   }
   return {
     device_id: d.id, device_name: d.hostname, client_id: d.client_id, client_name: d.client_name, device_type: d.device_type, role: d.role, os_name: d.os_name,
-    online: d.online, last_seen_at: d.last_seen_at, state, checks, exceptions: excused,
+    online: d.online, last_seen_at: d.last_seen_at, state, checks, exceptions: excused, ended_exceptions: ended,
   };
 }
 type Judged = ReturnType<typeof judge>;
@@ -131,7 +142,7 @@ function ofDevice(id: string) {
   const d = devices.find((x) => String(x.id) === id);
   if (!d) throw new DemoError(404, "device not found", "not_found");
   const j = judge(d);
-  return { checked: true, state: j.state, checks: checksWith((c) => ({ ...j.checks[c]!, exception: j.exceptions[c] ?? null })) };
+  return { checked: true, state: j.state, checks: checksWith((c) => ({ ...j.checks[c]!, exception: j.exceptions[c] ?? null, ended_exception: j.ended_exceptions[c] ?? null })) };
 }
 
 /** `GET /reports/compliance` (server/internal/reports, runCompliance). */
@@ -172,7 +183,11 @@ function report(ctx: Ctx) {
       name: d.device_name, client: d.client_name, state: WORDS[d.state], ...Object.fromEntries(counted.map((c) => [c.id, WORDS[d.checks[c.id]!.state]])),
       why: counted.flatMap((c) => {
         const r = d.checks[c.id]!;
-        return r.state === "excepted" ? [`${c.label} excepted: ${d.exceptions[c.id]!.reason}`] : ["fail", "unknown"].includes(r.state) || r.as_of ? [r.detail] : [];
+        const x = d.exceptions[c.id];
+        return [
+          ...(r.state === "excepted" ? (x ? [`${c.label} excepted: ${x.reason}`] : []) : ["fail", "unknown"].includes(r.state) || r.as_of ? [r.detail] : []),
+          ...(r.excused ?? []).map((e) => `${e.configuration_name} (${e.part}) excepted: ${e.reason}`),
+        ];
       }).join(". "),
     })),
   };
@@ -201,6 +216,7 @@ export function register() {
   get("/rmm/devices/:id/compliance", (c) => ofDevice(c.params.id!));
   on("PUT", "/rmm/devices/:id/compliance/:check/exception", (c) => {
     if (!String(c.body?.reason ?? "").trim()) throw new DemoError(400, "reason: say why, in 1 to 500 characters on one line", "bad_request");
+    if (c.body.until && c.body.until <= day(0)) throw new DemoError(400, "until is the last day the device is excused, so it must be after today. Leave it empty for no end.", "bad_request");
     exceptions.set(`${c.params.id}:${c.params.check}`, { reason: String(c.body.reason).trim(), until: c.body.until || null, created_by_name: "Alex Morgan", created_at: new Date().toISOString() });
     return ofDevice(c.params.id!);
   });

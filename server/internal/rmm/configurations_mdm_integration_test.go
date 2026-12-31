@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -519,6 +520,15 @@ func TestConfigurationPilots(t *testing.T) {
 	exc := fmt.Sprintf("/devices/%d/compliance/firewall/exception", pilotDev)
 	call(400, "PUT", exc, map[string]any{"reason": ""})
 	call(400, "PUT", exc, map[string]any{"reason": "Lab", "until": "2020-01-01"})
+	// Today as the last day would bring the device back tomorrow.
+	var today string
+	if err := a.DB.QueryRow(ctx, `select current_date::text`).Scan(&today); err != nil {
+		t.Fatal(err)
+	}
+	call(400, "PUT", exc, map[string]any{"reason": "Lab", "until": today})
+	if !strings.Contains(lastBody, "must be after today") {
+		t.Fatalf("an excuse until today: %s", lastBody)
+	}
 	call(404, "PUT", fmt.Sprintf("/devices/%d/compliance/tpm/exception", pilotDev), map[string]any{"reason": "Lab"})
 	res = call(200, "PUT", exc, map[string]any{"reason": "Lab network", "until": time.Now().AddDate(1, 0, 0).Format("2006-01-02")})
 	if check("firewall")["state"] != "excepted" || check("firewall")["exception"].(map[string]any)["reason"] != "Lab network" || res["state"] != "fail" {
@@ -538,8 +548,20 @@ func TestConfigurationPilots(t *testing.T) {
 	}
 	call(400, "GET", "/compliance/devices?state=excepted", nil)
 	mustExec(t, ctx, a.DB, `update compliance_exceptions set until = current_date - 1 where device_id = $1`, pilotDev)
-	if res = call(200, "GET", fmt.Sprintf("/devices/%d/compliance", pilotDev), nil); check("firewall")["state"] != "fail" {
+	if res = call(200, "GET", fmt.Sprintf("/devices/%d/compliance", pilotDev), nil); check("firewall")["state"] != "fail" || check("firewall")["exception"] != nil {
 		t.Fatalf("an exception that ended still counts: %s", lastBody)
+	}
+	// It says so, on the device and in the list, and excusing the device again without an end lasts.
+	if x, _ := check("firewall")["ended_exception"].(map[string]any); x["reason"] != "Lab network" || x["until"] == nil {
+		t.Fatalf("the exception that ended is not shown: %s", lastBody)
+	}
+	call(200, "GET", fmt.Sprintf("/compliance/devices?client_id=%d&check=firewall&state=fail", clientID), nil)
+	if !strings.Contains(lastBody, `"ended_exceptions":{"firewall":{`) {
+		t.Fatalf("the exception that ended is not listed: %s", lastBody)
+	}
+	res = call(200, "PUT", exc, map[string]any{"reason": "Lab network"})
+	if check("firewall")["state"] != "excepted" || check("firewall")["ended_exception"] != nil || check("firewall")["exception"].(map[string]any)["until"] != nil {
+		t.Fatalf("excused again without an end: %s", lastBody)
 	}
 	call(200, "DELETE", exc, nil)
 	call(404, "DELETE", exc, nil)
@@ -581,6 +603,56 @@ func TestConfigurationPilots(t *testing.T) {
 		secondIs(c.state)
 		expect(c.state, pilotDev, c.want, c.detail)
 	}
+	// Acknowledging a failure leaves the device not compliant; excusing that failure does not, until it fails for another
+	// reason. The compliance report says why.
+	fails := func(detail string) {
+		t.Helper()
+		report(pilotDev, map[string]any{"id": firstPart, "revision": 1, "type": "wifi", "state": "applied"},
+			map[string]any{"id": secondPart, "revision": 1, "type": "wifi", "state": "failed", "detail": detail})
+	}
+	ack := func(code int, extra map[string]any) {
+		t.Helper()
+		body := map[string]any{"device_ids": []int64{pilotDev}}
+		maps.Copy(body, extra)
+		call(code, "POST", fmt.Sprintf("/configurations/%d/acknowledge", second), body)
+	}
+	fails("Access is denied")
+	ack(200, map[string]any{"note": "Known"})
+	expect("acknowledged only", pilotDev, "fail", "Failed: Check second")
+	ack(400, map[string]any{"excuse": true})
+	everyone := who
+	who = &auth.User{ID: userID, Name: "Editor", Perms: map[string]bool{"automation.edit": true, "devices.view": true}, AllClients: true}
+	ack(403, map[string]any{"excuse": true, "note": "Windows refuses the change"})
+	who = everyone
+	ack(200, map[string]any{"excuse": true, "note": "Windows refuses the change"})
+	expect("excused", pilotDev, "excepted", "apart from excused failures")
+	if x, _ := check("configurations")["excused"].([]any); len(x) != 1 || x[0].(map[string]any)["reason"] != "Windows refuses the change" ||
+		x[0].(map[string]any)["detail"] != "Access is denied" || res["state"] != "pass" && check("firewall")["state"] == "pass" {
+		t.Fatalf("the excused failure: %s", lastBody)
+	}
+	// Acknowledging again without saying whether to excuse changes neither the excuse nor its reason.
+	ack(200, nil)
+	expect("acknowledged again", pilotDev, "excepted", "apart from excused failures")
+	if !strings.Contains(lastBody, "Windows refuses the change") {
+		t.Fatalf("the reason is gone: %s", lastBody)
+	}
+	// A server or agent update reports the same failure again, and a new revision does not bring it back either.
+	fails("Access is denied")
+	expect("the same failure again", pilotDev, "excepted", "apart from excused failures")
+	fails("The disk is full")
+	expect("another reason", pilotDev, "fail", "Failed: Check second")
+	ack(200, nil)
+	expect("another reason, only acknowledged", pilotDev, "fail", "Failed: Check second")
+	fails("Access is denied")
+	expect("the excused reason again", pilotDev, "excepted", "apart from excused failures")
+	ack(200, map[string]any{"excuse": false, "note": "Counts again"})
+	expect("the excuse taken back", pilotDev, "fail", "Failed: Check second")
+	ack(200, map[string]any{"excuse": true, "note": "Windows refuses the change"})
+	secondIs("applied")
+	expect("it applied", pilotDev, "pass", "All are applied")
+	fails("Access is denied")
+	expect("the excuse ended when it applied", pilotDev, "fail", "Failed: Check second")
+	secondIs("applied")
 	// Changed since: the earlier revision does not count.
 	mustExec(t, ctx, a.DB, `update configurations set revision = 2 where id = $1`, first)
 	m.policies.clear()

@@ -24,7 +24,7 @@ const (
 	Pass          = "pass"
 	Fail          = "fail"
 	Unknown       = "unknown"        // the device has not reported enough to tell
-	Excepted      = "excepted"       // it fails, and a technician excused it
+	Excepted      = "excepted"       // it fails, and a technician excused the device or everything that fails
 	NotApplicable = "not_applicable" // the check is not for this device
 )
 
@@ -60,6 +60,19 @@ type Result struct {
 	// Then is what was wrong at that time, "" when nothing was. Detail says both in the business time zone, for reports;
 	// the pages put them together in the time zone of the browser.
 	Then string `json:"then,omitempty"`
+	// Excused are the failures of configurations that do not count, because a technician excused them one by one.
+	Excused []ExcusedFailure `json:"excused,omitempty"`
+}
+
+// ExcusedFailure is a part of a configuration that fails on the device for a reason a technician excused.
+type ExcusedFailure struct {
+	ConfigurationID int64     `json:"configuration_id"`
+	Configuration   string    `json:"configuration_name"`
+	Part            string    `json:"part"`
+	Detail          string    `json:"detail"` // what fails
+	Reason          string    `json:"reason"` // why that is all right
+	ByName          *string   `json:"created_by_name"`
+	At              time.Time `json:"created_at"`
 }
 
 // Exception excuses a device from a check.
@@ -159,6 +172,8 @@ type Device struct {
 	State      string               `json:"state"`
 	Results    map[string]Result    `json:"checks"`
 	Exceptions map[string]Exception `json:"exceptions"`
+	// Ended are the exceptions whose last day is over, so that a device which fails again says why.
+	Ended map[string]Exception `json:"ended_exceptions"`
 	// BlockedUpdates is how many critical and important updates the device lacks that do not count, because a technician
 	// or a rule blocked them.
 	BlockedUpdates int `json:"-"`
@@ -187,7 +202,8 @@ type Configurations struct {
 	Failed  []string // a part failed
 	Differ  []string // a report-only part differs
 	Waiting []string // a part is not applied yet, or the agent is too old for it
-	Unread  bool     // which ones it should have could not be read
+	Excused []ExcusedFailure
+	Unread  bool // which ones it should have could not be read
 }
 
 // ConfigurationsOf reads that for devices. The rmm package, which resolves policies and imports this one, sets it; a
@@ -207,8 +223,8 @@ func Load(ctx context.Context, a *app.App, s Settings, where string, args []any)
 			`+patching.LastSearchSQL("d")+`,
 			pt.n, pt.oldest, pt.blocked,
 			(select jsonb_object_agg(x.check_id, jsonb_build_object('reason', x.reason, 'until', x.until, 'created_at', x.created_at,
-				'created_by_name', (select u.name from users u where u.id = x.created_by)))
-				from compliance_exceptions x where x.device_id = d.id and (x.until is null or x.until >= current_date))
+				'created_by_name', (select u.name from users u where u.id = x.created_by), 'ended', coalesce(x.until < current_date, false)))
+				from compliance_exceptions x where x.device_id = d.id)
 		from devices d join clients c on c.id = d.client_id
 		left join lateral (select count(*) filter (where x.late) as n, min(x.missing_since) filter (where x.late) as oldest,
 				count(*) filter (where x.blocked) as blocked
@@ -231,10 +247,21 @@ func Load(ctx context.Context, a *app.App, s Settings, where string, args []any)
 			&f.lastScanAt, &f.overdue, &f.oldest, &d.BlockedUpdates, &exceptions); err != nil {
 			return nil, err
 		}
-		d.Exceptions = map[string]Exception{}
+		d.Exceptions, d.Ended = map[string]Exception{}, map[string]Exception{}
 		if len(exceptions) > 0 {
-			if err := json.Unmarshal(exceptions, &d.Exceptions); err != nil {
+			var all map[string]struct {
+				Exception
+				Ended bool `json:"ended"`
+			}
+			if err := json.Unmarshal(exceptions, &all); err != nil {
 				return nil, err
+			}
+			for id, x := range all {
+				if x.Ended {
+					d.Ended[id] = x.Exception
+				} else {
+					d.Exceptions[id] = x.Exception
+				}
 			}
 		}
 		found, ids = append(found, &f), append(ids, d.ID)
@@ -550,6 +577,12 @@ func updates(f *facts, s Settings, now time.Time) Result {
 }
 
 func configurations(f *facts) Result {
+	r := configurationsApplied(f)
+	r.Excused = f.configs.Excused
+	return r
+}
+
+func configurationsApplied(f *facts) Result {
 	const fix = "The device's Configurations tab shows why."
 	c := f.configs
 	switch {
@@ -563,6 +596,8 @@ func configurations(f *facts) Result {
 		return Result{State: Fail, Detail: "Differs from: " + strings.Join(c.Differ, ", "), Fix: fix}
 	case len(c.Waiting) > 0:
 		return Result{State: Unknown, Detail: "Not applied yet: " + strings.Join(c.Waiting, ", "), Fix: fix}
+	case len(c.Excused) > 0:
+		return Result{State: Excepted, Detail: "All are applied, apart from excused failures"}
 	}
 	return Result{State: Pass, Detail: "All are applied"}
 }
