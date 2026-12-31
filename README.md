@@ -29,30 +29,51 @@ later is one setting and changes no data ([docs/single-company-mode.md](docs/sin
 
 ## Our security commitment
 
-IT-Kajigger's agent runs as SYSTEM on every computer you manage, and its server stores your clients' passwords. Before
-you install it, you should know how we work.
+IT-Kajigger's agent runs as SYSTEM on every computer you manage, and its server stores your clients' passwords. That
+is a lot of trust to ask for, so we work to earn it at every step, from the first design decision to the update that
+reaches your server.
 
-AI writes most of our code, so nothing gets into `main` unchecked. Every change goes through a pull request, the
-maintainer's own included. GitHub refuses it until the server, web, and agent tests pass, along with a scan for known
-vulnerabilities in the libraries we use. A bug fix comes with a test that fails without it. If a change adds a way to
-edit data and nobody has decided who may use it, a test fails. CodeQL looks for security mistakes in every change, and
-every night we feed the server's parsers broken input to see if they crash.
-[docs/development.md](docs/development.md) lists all the checks.
+We design for the day something goes wrong. The agent makes one outbound connection to your server, so you never open
+a port on a client's network. The server encrypts stored passwords and tokens with a master key that you hold. Our
+[threat model](docs/threat-model.md) goes through what each kind of attacker could do, from a stolen technician
+account to a compromised server, and says plainly where nothing stops them.
 
-A person signs every release. GitHub builds it from this source, and the maintainer signs it on their own computer with
-a key GitHub never holds. Your server refuses an update without that signature, and you can
-[check a release yourself](docs/verify-a-release.md).
+No change reaches `main` on a single check. We write the code with Claude, then have Claude review every change again
+before it becomes a pull request. GitHub refuses to merge that pull request, even from the maintainer, until the
+server, web, and agent tests pass, along with a scan for known vulnerabilities in the libraries we use. The maintainer
+decides what gets built and what gets merged.
 
-One maintainer runs the project, decides what gets built, and is the only person with write access.
-[GOVERNANCE.md](GOVERNANCE.md) lists what that access covers and what happens if the maintainer is gone.
+We also go looking for trouble. CodeQL checks every change for security mistakes, and every night we throw broken
+input at the server's parsers to see if they crash. Every bug fix comes with a test that fails without it, and a test
+fails if a change adds a way to edit data without saying who may use it. Twice so far, Claude has reviewed the whole
+codebase end to end, and we shipped the fixes. [docs/development.md](docs/development.md) lists every check.
 
-Found a security problem? [Report it privately](SECURITY.md). We answer within a week. Once we confirm the problem, we
+A person signs every release. GitHub builds it from the public source and signs a statement that says so, then the
+maintainer signs it offline with a key GitHub never holds. Each release comes with a software bill of materials (SBOM)
+in CycloneDX format for the server, the web interface, and the agent, so you can see exactly which libraries are
+inside. You can [check all of it yourself](docs/verify-a-release.md).
+
+Updates get the same care. Your server refuses an update without the maintainer's signature, backs up its database
+before installing one, and rolls back on its own if the new version fails its health check. Agents install only builds
+that your own server signed. A new agent build goes to a pilot group first, and the rollout stops itself if updated
+devices don't come back.
+
+We measure ourselves against the Open Source Security Foundation's standards, in public. IT-Kajigger has earned the
+[OpenSSF Best Practices](https://www.bestpractices.dev/projects/19083) badge and
+[OpenSSF Baseline](https://www.bestpractices.dev/projects/19083/baseline-1) Level 1, and we are working toward Level 2.
+Every week, [OpenSSF Scorecard](https://scorecard.dev/viewer/?uri=github.com/Slopapalooza/it-kajigger) grades how well
+the repository is protected, and anyone can read the score. Our release builds meet SLSA Build Level 2, by our own
+assessment.
+
+If you find a security problem, [report it privately](SECURITY.md). We answer within a week. Once we confirm it, we
 aim to release a fix within 7 days if it is critical and 30 days if it is high severity. Then we publish an advisory
 that says what was wrong and credits you, unless you'd rather not be named.
 
-Two gaps remain: no second person reviews the code, and nobody independent has assessed its security. Our
-[threat model](docs/threat-model.md) goes through what each kind of attacker could do, including where nothing stops
-them. Read it before you trust us with your clients.
+IT-Kajigger is a very young project. Its first public release was in December 2026, and a reputation for trust takes
+years to earn. Most of that work is still ahead of us, and we plan to do it in the open. One maintainer runs the
+project today ([GOVERNANCE.md](GOVERNANCE.md)). We still need a second person reviewing the code and an independent
+security assessment, and we want both. Until then, everything above is public, so you can check our work instead of
+taking our word for it.
 
 ## Contents
 

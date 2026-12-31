@@ -5,8 +5,9 @@ person decides, and what is still missing.
 
 ## What checks every change
 
-GitHub refuses a change to `main` until the first four checks below have passed on it. That holds for everyone, the
-maintainer included, so changes go through pull requests.
+Before a change becomes a pull request, AI reviews it again for mistakes and security problems. GitHub then refuses
+the change to `main` until the first four checks below have passed on it. That holds for everyone, the maintainer
+included, so changes go through pull requests.
 
 | Check | When | What |
 |---|---|---|
