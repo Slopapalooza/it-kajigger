@@ -33,7 +33,7 @@ sysinfo = { version = "0.37", default-features = false, features = ["system", "d
 sha2 = "0.11"
 base64 = "0.23"
 # Software icons (inventory/software.rs); the tray already uses it.
-png = "0.17"
+png = "0.18"
 fastrand = "2"
 # Ed25519 for the signed publisher list (section 10); already in the tree through rustls.
 ring = "0.17"
