@@ -20,6 +20,10 @@ type agentConn struct {
 	// it could not be read: the next heartbeat tries again).
 	signingVer  atomic.Uint64
 	updateCheck atomic.Int64 // unix time the device was last considered for an agent update
+	// offer is the agent update this connection was last sent (agentupdate.go, openOffer). offerMu has one offer decided
+	// and sent before the next is considered.
+	offerMu sync.Mutex
+	offer   atomic.Pointer[updateOffer]
 	// bitlockerForce is the unix time a technician asked to look at BitLocker again (policy_refresh.go), until the drive
 	// report asked for then has come in.
 	bitlockerForce atomic.Int64

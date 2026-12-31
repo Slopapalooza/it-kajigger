@@ -198,9 +198,11 @@ const (
 	// maxUpdateFailures is when the server stops offering a version to a device by itself.
 	maxUpdateFailures = 5
 	// maxUnansweredOffers is how often a version is offered to a device that never starts on it before
-	// the attempt counts as failed. A connected device is offered about every five minutes, and an agent
-	// that is waiting for running jobs gives up by itself after an hour.
+	// the attempt counts as failed. A device is offered it when it connects and then every updateOfferStands.
 	maxUnansweredOffers = 36
+	// updateOfferStands is how long an offer stands on a connection before it is repeated, unless the device
+	// reports a failure earlier. An agent that is waiting for running jobs gives up by itself after an hour.
+	updateOfferStands = time.Hour
 	// updateStartedGrace is how long a started update may take before it counts as failed.
 	updateStartedGrace = 20 * time.Minute
 	// updateCheckEvery is how often a connected device is reconsidered.
@@ -257,6 +259,33 @@ type updateDecision struct {
 	Reason    string `json:"reason"`
 	downgrade bool
 	os, arch  string
+}
+
+// updateOffer is an `update` message a connection was sent.
+type updateOffer struct {
+	version string
+	at      time.Time
+}
+
+// openOffer returns the offer a connected device may still be working on, or nil: sent on its current connection less
+// than updateOfferStands ago, and not reported as failed since. Nothing else is offered meanwhile, whatever the version:
+// an agent handles one update at a time, and agents before 0.1.53 answer the third offer they get during an update by
+// starting a second update that writes to the same files.
+func (m *module) openOffer(ctx context.Context, deviceID int64) (*updateOffer, error) {
+	c := m.hub.get(deviceID)
+	if c == nil {
+		return nil, nil
+	}
+	o := c.offer.Load()
+	if o == nil || time.Since(o.at) >= updateOfferStands {
+		return nil, nil
+	}
+	var open bool
+	if err := m.a.DB.QueryRow(ctx, `select exists (select 1 from agent_update_attempts where device_id = $1 and version = $2
+		and status in ('offered', 'started'))`, deviceID, o.version).Scan(&open); err != nil || !open {
+		return nil, err
+	}
+	return o, nil
 }
 
 type updateDevice struct {
@@ -393,6 +422,10 @@ func (m *module) decideUpdate(ctx context.Context, deviceID int64) (updateDecisi
 		dec.State, dec.Reason = "waiting", "the device has just updated; the next update is offered two minutes after the last one"
 		return dec, nil
 	}
+	if m.bundling.Load() {
+		dec.State, dec.Reason = "waiting", "the server is still adding the builds that came with its own update; the update is offered when they are all in"
+		return dec, nil
+	}
 
 	var status string
 	var failures int
@@ -404,6 +437,16 @@ func (m *module) decideUpdate(ctx context.Context, deviceID int64) (updateDecisi
 	}
 	if status == "started" && startedAt != nil && time.Since(*startedAt) < updateStartedGrace {
 		dec.State, dec.Reason = "waiting", "the update is in progress"
+		return dec, nil
+	}
+	if o, err := m.openOffer(ctx, deviceID); err != nil {
+		return dec, err
+	} else if o != nil {
+		at := o.at.UTC().Format("Jan 2 15:04 UTC")
+		dec.State, dec.Reason = "waiting", "offered "+at+"; the device is downloading it or waiting for running jobs to finish"
+		if o.version != dec.Target {
+			dec.Reason = "the device is still working on " + o.version + ", offered " + at
+		}
 		return dec, nil
 	}
 	if dec.Source != "manual" {
@@ -436,6 +479,10 @@ func (m *module) considerUpdate(ctx context.Context, c *agentConn) bool {
 		return false
 	}
 	c.updateCheck.Store(time.Now().Unix())
+	// Several changes at once have the device considered several times side by side; the first one's offer must be
+	// recorded before the next one decides.
+	c.offerMu.Lock()
+	defer c.offerMu.Unlock()
 	dec, err := m.decideUpdate(ctx, c.deviceID)
 	if err != nil {
 		slog.Warn("decide agent update", "device", c.deviceID, "err", err)
@@ -487,6 +534,7 @@ func (m *module) considerUpdate(ctx context.Context, c *agentConn) bool {
 	if !c.push(frame) {
 		return false
 	}
+	c.offer.Store(&updateOffer{version: dec.Target, at: time.Now()})
 	if first {
 		m.a.LogActivity(ctx, app.Activity{DeviceID: c.deviceID, Kind: "agent.update_offered",
 			Message: fmt.Sprintf("Agent update to %s offered (%s)", dec.Target, map[string]string{"rollout": "rollout", "pin": "pinned by policy", "manual": "requested by a technician"}[dec.Source]),

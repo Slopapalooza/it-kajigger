@@ -34,6 +34,8 @@ pub const CERT_E_CHAINING: u32 = 0x800B_010A;
 pub const CERT_E_REVOKED: u32 = 0x800B_010C;
 pub const TRUST_E_EXPLICIT_DISTRUST: u32 = 0x800B_0111;
 pub const TRUST_E_BAD_DIGEST: u32 = 0x8009_6010;
+/// Windows could not open or read the file. The steps report no error then, and there is no signer.
+pub const CRYPT_E_FILE_ERROR: u32 = 0x8009_2003;
 
 /// What Windows said about a file's embedded signature.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,6 +159,11 @@ pub fn decide(signature: &FileSignature, publishers: &[Publisher]) -> Result<Acc
     }
     if signature.object_error != 0 || signature.signature_error != 0 || signature.trust_result == TRUST_E_BAD_DIGEST {
         return Err("the file's signature is damaged, or the file was changed after it was signed".to_string());
+    }
+    if signature.trust_result == CRYPT_E_FILE_ERROR {
+        return Err(
+            "Windows could not open the file to check its signature; another program may be using it".to_string(),
+        );
     }
     let Some(signer) = &signature.signer else {
         return Err("Windows could not tell who signed the file".to_string());
@@ -528,6 +535,13 @@ mod tests {
         assert_eq!(
             decide(&nobody, &publishers),
             Err("Windows could not tell who signed the file".to_string())
+        );
+
+        // Nothing is known about a file Windows could not open, so nothing is said about its signature.
+        nobody.trust_result = CRYPT_E_FILE_ERROR;
+        assert_eq!(
+            decide(&nobody, &publishers),
+            Err("Windows could not open the file to check its signature; another program may be using it".to_string())
         );
     }
 
