@@ -15,7 +15,7 @@ kajigger-common.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
-png = "0.17"
+png = "0.18"
 # Desktop previews (protocol section 13). No dependencies of its own; its DCT is derived from the Independent JPEG
 # Group's code (see agent/README.md for the acknowledgment the IJG license asks for).
 jpeg-encoder = { version = "0.7", default-features = false, features = ["std"] }
@@ -45,4 +45,4 @@ windows-sys = { version = "0.101", features = [
 
 [build-dependencies]
 winresource = "0.1"
-png = "0.17"
+png = "0.18"
