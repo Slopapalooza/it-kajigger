@@ -371,6 +371,7 @@ fn install_inner(qr_login: bool, native_uac: bool) -> anyhow::Result<()> {
     }
     // Program folder: administrators write, users read and execute.
     sys::fs::ensure_private_dir(&paths.program, sys::fs::SDDL_PROGRAM_DIR)?;
+    open_broker_to_canary(&paths);
     prepare_data(&paths)?;
     crate::trust::check_data(&paths).map_err(|e| anyhow::anyhow!("the data folder is not trusted: {e}"))?;
     // An update: the services are stopped (after the drain) before they are configured again.
@@ -395,6 +396,19 @@ fn install_inner(qr_login: bool, native_uac: bool) -> anyhow::Result<()> {
     sys::service::start(consts::SUPERVISOR_SERVICE)?;
     sys::service::start(consts::BROKER_SERVICE)?;
     Ok(())
+}
+
+/// Gives the broker program its rules ([`sys::fs::SDDL_BROKER_FILE`]), whoever placed it: an agent before 0.1.54 left
+/// LocalService out, so the native route's process watch could not create its canary and every prompt was refused.
+/// Run by `install` and `repair`. A failure is a warning, never a failed install: everything but requests from Windows
+/// prompts works without it, and the broker's log names the canary's error.
+fn open_broker_to_canary(paths: &Paths) {
+    if let Err(e) = sys::fs::set_dacl(&paths.broker_exe(), sys::fs::SDDL_BROKER_FILE) {
+        log::warn!("the broker program's access rules were not set: {e}");
+        eprintln!(
+            "warning: the broker program's access rules were not set (requests from Windows prompts may be refused): {e}"
+        );
+    }
 }
 
 /// The registrations `repair` may rewrite: elevation provider (only with `--native-uac` where the route is
@@ -497,6 +511,7 @@ fn repair_inner(qr_login: bool, native_uac: bool) -> anyhow::Result<()> {
             anyhow::bail!("{}", failures.join("; "));
         }
     }
+    open_broker_to_canary(&paths);
     if let Err(e) = write_registrations(&paths, qr_login, native_uac) {
         failures.push(format!("{e:#}"));
     }

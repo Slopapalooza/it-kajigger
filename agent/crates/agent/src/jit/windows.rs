@@ -172,18 +172,33 @@ fn last_words(output: &str) -> String {
 
 /// SYSTEM's SID: with [`platform::grant_file_to_sid`] it gives a file rules for SYSTEM and Administrators only.
 const SID_SYSTEM: &str = "S-1-5-18";
+/// LocalService's SID: with [`platform::grant_file_to_sid`] it adds read and execute for LocalService to those rules.
+const SID_LOCAL_SERVICE: &str = "S-1-5-19";
 
+/// The SID [`seal`] names for a component's file beside SYSTEM and Administrators; `None` leaves the folder's rules.
+///
 /// The two provider DLLs get rules for SYSTEM and Administrators only (security review F2): only `LogonUI.exe` and
 /// `consent.exe` load them, both as SYSTEM, so a user can neither hold one open to stop an update nor load it into a
-/// program of their own that shows a credential dialog. So does the broker program (B-30): only SYSTEM runs it (its
-/// services, the backstop task, its helpers, whose tokens keep the user SYSTEM) and administrators by hand, so a user
-/// cannot hold it open to stop every module update. The UI keeps the folder's rules: users run it.
-fn seal(component: Component, path: &Path) -> std::io::Result<()> {
+/// program of their own that shows a credential dialog. The broker program is closed to users too (B-30), so a user
+/// cannot hold it open to stop every module update: SYSTEM runs it (its services, the backstop task, its helpers,
+/// whose tokens keep the user SYSTEM) and administrators by hand. LocalService may read and run it as well: the
+/// native route's process watch proves itself with a canary, the broker program created by a thread acting as
+/// LocalService, and Windows opens the image as that thread's user. Without that entry every canary fails with
+/// "Access is denied" and every request from a Windows prompt is refused. The broker's own `install` and `repair` set
+/// the same rules (`SDDL_BROKER_FILE` in its `sys/fs.rs`): change both together. The UI keeps the folder's rules:
+/// users run it.
+fn sealed_for(component: Component) -> Option<&'static str> {
     match component {
-        Component::CredProv | Component::ElevProv | Component::Broker => {
-            platform::grant_file_to_sid(path, SID_SYSTEM, false)
-        }
-        Component::Ui => Ok(()),
+        Component::CredProv | Component::ElevProv => Some(SID_SYSTEM),
+        Component::Broker => Some(SID_LOCAL_SERVICE),
+        Component::Ui => None,
+    }
+}
+
+fn seal(component: Component, path: &Path) -> std::io::Result<()> {
+    match sealed_for(component) {
+        Some(sid) => platform::grant_file_to_sid(path, sid, false),
+        None => Ok(()),
     }
 }
 
@@ -575,6 +590,17 @@ fn process_user_sid(process: windows_sys::Win32::Foundation::HANDLE) -> std::io:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The process watch's canary is the broker program opened as LocalService: sealed to SYSTEM and Administrators
+    /// alone, every canary failed with "Access is denied" and every Windows prompt was refused (agents 0.1.42 to
+    /// 0.1.53).
+    #[test]
+    fn the_broker_program_stays_open_to_local_service() {
+        assert_eq!(sealed_for(Component::Broker), Some("S-1-5-19"));
+        assert_eq!(sealed_for(Component::CredProv), Some(SID_SYSTEM));
+        assert_eq!(sealed_for(Component::ElevProv), Some(SID_SYSTEM));
+        assert_eq!(sealed_for(Component::Ui), None);
+    }
 
     #[test]
     fn broker_output_is_cut_to_its_last_words() {

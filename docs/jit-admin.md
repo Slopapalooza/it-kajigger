@@ -1089,7 +1089,7 @@ product through the conditional workstream WS9 (Q5, U13), which writes its own c
 
 | What | Where |
 | --- | --- |
-| Programs | `%ProgramFiles%\ITKJ\JIT\` (Administrators and SYSTEM write; users read and execute). The broker program and the provider DLLs are SYSTEM and Administrators only (the broker program from agent 0.1.42, at the next module update), so a user cannot hold them open to stop an update; `itkj-jit-ui.exe` keeps the folder's rules |
+| Programs | `%ProgramFiles%\ITKJ\JIT\` (Administrators and SYSTEM write; users read and execute). The provider DLLs are SYSTEM and Administrators only, and so is the broker program (from agent 0.1.42, at the next module update) except that LocalService may read and run it, so a user cannot hold them open to stop an update; `itkj-jit-ui.exe` keeps the folder's rules. LocalService is there for the process watch's canary (section 11.5), which is the broker program opened as LocalService: agents 0.1.42 to 0.1.53 left it out, so on devices they set up every canary failed with "Access is denied" and every request from a Windows prompt was refused. From agent 0.1.54 the agent sets the rule when it places the file, and the broker's `install` and `repair` set it again whoever placed it |
 | Data | `%ProgramData%\ITKJ\JIT\` (SYSTEM and Administrators only): `broker-key.bin`, `pins.json`, `policy.json`, `journal\`, `outbox\`, `staging\<lease>\` |
 | Broker service | `ITKJJitBroker`, `itkj-jit-broker.exe service broker`, automatic start, restart on failure |
 | Supervisor service | `ITKJJitSupervisor`, `itkj-jit-broker.exe service supervisor`, automatic start, restart on failure |
@@ -2362,7 +2362,13 @@ H21). In its first reading only, at once after the user selects our tile and nev
 the observer may open the prompt's own "Show more details" once per prompt and read again; `details_opened` records
 that it did. It finds the element by automation ID (`ShowHideDetails`) and control type, never by its text, and
 invokes it; it uses no other control pattern. Right before that one action it checks the prompt itself: our tile is
-the selected item of the credentials list (`CredentialsList`), and keyboard focus is on our tile's item. The
+the chosen credential, and keyboard focus is on our tile's item of the credentials list (`CredentialsList`). Our tile
+is chosen when its item reports itself selected (the user picked it under "More choices"), or when no item of the list
+reports itself selected and our tile is the one the prompt shows in its main area, before "More choices". The second
+form is a prompt that opens with our tile: Windows chose the tile, and the list marks nothing (the first readings on a
+device, Windows 11 build 26300, domain-joined, broker 0.1.53: nine of nine readings within the 1.5 seconds, with
+keyboard focus on our item). Another item marked selected, our item's selection unreadable, or focus anywhere but on
+our item opens nothing. The
 provider's last `selection` report must also say the tile is selected (section 3.4). The prompt can settle after the
 observer starts: in the lab (broker 0.1.29) the one reading found our tile not selected on every prompt, so the
 observer reads the guard again, from fresh readings and reads only, every 150 ms until it passes or 1.5 seconds after
@@ -2382,9 +2388,10 @@ opening stays off, so the observer only reads and a prompt that hides its path i
 No, and the password option from the link (rerun R6); a password typed while the observer opens details arrives
 intact (10 of 10); and the prompt's close time measured with and without the opening. Rerun R6 met the first on the
 prototype (gate review C4, keyboard part); the H21 guard and the other two stay open. On the lab row (VM 165, broker
-0.1.29) the guard's checks failed on every prompt, so no run of the product has opened the details yet; whether they
-pass depends on what the user does in the prompt, which is why such a prompt is `unidentified` rather than
-`displayed` (item 107).
+0.1.29) the guard's checks failed on every prompt, and on the first device (broker 0.1.53) they failed because the list
+marked no item selected, which the guard accepts from agent 0.1.54 as described above. No run of the product has
+opened the details yet; whether the checks pass depends on what the user does in the prompt, which is why a prompt
+whose details were not read is `unidentified` rather than `displayed` (item 107).
 
 The observer's output is untrusted, and the broker examines it exactly as read (security review of WS4, F1). It takes
 the details line apart strictly and, when the path parses, opens that path as read, never a cleaned copy. Cleaning
@@ -2635,6 +2642,8 @@ before a deadline, at most 30 seconds ahead. A canary's notice renews it only wh
 canary's creation, and for 8 seconds. That is a security trade: an account's first process may run up to 4 seconds
 before its notice is judged, and a watch that stops delivering is seen within 8 seconds. The proof is a canary: every 2
 seconds, and once for each release, the broker starts its own program as LocalService, suspended, and ends it at once.
+Windows opens that program as LocalService, so its file gives LocalService read and execute (section 2's table); where
+it does not, no canary can be created, the watch never counts as live, and the broker's log says so once a minute.
 Only the canary's notice, tied to it by process ID and creation time and naming LocalService (`S-1-5-19`), renews the
 deadline; a notice that names anyone else clears the watch. A release's canary goes out at once, even while another is
 awaited, and the release waits only for it; the other stays awaited and judged (coordinator decision 86). Every canary

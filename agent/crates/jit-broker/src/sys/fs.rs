@@ -55,6 +55,12 @@ pub const SDDL_PRIVATE_FILE: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)";
 pub const SDDL_PROGRAM_DIR: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
 /// A file in the program folder: the same rules, not inherited.
 pub const SDDL_PROGRAM_FILE: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;BU)";
+/// The broker program: SYSTEM and Administrators full control, LocalService read and execute, nothing for users (so
+/// none can hold it open to stop an update). LocalService is there for the native route's process watch, whose canary
+/// is this program created by a thread acting as LocalService: Windows opens the image as that thread's user, and
+/// without this entry every canary fails with "Access is denied" and the route refuses every prompt. The agent sets
+/// the same rules when it places the file (`seal` in its `jit/windows.rs`): change both together.
+pub const SDDL_BROKER_FILE: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;LS)";
 
 /// Read and execute (`FILE_GENERIC_READ | FILE_EXECUTE`).
 const READ_EXECUTE: u32 = 0x1200a9;
@@ -514,7 +520,6 @@ pub fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
 
 /// Replaces the DACL of an existing file or folder (protected), by handle. Refuses a reparse point and a file with
 /// more than one name.
-#[allow(dead_code)] // Used by lab tests or kept for later callers.
 pub fn set_dacl(path: &Path, sddl: &str) -> io::Result<()> {
     let (file, _) = open_no_follow(path, READ_CONTROL | WRITE_DAC, Expect::Either)?;
     apply_dacl(&file, sddl)
@@ -1078,6 +1083,7 @@ mod tests {
             SDDL_PRIVATE_FILE,
             SDDL_PROGRAM_DIR,
             SDDL_PROGRAM_FILE,
+            SDDL_BROKER_FILE,
         ] {
             let sd = SecurityDescriptor::from_sddl(sddl).expect(sddl);
             assert!(sd.dacl().is_ok(), "{sddl}");
@@ -1205,12 +1211,11 @@ mod tests {
         s.encode_utf16().collect()
     }
 
-    /// The DACL of a file or folder as SDDL (read-only).
-    fn dacl_text(path: &Path) -> String {
-        use windows_sys::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
+    /// A handle that may read the rules of a file or folder, whatever they become while it is held.
+    fn rules_handle(path: &Path) -> Handle {
         let path_w = long_wide(path).unwrap();
         // SAFETY: plain CreateFileW call; the handle is owned by `Handle`.
-        let handle = Handle::checked(unsafe {
+        Handle::checked(unsafe {
             CreateFileW(
                 path_w.as_ptr(),
                 READ_CONTROL,
@@ -1221,7 +1226,17 @@ mod tests {
                 null_mut(),
             )
         })
-        .unwrap();
+        .unwrap()
+    }
+
+    /// The DACL of a file or folder as SDDL (read-only).
+    fn dacl_text(path: &Path) -> String {
+        dacl_text_of(&rules_handle(path))
+    }
+
+    /// The DACL behind a handle from [`rules_handle`] as SDDL.
+    fn dacl_text_of(handle: &Handle) -> String {
+        use windows_sys::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
         let mut text: *mut u16 = null_mut();
         // The raw descriptor (GetKernelObjectSecurity), as stored; GetSecurityInfo may compute the inherited flags.
         let mut buf = vec![0u64; 1024];
@@ -1283,6 +1298,30 @@ mod tests {
         // Removal still works through the locked folder.
         remove_tree_no_follow(&base).unwrap();
         assert!(std::fs::symlink_metadata(&base).is_err());
+    }
+
+    /// The broker program's rules as `install` and `repair` set them: LocalService may read and run the file (the
+    /// process watch's canary is that program, opened as LocalService), and users get nothing.
+    #[test]
+    fn the_broker_programs_rules_keep_local_service_in_and_users_out() {
+        let base = temp_folder("brokerfile");
+        let file = base.join("broker.exe");
+        std::fs::write(&file, b"x").unwrap();
+        // Opened first: the rules leave a developer's own account out, so it could not open the file afterward.
+        let held = rules_handle(&file);
+        set_dacl(&file, SDDL_BROKER_FILE).unwrap();
+        let rules = dacl_text_of(&held);
+        drop(held);
+        assert!(rules.starts_with("D:P"), "{rules}");
+        assert!(rules.contains("(A;;0x1200a9;;;LS)"), "{rules}");
+        assert!(
+            rules.contains("(A;;FA;;;SY)") && rules.contains("(A;;FA;;;BA)"),
+            "{rules}"
+        );
+        assert_eq!(rules.matches("(A;").count(), 3, "nobody else: {rules}");
+        // The folder is the test's own, so the file can be removed from it whatever the file's rules say.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_dir(&base).unwrap();
     }
 
     #[test]

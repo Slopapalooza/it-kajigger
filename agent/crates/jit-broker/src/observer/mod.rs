@@ -5,7 +5,7 @@
 //! answers once on its standard output with one [`RawReading`] as JSON and exits. It never sees a credential. It
 //! reads first without operating any control. Only with `--open-details` (the first reading, at once after the
 //! tile's selection; never later and never at release), only where the matrix row certifies it, and only if, read
-//! from the prompt itself immediately before the action, our tile is the selected item of `CredentialsList` and
+//! from the prompt itself immediately before the action, our tile is the chosen credential ([`Chosen`]) and
 //! keyboard focus is on our tile's item, it invokes the element with automation ID `ShowHideDetails` (found by ID
 //! and control type, never by its text) once to read the path (`details_opened`). The prompt may settle after the
 //! observer starts (lab 0.1.29: the guard never passed on its one reading), so it reads the guard again, reads only,
@@ -21,7 +21,7 @@
 //! only elements owned by that process. It reads first without operating any control. Only with `--open-details`
 //! (the broker passes it for the first reading after `hello`, never at release, and only where the capability
 //! matrix certifies the opening), when the path is not shown, and only if the prompt itself shows our tile as the
-//! selected item of `CredentialsList` with keyboard focus on it, it invokes the prompt's own "Show more details"
+//! chosen credential ([`Chosen`]) with keyboard focus on its item, it invokes the prompt's own "Show more details"
 //! (`ShowHideDetails`, found by automation ID and control type, never by its text) once and reads again
 //! (gate review H21). If a check fails it does not open, and there is no retry. It operates no other control.
 //!
@@ -174,17 +174,39 @@ pub fn our_item(nodes: &[Node]) -> Option<usize> {
     None
 }
 
-/// The guard right before opening "Show more details" (H21): our tile is the selected item of the credentials list
-/// and keyboard focus is on its item, read from the prompt itself. `Err` names the check that failed.
-pub fn may_open(nodes: &[Node]) -> Result<(), &'static str> {
+/// How the prompt showed our tile as the chosen credential when the guard passed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Chosen {
+    /// Our item of the credentials list reports itself selected (`SelectionItem.IsSelected`): the user picked it
+    /// under "More choices" (the prototype's readings).
+    Selected,
+    /// No item of the list reports itself selected, and our tile is the one the prompt shows in its main area,
+    /// before "More choices". A prompt that opens with our tile reads like this: Windows chose the tile, so the list
+    /// marks nothing (first readings on a device, Windows 11 build 26300, domain-joined, broker 0.1.53: nine of nine
+    /// readings in the guard's window).
+    MainArea,
+}
+
+/// The guard right before opening "Show more details" (H21): our tile is the chosen credential ([`Chosen`]) and
+/// keyboard focus is on its item of the credentials list, read from the prompt itself. `Err` names the check that
+/// failed. An item whose selection cannot be read is not chosen, whatever else shows.
+pub fn may_open(nodes: &[Node]) -> Result<Chosen, &'static str> {
     let item = our_item(nodes).ok_or("our tile is not in the credentials list")?;
-    if nodes[item].selected != Some(true) {
-        return Err("our tile is not the selected credential");
-    }
+    let chosen = match nodes[item].selected {
+        Some(true) => Chosen::Selected,
+        Some(false) => {
+            let seen = guard_facts(nodes);
+            if !seen.selected_items.is_empty() || !seen.in_main_area {
+                return Err("our tile is not the selected credential");
+            }
+            Chosen::MainArea
+        }
+        None => return Err("our tile is not the selected credential"),
+    };
     if !nodes[item].focused {
         return Err("keyboard focus is not on our tile");
     }
-    Ok(())
+    Ok(chosen)
 }
 
 /// What the guard saw on one reading, for the log (lab 0.1.29): states, positions, control types and automation IDs,
@@ -346,7 +368,9 @@ pub fn settle<R>(
 
 /// The guard's check with what it saw when it fails ([`may_open`], [`guard_facts`]).
 pub fn guard_check(nodes: &[Node]) -> Result<(), String> {
-    may_open(nodes).map_err(|why| format!("{why} ({})", guard_facts(nodes)))
+    may_open(nodes)
+        .map(|_| ())
+        .map_err(|why| format!("{why} ({})", guard_facts(nodes)))
 }
 
 /// The prompt's fields, found by structure. Text exactly as read: nothing cleaned, trimmed or cut, apart from the one
@@ -703,7 +727,7 @@ mod tests {
     fn details_open_only_with_our_tile_selected_and_focused() {
         let v = unsigned_prompt();
         assert_eq!(our_item(&v), Some(12));
-        assert_eq!(may_open(&v), Ok(()));
+        assert_eq!(may_open(&v), Ok(Chosen::Selected));
 
         let mut not_selected = v.clone();
         not_selected[12].selected = Some(false);
@@ -735,6 +759,50 @@ mod tests {
         }
     }
 
+    /// The prompt with no item of the list reporting itself selected; focus stays on our item.
+    fn not_marked(v: &[Node]) -> Vec<Node> {
+        let mut v = v.to_vec();
+        v[12].selected = Some(false);
+        v
+    }
+
+    /// A prompt that opens with our tile (first readings on a device, Windows 11 build 26300, domain-joined): the
+    /// list marks no item as selected, our tile shows in the main area before "More choices", and keyboard focus is
+    /// on our item. That is our tile chosen. The same list with another tile in the main area, or with another item
+    /// marked, is not.
+    #[test]
+    fn a_tile_the_prompt_opened_with_is_chosen_by_the_main_area() {
+        let mut opened = not_marked(&unsigned_prompt());
+        opened.insert(9, n(2, TEXT, OUR_TITLE_FIELD_ID, OUR_TITLE));
+        // The window reports keyboard focus too, as the device's reading did.
+        opened[0].focused = true;
+        assert_eq!(our_item(&opened), Some(13));
+        assert_eq!(may_open(&opened), Ok(Chosen::MainArea));
+        assert_eq!(guard_check(&opened), Ok(()));
+
+        // Another tile's title in the main area: ours is not the one shown.
+        let mut other_shown = opened.clone();
+        other_shown[9] = n(2, TEXT, "StaticTextField_0", "Kajigger Test Admin");
+        assert!(may_open(&other_shown).is_err());
+        // Our title after "More choices" and outside the list is not the main area.
+        let mut after_more = not_marked(&unsigned_prompt());
+        after_more.push(n(2, TEXT, OUR_TITLE_FIELD_ID, OUR_TITLE));
+        assert!(may_open(&after_more).is_err());
+        // Another item marked selected: the list says which tile is chosen, and it is not ours.
+        let mut other_marked = opened.clone();
+        other_marked[17].selected = Some(true);
+        assert!(may_open(&other_marked).is_err());
+        // Our item's selection unreadable: not chosen, whatever the main area shows.
+        let mut unreadable = opened.clone();
+        unreadable[13].selected = None;
+        assert!(may_open(&unreadable).is_err());
+        // Focus elsewhere: the user moved on.
+        let mut moved = opened.clone();
+        moved[13].focused = false;
+        moved[17].focused = true;
+        assert_eq!(may_open(&moved), Err("keyboard focus is not on our tile"));
+    }
+
     /// Lab 0.1.29: what the guard saw is said, with no name or text.
     #[test]
     fn the_guard_says_what_it_saw() {
@@ -753,7 +821,8 @@ mod tests {
         );
         assert_eq!(g.focus, Some((LIST_ITEM, String::new(), true)));
         assert_eq!(guard_check(&v), Ok(()));
-        // The chosen tile in the main area, the list not reporting it, focus on a field of the main area.
+        // The chosen tile in the main area, the list not reporting it, focus on a field of the main area: chosen, but
+        // focus is not on our item.
         let mut chosen = v.clone();
         chosen.insert(9, n(2, TEXT, OUR_TITLE_FIELD_ID, OUR_TITLE));
         chosen[13].selected = Some(false);
@@ -763,8 +832,12 @@ mod tests {
         assert!(g.in_main_area && g.selected_items.is_empty() && g.selected == Some(false));
         assert_eq!(g.focus, Some((TEXT, OUR_TITLE_FIELD_ID.into(), false)));
         let why = guard_check(&chosen).unwrap_err();
-        assert!(why.starts_with("our tile is not the selected credential (list: 2 items, ours 1, selected []"));
+        assert!(why.starts_with("keyboard focus is not on our tile (list: 2 items, ours 1, selected []"));
         assert!(why.contains("our title in the main area yes"), "{why}");
+        // Not chosen at all: the list marks nothing and the main area does not show our tile.
+        let why = guard_check(&not_marked(&v)).unwrap_err();
+        assert!(why.starts_with("our tile is not the selected credential (list: 2 items, ours 1, selected []"));
+        assert!(why.contains("our title in the main area no"), "{why}");
         // A user's text never reaches the facts: names are not read, and an ID is cut to printable ASCII.
         let mut odd = v.clone();
         odd[12].automation_id = format!("{}{}{}", "x".repeat(70), char::from_u32(0x202e).unwrap(), "y");
@@ -839,7 +912,8 @@ mod tests {
 
     /// After a mouse pick (P's harness: the wheel scrolls the list, a click on the tile's center): the chosen tile
     /// shows in the main area, the list does not report our item selected, and keyboard focus is on the main area's
-    /// tile, not on our list item. The guard's conditions are unchanged (step 2 waits for the lab's facts).
+    /// tile, not on our list item. No device has shown this reading; the first device readings (build 26300) had
+    /// focus on our list item ([`Chosen::MainArea`]), so a reading with focus anywhere else still opens nothing.
     fn mouse_pick() -> Vec<Node> {
         let mut v = unsigned_prompt();
         v.insert(9, n(2, TEXT, OUR_TITLE_FIELD_ID, OUR_TITLE));
@@ -850,8 +924,8 @@ mod tests {
     }
 
     /// Lab 0.1.29 with P's answers: the reading sequences a mouse pick can give. The guard opens only on a reading
-    /// that shows our list item selected and focused, never while another credential is (H21), and says what it saw
-    /// otherwise.
+    /// that shows our tile chosen and our list item focused, never while another credential is (H21), and says what
+    /// it saw otherwise.
     #[test]
     fn mouse_pick_sequences() {
         let run = |readings: Vec<Vec<Node>>, window: usize| {
@@ -872,13 +946,13 @@ mod tests {
             )
         };
         let pick = mouse_pick();
-        // 1. The list never reports the pick: no opening within the window, and the facts show the pick in the main
-        //    area with focus there, which is what step 2 needs.
+        // 1. The list never reports the pick, and focus stays in the main area: no opening within the window, and
+        //    the facts show the pick in the main area with focus there.
         let s = run(vec![pick.clone()], 10);
         assert_eq!(s.readings, 10);
         let why = s.passed.unwrap_err();
         assert!(
-            why.starts_with("our tile is not the selected credential (list: 2 items, ours 1, selected []"),
+            why.starts_with("keyboard focus is not on our tile (list: 2 items, ours 1, selected []"),
             "{why}"
         );
         assert!(

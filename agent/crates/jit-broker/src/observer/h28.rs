@@ -138,7 +138,7 @@ fn the_one_action_is_the_guarded_details_invoke() {
         guard < failed && failed < link,
         "a guard that never passed returns before the link"
     );
-    let reread = at("if !selected_and_focused(item)");
+    let reread = at("if !still_chosen(item, chosen)");
     let invoke = at(".Invoke()");
     assert!(guard < link && link < invoke, "the invoke follows the H21 guard");
     assert!(reread < invoke, "the tile is read again right before the invoke (B7)");
