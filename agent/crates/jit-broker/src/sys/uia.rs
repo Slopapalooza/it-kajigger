@@ -9,7 +9,8 @@
 //! guessed (H22). Every string is bounded; nothing read here is trusted. Reading a property operates nothing. The one
 //! control it may operate is the prompt's own "Show more details" (`ShowHideDetails`, found by automation ID and
 //! control type), through its invoke pattern, once, and only after `crate::observer::may_open` passed on a fresh
-//! reading taken right before: our tile is selected and keyboard focus is on our tile's item (H21, section 11.3). The
+//! reading taken right before: our tile is the chosen credential and keyboard focus is on our tile's item (H21,
+//! section 11.3). The
 //! guard is read again, reads only, until it passes or `observer::GUARD_SETTLE` after the observer's start (lab
 //! 0.1.29); what it saw goes with the reading either way. No other control pattern is used, and nothing here sends
 //! input or moves focus (H28).
@@ -123,14 +124,19 @@ fn node(e: &IUIAutomationElement, depth: usize) -> Node {
     }
 }
 
-/// Whether a list item is selected and holds keyboard focus, read now from the element itself (H21).
-fn selected_and_focused(e: &IUIAutomationElement) -> bool {
+/// Whether our tile's list item still holds keyboard focus and, where the guard passed by the item's own selection,
+/// is still selected, read now from the element itself (H21). Where the guard passed by the prompt's main area
+/// ([`observer::Chosen::MainArea`]) the item never said it was selected, so focus is what is read again: a user who
+/// went to another tile or field took it along.
+fn still_chosen(e: &IUIAutomationElement, chosen: observer::Chosen) -> bool {
     // SAFETY: plain property reads on a live element; an error counts as no.
     unsafe {
-        e.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
-            .and_then(|p| p.CurrentIsSelected())
-            .is_ok_and(|b| b.as_bool())
-            && e.CurrentHasKeyboardFocus().is_ok_and(|b| b.as_bool())
+        let selected = || {
+            e.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+                .and_then(|p| p.CurrentIsSelected())
+                .is_ok_and(|b| b.as_bool())
+        };
+        e.CurrentHasKeyboardFocus().is_ok_and(|b| b.as_bool()) && (chosen == observer::Chosen::MainArea || selected())
     }
 }
 
@@ -209,6 +215,15 @@ pub fn observe(session: u32, pid: u32, window: u64, open: bool) -> RawReading {
     }
     let fresh = settled.reading;
     let nodes = plain(&fresh);
+    // How that reading showed our tile as chosen (the same check, on the same reading).
+    let Ok(chosen) = observer::may_open(&nodes) else {
+        reading.not_opened = Some(format!("the guard did not pass; {after}"));
+        return reading;
+    };
+    let after = match chosen {
+        observer::Chosen::Selected => format!("{after}; our tile selected in the list"),
+        observer::Chosen::MainArea => format!("{after}; our tile shown in the main area, no tile selected in the list"),
+    };
     let Some((_, link)) = fresh
         .iter()
         .find(|(n, _)| n.automation_id == observer::DETAILS_LINK_ID && n.control_type == observer::HYPERLINK)
@@ -225,9 +240,9 @@ pub fn observe(session: u32, pid: u32, window: u64, open: bool) -> RawReading {
         reading.not_opened = Some("the details link cannot be invoked".into());
         return reading;
     };
-    // The guard's two properties once more, on our tile's own element, directly before the Invoke: nothing else lies
+    // The guard's properties of our tile's own element once more, directly before the Invoke: nothing else lies
     // between them and the action (WS5b review B7). A user who moved on meanwhile keeps their focus.
-    if !selected_and_focused(item) {
+    if !still_chosen(item, chosen) {
         reading.not_opened = Some("our tile lost the selection or keyboard focus".into());
         return reading;
     }
