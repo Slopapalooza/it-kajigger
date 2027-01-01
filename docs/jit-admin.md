@@ -1089,7 +1089,7 @@ product through the conditional workstream WS9 (Q5, U13), which writes its own c
 
 | What | Where |
 | --- | --- |
-| Programs | `%ProgramFiles%\ITKJ\JIT\` (Administrators and SYSTEM write; users read and execute). The broker program and the provider DLLs are SYSTEM and Administrators only (the broker program from agent 0.1.42, at the next module update), so a user cannot hold them open to stop an update; `itkj-jit-ui.exe` keeps the folder's rules |
+| Programs | `%ProgramFiles%\ITKJ\JIT\` (Administrators and SYSTEM write; users read and execute). The provider DLLs are SYSTEM and Administrators only, and so is the broker program (from agent 0.1.42, at the next module update) except that LocalService may read and run it, so a user cannot hold them open to stop an update; `itkj-jit-ui.exe` keeps the folder's rules. LocalService is there for the process watch's canary (section 11.5), which is the broker program opened as LocalService: agents 0.1.42 to 0.1.53 left it out, so on devices they set up every canary failed with "Access is denied" and every request from a Windows prompt was refused. From agent 0.1.54 the agent sets the rule when it places the file, and the broker's `install` and `repair` set it again whoever placed it |
 | Data | `%ProgramData%\ITKJ\JIT\` (SYSTEM and Administrators only): `broker-key.bin`, `pins.json`, `policy.json`, `journal\`, `outbox\`, `staging\<lease>\` |
 | Broker service | `ITKJJitBroker`, `itkj-jit-broker.exe service broker`, automatic start, restart on failure |
 | Supervisor service | `ITKJJitSupervisor`, `itkj-jit-broker.exe service supervisor`, automatic start, restart on failure |
@@ -2635,6 +2635,8 @@ before a deadline, at most 30 seconds ahead. A canary's notice renews it only wh
 canary's creation, and for 8 seconds. That is a security trade: an account's first process may run up to 4 seconds
 before its notice is judged, and a watch that stops delivering is seen within 8 seconds. The proof is a canary: every 2
 seconds, and once for each release, the broker starts its own program as LocalService, suspended, and ends it at once.
+Windows opens that program as LocalService, so its file gives LocalService read and execute (section 2's table); where
+it does not, no canary can be created, the watch never counts as live, and the broker's log says so once a minute.
 Only the canary's notice, tied to it by process ID and creation time and naming LocalService (`S-1-5-19`), renews the
 deadline; a notice that names anyone else clears the watch. A release's canary goes out at once, even while another is
 awaited, and the release waits only for it; the other stays awaited and judged (coordinator decision 86). Every canary

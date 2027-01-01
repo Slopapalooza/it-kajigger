@@ -648,18 +648,16 @@ fn hello(shared: &Arc<Shared>, link: &Conn, conn_id: u64, client: std::io::Resul
             issues.iter().map(|i| i.name()).collect::<Vec<_>>()
         );
     }
-    let gate = gate(
-        &Gate {
-            route: super::caps::native_uac_state(),
-            blocked: core.work_blocked().map(|(code, _)| code),
-            policy: core.policy.is_some(),
-            key_approved: core.key_approved(),
-            watch_live: shared.process_watch_live(),
-            online: core.online,
-            in_scope: issues.is_empty(),
-        },
-        || registry().admit_start(session, now),
-    );
+    let facts = Gate {
+        route: super::caps::native_uac_state(),
+        blocked: core.work_blocked().map(|(code, _)| code),
+        policy: core.policy.is_some(),
+        key_approved: core.key_approved(),
+        watch_live: shared.process_watch_live(),
+        online: core.online,
+        in_scope: issues.is_empty(),
+    };
+    let gate = gate(&facts, || registry().admit_start(session, now));
     let status = {
         let mut reg = registry();
         if let Some(code) = gate {
@@ -669,7 +667,10 @@ fn hello(shared: &Arc<Shared>, link: &Conn, conn_id: u64, client: std::io::Resul
     };
     if let Some(code) = gate {
         // Reported under the same cap as refused consumers; a rate-limited start is not reported (F5).
-        log::info!("the native prompt's tile is unavailable: {code:?}");
+        log::info!(
+            "the native prompt's tile is unavailable: {code:?} ({})",
+            facts.why(code)
+        );
         if code != ReasonCode::RateLimited && admit_report(&state().refused_attempts, now) {
             send_native_attempt(shared, &mut core, &attempt_id);
         }
@@ -739,6 +740,39 @@ struct Gate {
     watch_live: bool,
     online: bool,
     in_scope: bool,
+}
+
+impl Gate {
+    /// What stood in the way when [`gate`] answered `code`, for the log: several checks share one code, and the tile
+    /// and the server are told the code alone.
+    fn why(&self, code: ReasonCode) -> String {
+        if self.route != RouteState::Certified {
+            return format!("the route is {:?}", self.route);
+        }
+        if self.blocked == Some(code) {
+            return "the broker takes no new work".into();
+        }
+        let missing: Vec<&str> = [
+            (!self.policy, "no policy"),
+            (!self.key_approved, "the broker key is not approved"),
+            (
+                !self.watch_live,
+                "the process-creation watch is not live (its own warnings say why)",
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(is, what)| is.then_some(what))
+        .collect();
+        if !missing.is_empty() {
+            missing.join(", ")
+        } else if !self.online {
+            "the server is not connected".into()
+        } else if !self.in_scope {
+            "the prompt is outside the certified scope".into()
+        } else {
+            "too many prompts started in this session".into()
+        }
+    }
 }
 
 /// Why the tile cannot help with this prompt, checked in order: the route, the broker's own state, its policy and
@@ -1995,6 +2029,46 @@ mod tests {
         ] {
             assert_eq!(gate(&g, never), Some(want));
         }
+    }
+
+    /// `enforcement_unavailable` covers four checks; the log names the one that failed.
+    #[test]
+    fn the_log_names_what_stood_in_the_way() {
+        let code = ReasonCode::EnforcementUnavailable;
+        let watch = Gate {
+            watch_live: false,
+            ..open()
+        };
+        assert!(watch.why(code).starts_with("the process-creation watch is not live"));
+        let both = Gate {
+            policy: false,
+            key_approved: false,
+            ..open()
+        };
+        assert_eq!(both.why(code), "no policy, the broker key is not approved");
+        let draining = Gate {
+            blocked: Some(code),
+            watch_live: false,
+            ..open()
+        };
+        assert_eq!(draining.why(code), "the broker takes no new work");
+        let off = Gate {
+            route: RouteState::Off,
+            ..open()
+        };
+        assert_eq!(off.why(ReasonCode::UnsupportedRoute), "the route is Off");
+        let far = Gate {
+            in_scope: false,
+            ..open()
+        };
+        assert_eq!(
+            far.why(ReasonCode::UnsupportedRoute),
+            "the prompt is outside the certified scope"
+        );
+        assert_eq!(
+            open().why(ReasonCode::RateLimited),
+            "too many prompts started in this session"
+        );
     }
 
     #[test]
